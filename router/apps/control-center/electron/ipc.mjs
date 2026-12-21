@@ -33,6 +33,10 @@ const spawnableCommandUrl = import.meta.url.includes("/app.asar/")
   ? new URL("../../src/spawnable-command.mjs", import.meta.url)
   : new URL("../../../src/spawnable-command.mjs", import.meta.url);
 const { spawnableCommand } = await import(spawnableCommandUrl);
+const codexBinaryUrl = import.meta.url.includes("/app.asar/")
+  ? new URL("../../router-src/codex-binary.mjs", import.meta.url)
+  : new URL("../../../src/codex-binary.mjs", import.meta.url);
+const { findCodexBinary } = await import(codexBinaryUrl);
 const loginLeaseUrl = import.meta.url.includes("/app.asar/")
   ? new URL("../../src/chatgpt-login-lease.mjs", import.meta.url)
   : new URL("../../../src/chatgpt-login-lease.mjs", import.meta.url);
@@ -180,10 +184,6 @@ const CATALOG_MUTATION_TIMEOUT_MS = 1_320_000;
 // discards the already-computed ledger and makes the dashboard fall back to
 // its latest 1,000 event details.
 const PROVIDER_USAGE_TIMEOUT_MS = 120_000;
-// Five live checks, two of them a full Codex parent-and-child turn. The
-// catalog ceiling is not enough headroom for a slow provider, and a timeout
-// here reads to the operator as "your model failed" when it did not.
-const SUBAGENT_CERTIFY_TIMEOUT_MS = 600_000;
 const ROUTER_BROWSER_OAUTH_TIMEOUT_MS = 11 * 60_000;
 // The live compatibility request and the managed service readiness gate share
 // one ten-minute budget. The command runner gets one extra minute solely to
@@ -239,6 +239,7 @@ function safeTimestamp(value, fallback = undefined) {
 }
 
 function executablePath(name) {
+  if (name === "codex") return findCodexBinary();
   const directories = new Set();
   for (const directory of String(process.env.PATH || "").split(path.delimiter)) {
     if (path.isAbsolute(directory)) directories.add(directory);
@@ -268,27 +269,10 @@ function executablePath(name) {
     try {
       accessSync(candidate, process.platform === "win32" ? fsConstants.F_OK : fsConstants.X_OK);
       const resolved = realpathSync(candidate);
-      if (statSync(resolved).isFile()) return resolved;
+      if (statSync(resolved).isFile()) return candidate;
     } catch { /* keep looking */ }
   }
   return undefined;
-}
-
-function executableVersion(executable) {
-  if (!executable) return undefined;
-  // Modern Node deliberately refuses to execute batch shims with shell:false.
-  // Version text is optional, so do not weaken the no-shell boundary just to
-  // decorate a card on Windows.
-  if (process.platform === "win32" && /\.(?:cmd|bat)$/i.test(executable)) return undefined;
-  const result = spawnSync(executable, ["--version"], {
-    encoding: "utf8",
-    env: process.env,
-    timeout: 2_000,
-    windowsHide: true,
-    shell: false,
-  });
-  if (result.error || result.status !== 0) return undefined;
-  return cleanText(String(result.stdout || result.stderr).split("\n", 1)[0], "", 80) || undefined;
 }
 
 function codexDesktopPath() {
@@ -398,12 +382,6 @@ export function getHarnessSnapshot() {
   const claudeLauncher = executablePath("claude-router");
   const gemini = executablePath("gemini");
   const openclaw = executablePath("openclaw");
-  const codexVersion = executableVersion(codex);
-  const dshVersion = executableVersion(dsh);
-  const cursorVersion = executableVersion(cursorAgent);
-  const claudeVersion = executableVersion(claude);
-  const geminiVersion = executableVersion(gemini);
-  const openclawVersion = executableVersion(openclaw);
   const openclawApp = openclawDesktopPath();
   const stateDirectory = routerStateDirectory();
   const codexConfig = readBounded(path.join(process.env.CODEX_HOME || path.join(os.homedir(), ".codex"), "config.toml"), 2 * 1024 * 1024);
@@ -430,7 +408,6 @@ export function getHarnessSnapshot() {
         ownership: "openclaw",
         description: "OpenClaw's current agent runtime using every model selected in this router.",
         cliInstalled: Boolean(openclaw),
-        ...(openclawVersion ? { cliVersion: openclawVersion } : {}),
         appInstalled: Boolean(openclawApp),
         configured: Boolean(openclawState?.models?.length),
         canInstall: true,
@@ -445,7 +422,6 @@ export function getHarnessSnapshot() {
         ownership: "openai",
         description: "OpenAI's desktop and terminal coding harness.",
         cliInstalled: Boolean(codex),
-        ...(codexVersion ? { cliVersion: codexVersion } : {}),
         appInstalled: Boolean(codexDesktopPath()),
         configured: /# BEGIN (?:kimi-)?codex-(?:router|proxy)-/m.test(codexConfig || ""),
         canInstall: Boolean(codex || codexDesktopPath()),
@@ -460,7 +436,6 @@ export function getHarnessSnapshot() {
         ownership: "deepseek",
         description: "DeepSeek's coding harness, sharing this router's model catalog and credentials.",
         cliInstalled: Boolean(dsh),
-        ...(dshVersion ? { cliVersion: dshVersion } : {}),
         appInstalled: Boolean(dsh),
         configured: existsSync(path.join(stateDirectory, "dsh-models.json")),
         canInstall: true,
@@ -473,7 +448,6 @@ export function getHarnessSnapshot() {
         ownership: "anthropic",
         description: "Anthropic's coding agent using every model selected in this router.",
         cliInstalled: Boolean(claude),
-        ...(claudeVersion ? { cliVersion: claudeVersion } : {}),
         appInstalled: false,
         configured: Boolean(claudeLauncher && claudeState?.models?.length),
         canInstall: Boolean(claude),
@@ -488,7 +462,6 @@ export function getHarnessSnapshot() {
         ownership: "google",
         description: "Google's terminal coding agent using the shared routed model catalog.",
         cliInstalled: Boolean(gemini),
-        ...(geminiVersion ? { cliVersion: geminiVersion } : {}),
         appInstalled: false,
         configured: Boolean(geminiState?.models?.length),
         canInstall: Boolean(gemini),
@@ -503,7 +476,6 @@ export function getHarnessSnapshot() {
         ownership: "cursor",
         description: "Cursor Agent and Cursor App using the router's separate authenticated adapters.",
         cliInstalled: Boolean(cursorAgent),
-        ...(cursorVersion ? { cliVersion: cursorVersion } : {}),
         appInstalled: Boolean(cursorApp),
         configured: Boolean(cursorLauncher && (!cursorApp || cursorState?.publicOrigin)),
         agentConfigured: Boolean(cursorLauncher),
@@ -537,14 +509,12 @@ export function getHarnessSnapshot() {
       // command, which costs a process and is asked when a row is acted on.
       ...ROUTED_HARNESS_ROWS.map((row) => {
         const binary = row.executables.map((name) => executablePath(name)).find(Boolean);
-        const version = executableVersion(binary);
         return {
           id: row.id,
           displayName: row.displayName,
           ownership: row.ownership,
           description: row.description,
           cliInstalled: Boolean(binary),
-          ...(version ? { cliVersion: version } : {}),
           appInstalled: false,
           configured: existsSync(path.join(stateDirectory, row.marker)),
           canInstall: row.installable || Boolean(binary),
@@ -728,6 +698,11 @@ export function openBrowserCommand(executable, args, cwd, {
           }, completionTimeoutMs);
           completionTimeout.unref?.();
         }
+        // Keep the detached child referenced until browser handoff succeeds:
+        // an early child exit must still deliver its close notification while
+        // the opener is pending. After handoff, the OAuth login can continue
+        // without retaining the Control Center process.
+        child.unref();
         resolveOpen({ opened: true, surface: "browser" });
       })
       .catch((error) => {
@@ -757,7 +732,6 @@ export function openBrowserCommand(executable, args, cwd, {
   } catch (error) {
     void abort(error);
   }
-  child.unref();
   return opened;
 }
 
@@ -1299,7 +1273,84 @@ async function modelEntries() {
 
 async function providerEntries() {
   const result = await runControlJson(["providers"]);
-  return result?.providers || [];
+  // Custom endpoints are generic providers: separate from the checked-in rows
+  // so other snapshot readers never try to select them, but addressable here
+  // for credential, enable, discovery, and curation calls.
+  return [...(result?.providers || []), ...(result?.customEndpoints || [])];
+}
+
+const CUSTOM_ENDPOINT_ADAPTERS = new Set(["openai-chat", "openai-responses"]);
+
+// One GET /models against the endpoint the operator just described, so a typo,
+// an unreachable host, or a rejected key is reported while they are still
+// looking at the form -- not later as an empty model list.
+async function checkCustomEndpoint(id) {
+  try {
+    const result = await runControlJson(["generic-providers", "test", id, "--json"], {
+      timeoutMs: 45_000,
+    });
+    const status = Number(result?.status) || 0;
+    if (result?.ok) return { ok: true, status };
+    return {
+      ok: false,
+      status,
+      reason: status === 401 || status === 403
+        ? "The endpoint rejected this API key."
+        : status
+          ? `The endpoint answered HTTP ${status}.`
+          : "The endpoint did not respond.",
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      status: 0,
+      reason: error instanceof Error ? error.message : "The endpoint did not respond.",
+    };
+  }
+}
+
+export function customEndpointBaseUrl(value) {
+  let parsed;
+  try { parsed = new URL(stringValue(value, "Base URL")); } catch { throw new Error("Base URL is invalid."); }
+  if (!["https:", "http:"].includes(parsed.protocol)) throw new Error("Base URL must use http or https.");
+  if (parsed.username || parsed.password) throw new Error("Put the API key in the key field, not the URL.");
+  if (parsed.search || parsed.hash) throw new Error("Base URL must not carry a query or fragment.");
+  return parsed.href.replace(/\/+$/, "");
+}
+
+// Mirrors the ranges the router itself treats as private
+// (isPrivateGenericProviderHostname in src/generic-provider-state.mjs). That
+// check is the real gate and runs server-side; this one only decides whether to
+// pass --allow-private, so under-detecting costs a confusing refusal rather
+// than opening a hole. It cannot import the router module: this file ships in
+// the Electron bundle and resolves the router source at runtime.
+export function loopbackOrPrivateHost(hostname) {
+  const host = String(hostname).replace(/^\[|\]$/g, "").toLowerCase();
+  if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) return true;
+  if (host === "::1" || host === "::") return true;
+  // IPv6 unique-local (fc00::/7) and link-local (fe80::/10).
+  if (/^f[cd][0-9a-f]{0,2}:/.test(host) || /^fe[89ab][0-9a-f]?:/.test(host)) return true;
+  return /^127\./.test(host) || /^10\./.test(host) || /^192\.168\./.test(host) ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
+    // Link-local and carrier-grade NAT: not routable to a public endpoint.
+    /^169\.254\./.test(host) || /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(host) ||
+    host === "0.0.0.0";
+}
+
+// The provider id is the slug prefix of every model it publishes
+// (`<id>/<upstream model>`), so a fresh id keeps those slugs unique.
+export function customEndpointId(displayName, takenIds) {
+  // Strip the combining marks NFKD leaves behind, or "Ünïcødé" decomposes into
+  // marks that the separator rule below turns into their own dashes.
+  const base = displayName.toLowerCase().normalize("NFKD").replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "").slice(0, 40) || "custom-endpoint";
+  const stem = /^[a-z0-9]/.test(base) ? base : `custom-${base}`;
+  for (let index = 1; index < 1000; index += 1) {
+    const candidate = index === 1 ? stem : `${stem}-${index}`;
+    if (!takenIds.has(candidate)) return candidate;
+  }
+  throw new Error("Could not choose an unused endpoint id.");
 }
 
 async function validateProvider(providerId, capability) {
@@ -1539,6 +1590,8 @@ export function registerIpcHandlers({
     ["provider-usage"],
     { timeoutMs: PROVIDER_USAGE_TIMEOUT_MS },
   ));
+  // free/auto's members, drains and local usage rows; read-only and local.
+  handle("getFreePool", async () => runJson(["free-pool", "status"], { timeoutMs: 20_000 }));
   handle("getLocalModels", async () => runJson(["local-models", "list", "--json"], { timeoutMs: 20_000 }));
   handle("getVisionBridge", async () => runJson(["vision-bridge", "status"], { timeoutMs: 20_000 }));
   handle("getToolResultAging", async () => runJson(["tool-result-aging", "status"], { timeoutMs: 20_000 }));
@@ -1626,8 +1679,14 @@ export function registerIpcHandlers({
   }));
 
   handleAction("setProviderEnabled", async ({ providerId, enabled = true } = {}) => {
-    const { id } = await validateProvider(providerId);
+    const { id, provider } = await validateProvider(providerId);
     if (typeof enabled !== "boolean") throw new Error("enabled must be boolean.");
+    if (provider.generic) {
+      await runControl(["generic-providers", enabled ? "enable" : "disable", id], {
+        timeoutMs: CATALOG_MUTATION_TIMEOUT_MS,
+      });
+      return snapshot();
+    }
     return updateProviderSelection(id, enabled);
   });
   handleAction("addProviderModels", async ({ providerId, modelIds } = {}) => {
@@ -1715,8 +1774,138 @@ export function registerIpcHandlers({
       pending: true,
     };
   });
+  handleAction("addCustomEndpoint", async ({ displayName, baseUrl, adapter = "openai-chat", credential } = {}) => {
+    const name = stringValue(displayName, "Name");
+    if (name.length > 120) throw new Error("Name must be at most 120 characters.");
+    const url = customEndpointBaseUrl(baseUrl);
+    if (!CUSTOM_ENDPOINT_ADAPTERS.has(adapter)) throw new Error("API format is invalid.");
+    if (credential !== undefined && (typeof credential !== "string" || credential.length > 16 * 1024)) {
+      throw new Error("Credential is invalid.");
+    }
+    const key = typeof credential === "string" ? credential.trim() : "";
+    const id = customEndpointId(name, new Set((await providerEntries()).map((entry) => String(entry.id))));
+    await runControl([
+      "generic-providers", "add", id,
+      "--name", name,
+      "--base-url", url,
+      "--adapter", adapter,
+      ...(loopbackOrPrivateHost(new URL(url).hostname) ? ["--allow-private"] : []),
+    ], { timeoutMs: CATALOG_MUTATION_TIMEOUT_MS });
+    if (key) {
+      try {
+        await runControl(["generic-providers", "credential", id, "set", "--stdin"], {
+          stdin: key,
+          timeoutMs: CATALOG_MUTATION_TIMEOUT_MS,
+        });
+      } catch (error) {
+        // An endpoint without the key the operator just typed would look
+        // connected and fail every request; take it back out.
+        await runControl(["generic-providers", "remove", id], { timeoutMs: CATALOG_MUTATION_TIMEOUT_MS }).catch(() => undefined);
+        throw error;
+      }
+    }
+    return { providerId: id, check: await checkCustomEndpoint(id) };
+  });
+  handleAction("editCustomEndpoint", async ({ providerId, displayName, baseUrl, adapter } = {}) => {
+    const { id, provider } = await validateProvider(providerId);
+    if (!provider.generic) throw new Error(`${provider.displayName || id} is not a custom endpoint.`);
+    const name = stringValue(displayName, "Name");
+    if (name.length > 120) throw new Error("Name must be at most 120 characters.");
+    const url = customEndpointBaseUrl(baseUrl);
+    if (!CUSTOM_ENDPOINT_ADAPTERS.has(adapter)) throw new Error("API format is invalid.");
+    // The id stays: it is the prefix of every model slug already published.
+    await runControl([
+      "generic-providers", "edit", id,
+      "--name", name,
+      "--base-url", url,
+      "--adapter", adapter,
+      loopbackOrPrivateHost(new URL(url).hostname) ? "--allow-private" : "--public-only",
+    ], { timeoutMs: CATALOG_MUTATION_TIMEOUT_MS });
+    return { providerId: id, check: await checkCustomEndpoint(id) };
+  });
+  handleAction("addCustomEndpointModel", async ({ providerId, modelId } = {}) => {
+    const { id, provider } = await validateProvider(providerId);
+    if (!provider.generic) throw new Error(`${provider.displayName || id} is not a custom endpoint.`);
+    // The upstream id is whatever the endpoint expects on the wire, so this is
+    // deliberately not checked against its catalog: a private or preview model
+    // is never listed there.
+    const model = stringValue(modelId, "Model id", MODEL_SLUG);
+    await runControl(["generic-providers", "add-model", id, model], {
+      timeoutMs: CATALOG_MUTATION_TIMEOUT_MS,
+    });
+    return { provider: id, added: model };
+  });
+  handleAction("removeCustomEndpointModels", async ({ providerId, slugs } = {}) => {
+    const { id, provider } = await validateProvider(providerId);
+    if (!provider.generic) throw new Error(`${provider.displayName || id} is not a custom endpoint.`);
+    if (!Array.isArray(slugs) || slugs.length < 1 || slugs.length > 200) {
+      throw new Error("Choose between 1 and 200 models to remove.");
+    }
+    // Every model of a custom endpoint is published as `<id>/<upstream id>`.
+    const upstream = [...new Set(slugs.map((slug) => {
+      const value = stringValue(slug, "Model", MODEL_SLUG);
+      if (!value.startsWith(`${id}/`) || value.includes(",")) throw new Error(`${value} does not belong to ${id}.`);
+      return value.slice(id.length + 1);
+    }))];
+    // Removal is local: curate-models prunes the overlay without asking the
+    // endpoint anything, then republishes every installed client.
+    await runRouterScript(
+      "curate-models.mjs",
+      [id, "--remove", upstream.join(","), "--apply"],
+      { timeoutMs: CATALOG_MUTATION_TIMEOUT_MS },
+    );
+    return { provider: id, removed: upstream };
+  });
+  // The same pruning for a locally curated model on an ordinary provider.
+  // `addProviderModels` has always accepted any catalog provider, so a model
+  // added there could be published and never taken back: the removal above is
+  // gated to custom endpoints, whose slugs happen to encode their upstream id.
+  // An ordinary provider's do not, so the overlay itself supplies the mapping
+  // -- which also reaches an entry the registry merge skipped, and so never
+  // listed for a slug-derived removal to find.
+  handleAction("removeLocalModels", async ({ slugs } = {}) => {
+    if (!Array.isArray(slugs) || slugs.length < 1 || slugs.length > 200) {
+      throw new Error("Choose between 1 and 200 models to remove.");
+    }
+    const wanted = [...new Set(slugs.map((slug) => stringValue(slug, "Model", MODEL_SLUG)))];
+    const [{ readUserModels }, { curationPrimaryProviderId }] = await Promise.all([
+      installedRouterModule("user-models.mjs"),
+      installedRouterModule("opencode-curation.mjs"),
+    ]);
+    const overlay = readUserModels();
+    // Curation is per family and takes the primary id, so a selection spanning
+    // providers becomes one command each rather than one per model.
+    const byPrimary = new Map();
+    for (const slug of wanted) {
+      const entry = overlay.find((model) => model?.slug === slug);
+      // The overlay is the whole authority here: a checked-in route has no
+      // entry, so this is what refuses to "remove" a model that would simply
+      // reappear on the next publication.
+      if (!entry) throw new Error(`${slug} is not a locally curated model.`);
+      const upstream = String(entry.upstreamModel || "");
+      // --remove takes a comma-separated list, so an id carrying a comma would
+      // silently name other models.
+      if (!upstream || upstream.includes(",") || upstream.startsWith("-")) {
+        throw new Error(`${slug} has no removable upstream model id.`);
+      }
+      const primary = stringValue(
+        curationPrimaryProviderId(String(entry.provider || "")),
+        "Provider",
+        PROVIDER_ID,
+      );
+      byPrimary.set(primary, [...(byPrimary.get(primary) ?? []), upstream]);
+    }
+    for (const [primary, upstream] of byPrimary) {
+      await runRouterScript(
+        "curate-models.mjs",
+        [primary, "--remove", [...new Set(upstream)].join(","), "--apply"],
+        { timeoutMs: CATALOG_MUTATION_TIMEOUT_MS },
+      );
+    }
+    return { removed: wanted };
+  });
   handleAction("saveProviderCredential", async ({ providerId, credential } = {}) => {
-    const { id } = await validateProvider(providerId, "credential");
+    const { id, provider } = await validateProvider(providerId, "credential");
     if (typeof credential !== "string" || !credential.trim() || credential.length > 16 * 1024) {
       throw new Error("Credential is invalid.");
     }
@@ -1724,6 +1913,13 @@ export function registerIpcHandlers({
     // publication under one cross-process model-overlay lock. Do not split a
     // second set/apply here: a concurrent removal could otherwise delete the
     // key after this child succeeds and before the follow-up enable.
+    if (provider.generic) {
+      await runControl(["generic-providers", "credential", id, "set", "--stdin"], {
+        stdin: credential,
+        timeoutMs: CATALOG_MUTATION_TIMEOUT_MS,
+      });
+      return runJson(["providers"]);
+    }
     await runJson(["credential", id], {
       stdin: credential,
       timeoutMs: CATALOG_MUTATION_TIMEOUT_MS,
@@ -1734,6 +1930,12 @@ export function registerIpcHandlers({
     const { id, provider } = await validateProvider(providerId);
     if (provider.kind !== "api" && id !== "antigravity-oauth") {
       throw new Error(`${provider.displayName || id} has no router-managed credential to remove.`);
+    }
+    // Disconnecting a custom endpoint removes it whole: its key, its curated
+    // routes, and their picker decisions go in one transaction.
+    if (provider.generic) {
+      await runControl(["generic-providers", "remove", id], { timeoutMs: CATALOG_MUTATION_TIMEOUT_MS });
+      return runJson(["providers"]);
     }
     // The control command owns credential deletion, provider withdrawal, and
     // publication under the same lock as credential setup. Splitting a
@@ -1753,18 +1955,6 @@ export function registerIpcHandlers({
     if (typeof enabled !== "boolean") throw new Error("enabled must be boolean.");
     return runJson(["subagents", "set", model, enabled ? "on" : "off"], { timeoutMs: CATALOG_MUTATION_TIMEOUT_MS });
   });
-  // A certification run makes live calls to the provider and to a native
-  // parent that delegates to it, so it needs its own ceiling rather than the
-  // catalog mutation one: the delegation alone can take a minute per turn.
-  handleAction("certifySubagentModels", async ({ slugs } = {}) => {
-    if (!Array.isArray(slugs) || !slugs.length) throw new Error("slugs must be a non-empty array.");
-    if (slugs.length > 24) throw new Error("Certify at most 24 routes at once.");
-    const models = [];
-    for (const slug of slugs) models.push(await validateModel(slug));
-    // One command for the whole batch: the runs fan out inside it, and the
-    // proofs write and catalog republish happen once, in that process.
-    return runJson(["subagents", "certify", ...models], { timeoutMs: SUBAGENT_CERTIFY_TIMEOUT_MS });
-  });
   handleAction("setSubagentEffort", async ({ slug, effort } = {}) => {
     const model = await validateModel(slug);
     oneOf(effort, EFFORTS, "Subagent effort");
@@ -1779,22 +1969,9 @@ export function registerIpcHandlers({
     if (typeof visible !== "boolean") throw new Error("visible must be boolean.");
     return runJson(["picker", "set", model, visible ? "show" : "hide"], { timeoutMs: CATALOG_MUTATION_TIMEOUT_MS });
   });
-  handleAction("setPickerModels", async (input = {}) => {
-    const { models, showAll } = input;
-    // The renderer's compact "show all" control uses a boolean; bulk callers
-    // may instead provide individual validated model entries.
-    if (typeof models === "undefined" && typeof showAll === "boolean") {
-      return runJson(["picker", "all", showAll ? "show" : "hide"], { timeoutMs: CATALOG_MUTATION_TIMEOUT_MS });
-    }
-    if (!Array.isArray(models) || models.length > 500) throw new Error("models must be an array.");
-    let result;
-    for (const item of models) {
-      const slug = typeof item === "string" ? item : item?.slug;
-      const visible = typeof item === "string" ? true : item?.visible;
-      if (typeof visible !== "boolean") throw new Error("Each picker model needs a boolean visible value.");
-      result = await runJson(["picker", "set", await validateModel(slug), visible ? "show" : "hide"], { timeoutMs: CATALOG_MUTATION_TIMEOUT_MS });
-    }
-    return result || (await runJson(["picker", "status"]));
+  handleAction("setPickerModels", async ({ showAll } = {}) => {
+    if (typeof showAll !== "boolean") throw new Error("showAll must be boolean.");
+    return runJson(["picker", "all", showAll ? "show" : "hide"], { timeoutMs: CATALOG_MUTATION_TIMEOUT_MS });
   });
 
   handleAction("installLocalModel", async ({ tag, yes = false, force = false } = {}) => {
@@ -2027,9 +2204,9 @@ export function registerIpcHandlers({
         pending: true,
       };
     } catch (error) {
-      if (loginFinalization) {
-        try { await loginFinalization; } catch {}
-      } else {
+      // An attached writer already owns finalization, queued after this
+      // mutation. Leave its attempt intact and release the queue so it can run.
+      if (!loginFinalization) {
         releaseSubscriptionLogin(id);
         try {
           // Synchronous validation can fail after reservation but before a
@@ -2046,8 +2223,8 @@ export function registerIpcHandlers({
             homesDir: path.dirname(profileHome),
           });
         } catch {}
+        subscriptionLoginAttempts.delete(id);
       }
-      subscriptionLoginAttempts.delete(id);
       throw error;
     }
   });

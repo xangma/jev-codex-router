@@ -226,6 +226,311 @@ function createRequest(overrides = {}) {
   };
 }
 
+test("Codex interrupt stops the active response and reuses its completed items on the same socket", async (t) => {
+  const bodies = [];
+  let canceled = false;
+  const kept = { id: "kept", type: "message", role: "assistant", content: [{ type: "output_text", text: "finished" }] };
+  const { server, port } = await startServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    bodies.push(JSON.parse(Buffer.concat(chunks)));
+    if (bodies.length > 1) {
+      sse(response, [
+        { type: "response.created", response: { id: "next" } },
+        { type: "response.completed", response: { id: "next", output: [] } },
+      ]);
+      return;
+    }
+    response.on("close", () => { canceled = true; });
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    for (const [sequence_number, event] of [
+      { type: "response.created", response: { id: "active" } },
+      { type: "response.output_item.done", output_index: 0, item: kept },
+      { type: "response.output_item.added", output_index: 1, item: { id: "partial", type: "reasoning", summary: [] } },
+    ].entries()) response.write(`data: ${JSON.stringify({ ...event, sequence_number })}\n\n`);
+  });
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const { peer, socket } = await connect(port);
+  t.after(() => socket.destroy());
+  peer.sendJson(createRequest());
+  assert.equal((await peer.nextJson()).type, "response.created");
+  assert.equal((await peer.nextJson()).type, "response.output_item.done");
+  assert.equal((await peer.nextJson()).type, "response.output_item.added");
+  peer.sendJson({ type: "response.interrupt", response_id: "active", mode: "unsupported" });
+  assert.equal((await peer.nextJson()).status, 400);
+  peer.sendJson({ type: "response.interrupt", response_id: "another-response", mode: "discard_partial_items" });
+  assert.equal((await peer.nextJson()).error.code, "response_not_found");
+  peer.sendJson({ type: "response.interrupt", response_id: "active", mode: "discard_partial_items" });
+  const accepted = await peer.nextJson();
+  assert.equal(accepted.type, "response.interrupt.accepted");
+  assert.equal(accepted.sequence_number, 3);
+  const discarded = await peer.nextJson();
+  assert.equal(discarded.type, "response.output_item.interrupted");
+  assert.equal(discarded.item_id, "partial");
+  assert.equal(discarded.sequence_number, 4);
+  const terminal = await peer.nextJson();
+  assert.equal(terminal.type, "response.incomplete");
+  assert.equal(terminal.response.incomplete_details.reason, "interrupted");
+  assert.deepEqual(terminal.response.output, [kept]);
+  assert.equal(terminal.sequence_number, 5);
+  await waitFor(() => canceled);
+  const nextInput = { type: "message", role: "user", content: "change direction" };
+  // A late duplicate control cannot leave a 400 waiting for the next turn.
+  peer.sendJson({ type: "response.interrupt", response_id: "active", mode: "discard_partial_items" });
+  peer.sendJson(createRequest({ previous_response_id: "active", input: [nextInput] }));
+  assert.equal((await peer.nextJson()).type, "response.created");
+  assert.equal((await peer.nextJson()).type, "response.completed");
+  assert.equal(bodies.length, 2);
+  assert.deepEqual(bodies[1].input, [...createRequest().input, kept, nextInput]);
+});
+
+test("an interrupted output keeps completed items beyond the continuation cache and requires full-context recovery", async (t) => {
+  let calls = 0;
+  const kept = { id: "large", type: "message", role: "assistant", content: "x".repeat(700) };
+  const { server, port } = await startServer(async (_request, response) => {
+    calls++;
+    if (calls > 1) return sse(response, [
+      { type: "response.created", response: { id: "recovered" } },
+      { type: "response.completed", response: { id: "recovered", output: [] } },
+    ]);
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    for (const event of [
+      { type: "response.created", response: { id: "overflow" } },
+      { type: "response.output_item.done", output_index: 0, item: kept },
+    ]) response.write(`data: ${JSON.stringify(event)}\n\n`);
+  }, { maxContinuationBytes: 128 });
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const { peer, socket } = await connect(port);
+  t.after(() => socket.destroy());
+  peer.sendJson(createRequest());
+  await peer.nextJson();
+  await peer.nextJson();
+  peer.sendJson({ type: "response.interrupt", response_id: "overflow", mode: "discard_partial_items" });
+  assert.equal((await peer.nextJson()).type, "response.interrupt.accepted");
+  const interrupted = await peer.nextJson();
+  assert.equal(interrupted.type, "response.incomplete");
+  assert.deepEqual(interrupted.response.output, [kept]);
+  peer.sendJson(createRequest({ previous_response_id: "overflow" }));
+  assert.equal((await peer.nextJson()).error.code, "previous_response_not_found");
+  assert.equal(calls, 1);
+  peer.sendJson(createRequest());
+  assert.equal((await peer.nextJson()).type, "response.created");
+  assert.equal((await peer.nextJson()).type, "response.completed");
+  assert.equal(calls, 2);
+});
+
+test("completion wins a late interrupt without poisoning the next WebSocket generation", async (t) => {
+  let calls = 0;
+  const { server, port } = await startServer(async (_request, response) => {
+    calls++;
+    sse(response, [
+      { type: "response.created", response: { id: `completed-${calls}` } },
+      { type: "response.completed", response: { id: `completed-${calls}`, output: [] } },
+    ]);
+  });
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const { peer, socket } = await connect(port);
+  t.after(() => socket.destroy());
+  peer.sendJson(createRequest());
+  await peer.nextJson();
+  await peer.nextJson();
+  peer.sendJson({ type: "response.interrupt", response_id: "completed-1", mode: "discard_partial_items" });
+  peer.sendJson(createRequest({ previous_response_id: "completed-1" }));
+  assert.equal((await peer.nextJson()).type, "response.created");
+  assert.equal((await peer.nextJson()).type, "response.completed");
+  assert.equal(calls, 2);
+});
+
+test("interrupt during completed-JSON write backpressure retains observed usage and completed output", async (t) => {
+  const kept = { id: "json-item", type: "message", role: "assistant", content: "finished" };
+  const usage = { input_tokens: 40, output_tokens: 2, total_tokens: 42 };
+  const { server, port } = await startServer(async (_request, response) => {
+    response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+      id: "json-completed", object: "response", status: "completed", output: [kept], usage,
+    }));
+  });
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  let blockedSocket;
+  server.prependListener("upgrade", (_request, socket) => {
+    const write = socket.write.bind(socket);
+    let blocked = false;
+    socket.write = (chunk, ...args) => {
+      const accepted = write(chunk, ...args);
+      // Make the response.created write wait for drain while the actual
+      // WebSocket client sends its interrupt. No sleeps or private exports.
+      if (!blocked && Buffer.isBuffer(chunk) && chunk.includes(Buffer.from('"type":"response.created"'))) {
+        blocked = true;
+        blockedSocket = socket;
+        return false;
+      }
+      return accepted;
+    };
+  });
+  const { peer, socket } = await connect(port);
+  t.after(() => socket.destroy());
+  peer.sendJson(createRequest());
+  assert.equal((await peer.nextJson()).type, "response.created");
+  assert.ok(blockedSocket);
+  peer.sendJson({ type: "response.interrupt", response_id: "json-completed", mode: "discard_partial_items" });
+  assert.equal((await peer.nextJson()).type, "response.interrupt.accepted");
+  blockedSocket.emit("drain");
+  const terminal = await peer.nextJson();
+  assert.equal(terminal.type, "response.incomplete");
+  assert.equal(terminal.response.incomplete_details.reason, "interrupted");
+  assert.deepEqual(terminal.response.output, [kept]);
+  assert.deepEqual(terminal.response.usage, usage);
+});
+
+test("pending interrupt item identifiers are bounded before they can grow across small SSE events", async (t) => {
+  let closed = false;
+  const { server, port } = await startServer(async (_request, response) => {
+    response.on("close", () => { closed = true; });
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    response.write(`data: ${JSON.stringify({ type: "response.created", response: { id: "bounded" } })}\n\n`);
+    for (let index = 0; index < 6; index++) response.write(`data: ${JSON.stringify({
+      type: "response.output_item.added", output_index: index,
+      item: { id: `${index}-${"a".repeat(300)}`, type: "reasoning" },
+    })}\n\n`);
+  }, { maxEventBytes: 1_024 });
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const { peer, socket } = await connect(port);
+  t.after(() => socket.destroy());
+  peer.sendJson(createRequest());
+  assert.equal((await peer.nextJson()).type, "response.created");
+  for (let index = 0; index < 3; index++) assert.equal((await peer.nextJson()).type, "response.output_item.added");
+  const error = await peer.nextJson();
+  assert.equal(error.type, "error");
+  assert.equal(error.error.type, "ERR_RESPONSES_WS_INTERRUPT_STATE_TOO_LARGE");
+  await waitFor(() => closed);
+});
+
+test("bounds SSE events independently of HTTP chunk boundaries", async (t) => {
+  const maxEventBytes = 128;
+  const events = [
+    { type: "response.created", response: { id: "resp-budget" } },
+    ...Array.from({ length: 8 }, () => ({
+      type: "response.output_text.delta",
+      delta: "天气🌍",
+    })),
+    { type: "response.completed", response: { id: "resp-budget", output: [] } },
+  ];
+  const frames = events.map((event) => Buffer.from(`data: ${JSON.stringify(event)}\n\n`));
+  const batch = Buffer.concat(frames);
+  assert.ok(frames.every((frame) => frame.length < maxEventBytes));
+  assert.ok(batch.length > maxEventBytes);
+  const emoji = frames[1].indexOf(Buffer.from("🌍"));
+  assert.ok(emoji >= 0);
+  const cases = [
+    { name: "all events in one chunk", chunks: [batch] },
+    { name: "one chunk per event", chunks: frames },
+    {
+      name: "CRLF events in one chunk",
+      chunks: [Buffer.from(batch.toString("utf8").replaceAll("\n", "\r\n"))],
+    },
+    {
+      name: "fragmented UTF-8 followed by a batch",
+      chunks: [
+        frames[0],
+        frames[1].subarray(0, emoji + 1),
+        frames[1].subarray(emoji + 1, emoji + 3),
+        Buffer.concat([frames[1].subarray(emoji + 3), ...frames.slice(2)]),
+      ],
+    },
+  ];
+
+  for (const testCase of cases) {
+    await t.test(testCase.name, async (subtest) => {
+      let fetchCount = 0;
+      const { server, port } = await startServer(() => assert.fail("HTTP handler must not run"), {
+        maxEventBytes,
+        fetchImpl: async () => {
+          fetchCount += 1;
+          return new Response(new ReadableStream({
+            start(controller) {
+              for (const chunk of testCase.chunks) controller.enqueue(chunk);
+              controller.close();
+            },
+          }), { headers: { "content-type": "text/event-stream" } });
+        },
+      });
+      const { peer, socket } = await connect(port);
+      subtest.after(() => {
+        socket.destroy();
+        server.close();
+      });
+      peer.sendJson(createRequest());
+      for (const event of events) assert.deepEqual(await peer.nextJson(), event);
+      assert.equal(fetchCount, 1, "a batched response must not be replayed");
+    });
+  }
+});
+
+test("rejects oversized SSE lines and multiline events and cancels their body", async (t) => {
+  const maxEventBytes = 128;
+  const oversizedLine = Buffer.from(`data: ${JSON.stringify({
+    type: "response.output_text.delta",
+    delta: "界".repeat(60),
+  })}`);
+  const dataLines = JSON.stringify({
+    type: "response.output_text.delta",
+    delta: "界".repeat(30),
+  }, null, 2).split("\n");
+  const multilineChunks = [
+    ...dataLines.map((line) => Buffer.from(`data: ${line}\n`)),
+    Buffer.from("\n"),
+  ];
+  assert.ok(oversizedLine.length > maxEventBytes);
+  assert.ok(oversizedLine.toString("utf8").length < maxEventBytes);
+  assert.ok(multilineChunks.every((chunk) => chunk.length < maxEventBytes));
+  assert.ok(Buffer.byteLength(dataLines.join("\n"), "utf8") > maxEventBytes);
+  const cases = [
+    { name: "complete oversized line", chunks: [Buffer.concat([oversizedLine, Buffer.from("\n\n")])] },
+    {
+      name: "unterminated line accumulated across chunks",
+      chunks: [
+        oversizedLine.subarray(0, 96),
+        oversizedLine.subarray(96, 192),
+        oversizedLine.subarray(192),
+      ],
+    },
+    { name: "multiline event with individually bounded lines", chunks: multilineChunks },
+  ];
+
+  for (const testCase of cases) {
+    await t.test(testCase.name, async (subtest) => {
+      let canceled = false;
+      let fetchCount = 0;
+      const { server, port } = await startServer(() => assert.fail("HTTP handler must not run"), {
+        maxEventBytes,
+        fetchImpl: async () => {
+          fetchCount += 1;
+          return new Response(new ReadableStream({
+            start(controller) {
+              for (const chunk of testCase.chunks) controller.enqueue(chunk);
+              // Keep the body open: overflow must cancel, rather than wait for EOF.
+            },
+            cancel() {
+              canceled = true;
+            },
+          }), { headers: { "content-type": "text/event-stream" } });
+        },
+      });
+      const { peer, socket } = await connect(port);
+      subtest.after(() => {
+        socket.destroy();
+        server.close();
+      });
+      peer.sendJson(createRequest());
+      const error = await peer.nextJson();
+      assert.equal(error.type, "error");
+      assert.equal(error.status, 502);
+      assert.equal(error.error.type, "ERR_RESPONSES_WS_EVENT_TOO_LARGE");
+      assert.equal(canceled, true);
+      assert.equal(fetchCount, 1, "an oversized response must not be replayed");
+    });
+  }
+});
+
 test("authenticates the capability and beta contract before switching protocols", async (t) => {
   const { server, port } = await startServer(() => assert.fail("HTTP route must not run"));
   t.after(() => server.close());
@@ -897,6 +1202,51 @@ test("relays a local unrouted_model refusal with its status and code", async (t)
   peer.close();
 });
 
+test("relays a bounded top-level upstream detail instead of a generic router rejection", async (t) => {
+  const { server, port } = await startServer(async (request, response) => {
+    for await (const _chunk of request) {
+      // Drain the body before answering, like the real HTTP route.
+    }
+    response.writeHead(400, { "content-type": "application/json" });
+    response.end(JSON.stringify({ detail: "Maximum context length exceeded for this request." }));
+  });
+  t.after(() => server.close());
+  const { peer } = await connect(port);
+  peer.sendJson(createRequest({ model: "gpt-native-fixture" }));
+  const error = await peer.nextJson();
+  assert.equal(error.type, "error");
+  assert.equal(error.status, 400);
+  assert.deepEqual(error.error, {
+    type: "local_router_error",
+    message: "Maximum context length exceeded for this request.",
+  });
+  peer.close();
+});
+
+test("does not relay oversized or control-bearing top-level upstream detail", async (t) => {
+  const details = ["x".repeat(2_049), "unsafe\u0000detail"];
+  let calls = 0;
+  const { server, port } = await startServer(async (request, response) => {
+    for await (const _chunk of request) {
+      // Drain the body before answering, like the real HTTP route.
+    }
+    response.writeHead(400, { "content-type": "application/json" });
+    response.end(JSON.stringify({ detail: details[calls++] }));
+  });
+  t.after(() => server.close());
+  const { peer } = await connect(port);
+  for (const _detail of details) {
+    peer.sendJson(createRequest({ model: "gpt-native-fixture" }));
+    const error = await peer.nextJson();
+    assert.equal(error.status, 400);
+    assert.deepEqual(error.error, {
+      type: "local_router_error",
+      message: "The local router rejected the Responses request.",
+    });
+  }
+  peer.close();
+});
+
 test("projects an active limit only when it names a validated projected family", async (t) => {
   const cases = [
     {
@@ -1205,6 +1555,171 @@ test("bounds named rate-limit discovery and drops malformed family data", async 
   peer.close();
 });
 
+test("custom WebSocket body limits trim consumed image history before encoding", async (t) => {
+  const bodies = [];
+  const image = (suffix = "") => ({ type: "input_image", image_url: `data:image/png;base64,${"A".repeat(700)}${suffix}`, detail: "original" });
+  const action = { type: "function_call", call_id: "current", name: "view_image", arguments: "{}" };
+  const initial = Array.from({ length: 3 }, (_, index) => ({
+    type: "function_call_output", call_id: `old-${index}`, output: [image()],
+  }));
+  const current = { type: "function_call_output", call_id: "current", output: [image(), image("B")] };
+  const instructions = 'é文😀\\"\n\ud800'.repeat(5);
+  const tools = [{ type: "function", name: "view_image", parameters: { type: "object" } }];
+  const { server, port } = await startServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const raw = Buffer.concat(chunks);
+    assert.ok(raw.length <= 3_000);
+    bodies.push(JSON.parse(raw.toString("utf8")));
+    const id = `resp-images-${bodies.length}`;
+    sse(response, [
+      { type: "response.created", response: { id } },
+      ...(bodies.length === 1 ? [{ type: "response.output_item.done", item: action }] : []),
+      { type: "response.completed", response: { id, usage: {} } },
+    ]);
+  }, { maxMessageBytes: 3_000, maxContinuationBytes: 3_000 });
+  t.after(() => server.close());
+  const { peer } = await connect(port);
+  t.after(() => peer.socket.destroy());
+  peer.sendJson(createRequest({ input: initial }));
+  assert.equal((await peer.nextJson()).type, "response.created");
+  assert.equal((await peer.nextJson()).type, "response.output_item.done");
+  assert.equal((await peer.nextJson()).type, "response.completed");
+  peer.sendJson(createRequest({ previous_response_id: "resp-images-1", input: [current], instructions, tools }));
+  assert.equal((await peer.nextJson()).type, "response.created");
+  assert.equal((await peer.nextJson()).type, "response.completed");
+  assert.equal(bodies.length, 2);
+  assert.ok(bodies[1].input.slice(0, 3).some((item) => item.output[0].type === "input_text"));
+  assert.deepEqual(bodies[1].input.at(-2), action);
+  assert.deepEqual(bodies[1].input.at(-1), current);
+  assert.equal(bodies[1].instructions, instructions);
+  assert.deepEqual(bodies[1].tools, tools);
+  peer.close();
+});
+
+test("duplicate screenshots in one tool result are sent only once", async (t) => {
+  let forwarded;
+  const { server, port } = await startServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    forwarded = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    sse(response, [
+      { type: "response.created", response: { id: "resp-dedup" } },
+      { type: "response.completed", response: { id: "resp-dedup", usage: {} } },
+    ]);
+  });
+  t.after(() => server.close());
+  const { peer } = await connect(port);
+  t.after(() => peer.socket.destroy());
+  const image = { type: "input_image", image_url: "data:image/jpeg;base64,AAAA", detail: "original" };
+  peer.sendJson(createRequest({ input: [{
+    type: "custom_tool_call_output", call_id: "capture", output: [
+      { type: "input_text", text: "screen" }, image, { ...image },
+      { ...image, image_url: "data:image/jpeg;base64,BBBB" },
+    ],
+  }] }));
+  assert.equal((await peer.nextJson()).type, "response.created");
+  assert.equal((await peer.nextJson()).type, "response.completed");
+  assert.deepEqual(forwarded.input[0].output, [
+    { type: "input_text", text: "screen" }, image,
+    { ...image, image_url: "data:image/jpeg;base64,BBBB" },
+  ]);
+  peer.close();
+});
+
+test("native detail errors retain the upstream explanation", async (t) => {
+  const { server, port } = await startServer(async (request, response) => {
+    for await (const _chunk of request) {}
+    response.writeHead(400, { "content-type": "application/json" });
+    response.end(JSON.stringify({ detail: "Too many images in this request." }));
+  });
+  t.after(() => server.close());
+  const { peer } = await connect(port);
+  t.after(() => peer.socket.destroy());
+  peer.sendJson(createRequest());
+  const error = await peer.nextJson();
+  assert.equal(error.status, 400);
+  assert.equal(error.error.message, "Too many images in this request.");
+  peer.close();
+});
+
+test("prewarm obeys a custom continuation cap without making a provider request", async (t) => {
+  let calls = 0;
+  const { server, port } = await startServer(async (request, response) => {
+    for await (const _chunk of request) {}
+    calls++;
+    sse(response, [{ type: "response.completed", response: { id: "unexpected", usage: {} } }]);
+  }, { maxMessageBytes: 1_024, maxContinuationBytes: 64 });
+  t.after(() => server.close());
+  const { peer } = await connect(port);
+  t.after(() => peer.socket.destroy());
+  peer.sendJson(createRequest({ generate: false, input: [{ role: "user", content: "文".repeat(100) }] }));
+  assert.equal((await peer.nextJson()).type, "response.created");
+  const prewarm = await peer.nextJson();
+  assert.equal(prewarm.type, "response.completed");
+  peer.sendJson(createRequest({ previous_response_id: prewarm.response.id, input: [] }));
+  const retry = await peer.nextJson();
+  assert.equal(retry.status, 409);
+  assert.equal(retry.error.code, "previous_response_not_found");
+  assert.equal(calls, 0);
+  peer.close();
+});
+
+test("reconstructed irreducible text and pending images respect the custom WebSocket cap", async (t) => {
+  for (const content of [
+    [{ type: "input_text", text: "文".repeat(200) }],
+    [{ type: "input_image", image_url: `data:image/png;base64,${"A".repeat(600)}` }],
+  ]) {
+    await t.test(content[0].type, async (t) => {
+      let calls = 0;
+      const { server, port } = await startServer(async (request, response) => {
+        for await (const _chunk of request) {}
+        calls++;
+        sse(response, [{ type: "response.completed", response: { id: "unexpected", usage: {} } }]);
+      }, { maxMessageBytes: 1_024 });
+      t.after(() => server.close());
+      const { peer } = await connect(port);
+      t.after(() => peer.socket.destroy());
+      const input = [{ role: "user", content }];
+      peer.sendJson(createRequest({ generate: false, input }));
+      assert.equal((await peer.nextJson()).type, "response.created");
+      const prewarm = await peer.nextJson();
+      peer.sendJson(createRequest({ previous_response_id: prewarm.response.id, input }));
+      const error = await peer.nextJson();
+      assert.equal(error.status, 413);
+      assert.equal(error.error.type, "request_too_large");
+      assert.equal(calls, 0);
+      peer.close();
+    });
+  }
+});
+
+test("WebSocket JSON nesting is bounded before parsing and ignores quoted delimiters", async (t) => {
+  let calls = 0;
+  const { server, port } = await startServer(async (request, response) => {
+    for await (const _chunk of request) {}
+    calls++;
+    sse(response, [
+      { type: "response.created", response: { id: "resp-nesting-control" } },
+      { type: "response.completed", response: { id: "resp-nesting-control", usage: {} } },
+    ]);
+  }, { maxMessageBytes: 2_048 });
+  t.after(() => server.close());
+  const { peer } = await connect(port);
+  t.after(() => peer.socket.destroy());
+  peer.sendJson(createRequest({ input: [{ role: "user", content: '\\"[{}]'.repeat(100) }] }));
+  assert.equal((await peer.nextJson()).type, "response.created");
+  assert.equal((await peer.nextJson()).type, "response.completed");
+  let deep = 0;
+  for (let index = 0; index < 300; index++) deep = [deep];
+  peer.sendJson(createRequest({ input: deep }));
+  const error = await peer.nextJson();
+  assert.equal(error.status, 400);
+  assert.equal(error.error.type, "invalid_request_error");
+  assert.equal(calls, 1, "excessive nesting must be rejected before an upstream request");
+  peer.close();
+});
+
 test("drops oversized continuation state so Codex retries the full request", async (t) => {
   let calls = 0;
   const { server, port } = await startServer(
@@ -1347,4 +1862,171 @@ test("aborts the internal HTTP request when the WebSocket disappears", async (t)
   await waitFor(() => requestStarted);
   socket.destroy();
   await waitFor(() => requestAborted);
+});
+
+test("releases the upgraded socket when the peer drops without a close frame", async (t) => {
+  const bulk = "x".repeat(8_192);
+  const { server, port } = await startServer(async (request, response) => {
+    sse(response, Array.from({ length: 6_000 }, (_, index) => ({
+      type: "response.output_text.delta",
+      delta: `${index}:${bulk}`,
+    })));
+  });
+  // Only the upgraded sockets: the peer's own HTTP re-entry keeps a
+  // keep-alive connection to this same server, which is not under test.
+  const accepted = [];
+  server.on("upgrade", (request, socket) => accepted.push(socket));
+  const clients = [];
+  t.after(() => {
+    for (const client of clients) client.socket.destroy();
+    server.close();
+  });
+  for (let index = 0; index < 4; index += 1) clients.push(await connect(port));
+  const [finished, reset, closed, stalled] = clients;
+  // A plain FIN, a reset, and a proper close frame: before the fix only the
+  // close frame released the server-side socket.
+  finished.socket.end();
+  reset.socket.resetAndDestroy();
+  closed.peer.close();
+  // A peer that stops reading until the kernel buffers are full, so a relayed
+  // frame is stuck in the socket, and then sends a FIN: waiting for that frame
+  // to flush would never finish.
+  stalled.socket.pause();
+  stalled.peer.sendJson(createRequest());
+  let progress = { bytes: -1, at: 0 };
+  await waitFor(() => {
+    const socket = accepted[3];
+    if (!socket?.writableNeedDrain) return false;
+    if (socket.bytesWritten !== progress.bytes) {
+      progress = { bytes: socket.bytesWritten, at: Date.now() };
+      return false;
+    }
+    return Date.now() - progress.at >= 250;
+  }, 10_000);
+  stalled.socket.end();
+  await waitFor(() => accepted.length === 4 && accepted.every((socket) => socket.destroyed), 5_000);
+});
+
+test("a transport end releases a backpressured socket after its close frame", async (t) => {
+  const bulk = "x".repeat(8_192);
+  const { server, port } = await startServer(async (request, response) => {
+    sse(response, Array.from({ length: 6_000 }, (_, index) => ({
+      type: "response.output_text.delta",
+      delta: `${index}:${bulk}`,
+    })));
+  });
+  let accepted;
+  server.on("upgrade", (request, socket) => { accepted = socket; });
+  const client = await connect(port);
+  t.after(() => {
+    client.socket.destroy();
+    accepted?.destroy();
+    server.close();
+  });
+  client.socket.pause();
+  client.peer.sendJson(createRequest());
+  let progress = { bytes: -1, at: 0 };
+  await waitFor(() => {
+    if (!accepted?.writableNeedDrain) return false;
+    if (accepted.bytesWritten !== progress.bytes) {
+      progress = { bytes: accepted.bytesWritten, at: Date.now() };
+      return false;
+    }
+    return Date.now() - progress.at >= 250;
+  }, 10_000);
+  // The close frame starts graceful disposal before this same write's FIN
+  // ends the readable side. The FIN must escalate even though closed is set.
+  client.peer.close();
+  await waitFor(() => accepted.destroyed, 5_000);
+});
+
+
+test("a completed SSE turn releases its WebSocket queue before HTTP EOF", async (t) => {
+  const bodies = [];
+  let firstCanceled = false;
+  const kept = { id: "msg-owned", type: "message", role: "assistant", content: [{ type: "output_text", text: "completed answer" }] };
+  const usage = { input_tokens: 11, output_tokens: 7 };
+  const { server, port } = await startServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    bodies.push(JSON.parse(Buffer.concat(chunks)));
+    if (bodies.length > 1) {
+      sse(response, [
+        { type: "response.created", response: { id: "resp-next" } },
+        { type: "response.completed", response: { id: "resp-next", status: "completed", output: [] } },
+      ]);
+      return;
+    }
+    response.on("close", () => { firstCanceled = true; });
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    for (const event of [
+      { type: "response.created", response: { id: "resp-owned" } },
+      { type: "response.output_item.done", output_index: 0, item: kept },
+      { type: "response.completed", response: { id: "resp-owned", status: "completed", output: [kept], usage } },
+    ]) response.write(`data: ${JSON.stringify(event)}\n\n`);
+    // Deliberately retain the HTTP body after the logical terminal.
+  });
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const { peer, socket } = await connect(port);
+  t.after(() => socket.destroy());
+  peer.sendJson(createRequest());
+  assert.equal((await peer.nextJson()).type, "response.created");
+  assert.deepEqual((await peer.nextJson()).item, kept);
+  const completed = await peer.nextJson();
+  assert.deepEqual(completed.response.usage, usage);
+  const nextInput = { type: "message", role: "user", content: "next request" };
+  peer.sendJson(createRequest({ previous_response_id: "resp-owned", input: [nextInput] }));
+  assert.equal((await peer.nextJson()).response.id, "resp-next");
+  assert.equal((await peer.nextJson()).type, "response.completed");
+  assert.equal(bodies.length, 2, "the second request must not wait for the old body to close itself");
+  assert.deepEqual(bodies[1].input.slice(-2), [kept, nextInput]);
+  await waitFor(() => firstCanceled);
+  peer.close();
+});
+
+
+test("post-terminal cleanup cannot own the queue or certify an unsuccessful continuation", async (t) => {
+  for (const terminal of [
+    { type: "response.completed", status: "completed", succeeds: true },
+    { type: "response.completed", status: "incomplete", succeeds: false },
+    { type: "response.done", status: "completed", succeeds: true },
+    { type: "response.cancelled", status: "cancelled", succeeds: false },
+    { type: "response.canceled", status: "canceled", succeeds: false },
+    { type: "response.error", status: "failed", succeeds: false },
+  ]) {
+    await t.test(`${terminal.type}/${terminal.status}`, async (subtest) => {
+      let calls = 0;
+      let cancellations = 0;
+      const { server, port } = await startServer(() => assert.fail("the synthetic fetch owns this response"), {
+        fetchImpl: async () => {
+          calls += 1;
+          const id = calls === 1 ? "resp-held-cleanup" : "resp-after-cleanup";
+          const frame = Buffer.from([
+            { type: "response.created", response: { id } },
+            { type: calls === 1 ? terminal.type : "response.completed", response: { id, status: calls === 1 ? terminal.status : "completed", output: [] } },
+          ].map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""));
+          return new Response(new ReadableStream({
+            start(controller) { controller.enqueue(frame); if (calls > 1) controller.close(); },
+            cancel() { cancellations += 1; return new Promise(() => {}); },
+          }), { headers: { "Content-Type": "text/event-stream" } });
+        },
+      });
+      const { peer, socket } = await connect(port);
+      subtest.after(() => { socket.destroy(); server.close(); });
+      peer.sendJson(createRequest());
+      assert.equal((await peer.nextJson()).type, "response.created");
+      assert.equal((await peer.nextJson()).response.status, terminal.status);
+      peer.sendJson(createRequest({ previous_response_id: "resp-held-cleanup", input: [] }));
+      if (!terminal.succeeds) {
+        assert.equal((await peer.nextJson()).error.code, "previous_response_not_found");
+        assert.equal(calls, 1);
+        peer.sendJson(createRequest());
+      }
+      assert.equal((await peer.nextJson()).response.id, "resp-after-cleanup");
+      assert.equal((await peer.nextJson()).type, "response.completed");
+      assert.equal(calls, 2);
+      assert.equal(cancellations, 1);
+      peer.close();
+    });
+  }
 });

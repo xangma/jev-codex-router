@@ -1,7 +1,27 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+test("semantic outcomes determine success while failed generation usage remains metered", () => {
+  const now = Date.now();
+  const events = ["completed", "failed", "incomplete", "canceled", "indeterminate"].map((generationOutcome) => ({
+    at: new Date(now).toISOString(), model: "custom/contract", provider: "custom",
+    meteringVersion: 1, status: 200, httpStatus: 200, generationOutcome,
+    inputTokens: 50, outputTokens: 2, totalTokens: 52,
+  }));
+  const result = aggregateProviderUsage(events, { now });
+  const custom = result.providers.find((provider) => provider.id === "custom");
+  assert.equal(custom.requests, 5);
+  assert.equal(custom.successfulRequests, 1);
+  assert.equal(custom.inputTokens, 250);
+  assert.equal(custom.outputTokens, 10);
+  assert.equal(custom.models[0].successfulRequests, 1);
+  assert.deepEqual(custom.outcomeCounts, { completed: 1, failed: 1, incomplete: 1, canceled: 1, indeterminate: 1 });
+  assert.equal(custom.legacyOutcomeRequests, 0);
+  assert.deepEqual(custom.models[0].outcomeCounts, custom.outcomeCounts);
+});
+
 import { aggregateProviderUsage, tokensGeneratedAfterFirstToken } from "../src/provider-usage.mjs";
+import { mergeTokenUsage } from "../src/response-usage.mjs";
 
 test("protocol variants never appear as separate usage providers", () => {
   const snapshot = aggregateProviderUsage([], { now: Date.parse("2026-07-21T18:00:00Z") });
@@ -223,6 +243,12 @@ test("publishes prefix-cache telemetry for the dashboard without inflating it", 
   assert.equal(deepseek.last24hRegularInputTokens, 20);
   assert.equal(deepseek.last24hCachedInputTokens, 130);
   assert.equal(deepseek.regularInputTokens + deepseek.cachedInputTokens, deepseek.inputTokens);
+  // A provider whose rows never carried cache telemetry has no hit rate, not a
+  // zero one; the per-provider flag lets the dashboard tell them apart (#826).
+  assert.equal(deepseek.cacheTelemetrySeen, true);
+  for (const provider of snapshot.providers) {
+    if (provider.id !== "deepseek") assert.equal(provider.cacheTelemetrySeen, false, provider.id);
+  }
   assert.deepEqual(deepseek.dailyUsageBuckets, [
     { startDate: utcDateKey("2026-07-20T18:00:00Z"), tokens: 100, requests: 1, inputTokens: 100, cachedInputTokens: 80, outputTokens: 0 },
     { startDate: utcDateKey("2026-07-21T17:00:00Z"), tokens: 50, requests: 2, inputTokens: 50, cachedInputTokens: 50, outputTokens: 0 },
@@ -294,6 +320,70 @@ test("uses billed retry totals without changing the selected response usage", ()
   assert.equal(grok.inputTokens, 301_000);
   assert.equal(grok.outputTokens, 270);
   assert.equal(grok.totalTokens, 301_270);
+});
+
+
+test("a retried turn's billed spend survives the merge into one row", () => {
+  // The two halves of the same turn, as the meter assembles them: each attempt
+  // reports the prompt it processed and, separately, what it billed. The row
+  // that reaches this aggregate has to carry the pair's cost, not one
+  // attempt's -- a turn sent twice is the one case where the difference is the
+  // whole point.
+  const usage = mergeTokenUsage(
+    { inputTokens: 50_000, outputTokens: 100, totalTokens: 50_100, billedInputTokens: 150_000, billedOutputTokens: 135 },
+    { inputTokens: 51_000, outputTokens: 100, totalTokens: 51_100, billedInputTokens: 151_000, billedOutputTokens: 135 },
+  );
+  const now = Date.parse("2026-09-21T12:00:00Z");
+  const snapshot = aggregateProviderUsage(
+    [{
+      meteringVersion: 1,
+      at: "2026-09-21T11:00:00Z",
+      provider: "grok-oauth",
+      model: "grok-oauth/grok-4.6",
+      status: 200,
+      ...usage,
+    }],
+    { days: 7, now },
+  );
+  const grok = snapshot.providers.find((provider) => provider.id === "grok-oauth");
+  assert.equal(grok.inputTokens, 301_000);
+  assert.equal(grok.outputTokens, 270);
+  assert.equal(grok.totalTokens, 301_270);
+});
+
+test("merging mixed billed and raw attempts preserves their separately aggregated spend", () => {
+  const now = Date.parse("2026-10-14T12:00:00Z");
+  const base = {
+    meteringVersion: 1,
+    at: "2026-10-14T11:00:00Z",
+    provider: "grok-oauth",
+    model: "grok-oauth/grok-4.6",
+    status: 200,
+  };
+  const raw = { inputTokens: 100, outputTokens: 20, totalTokens: 120 };
+  const cases = [
+    [{ ...raw, billedInputTokens: 250 }, raw],
+    [raw, { ...raw, billedOutputTokens: 45 }],
+    [{ ...raw, billedInputTokens: 0, billedOutputTokens: 0 }, raw],
+    [{ ...raw, billedInputTokens: 250 }, { ...raw, billedOutputTokens: 45 }],
+    [{ ...raw, billedInputTokens: 250, billedOutputTokens: 45 }, { ...raw, billedInputTokens: 250, billedOutputTokens: 45 }],
+    [raw, raw],
+    [raw, { ...raw, billedInputTokens: 250, billedOutputTokens: 45 }, raw],
+  ];
+  const totals = (usage) => ({ inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, totalTokens: usage.totalTokens });
+  const aggregate = (attempts) => aggregateProviderUsage(attempts.map((usage) => ({ ...base, ...usage })), { now })
+    .providers.find((provider) => provider.id === base.provider);
+  for (const [index, attempts] of cases.entries()) {
+    const separately = aggregate(attempts);
+    for (const ordered of [attempts, [...attempts].reverse()]) {
+      const merged = aggregate([ordered.reduce((usage, attempt) => mergeTokenUsage(usage, attempt))]);
+      assert.deepEqual(totals(merged), totals(separately), `provider totals for case ${index}`);
+      assert.deepEqual(totals(merged.models[0]), totals(separately.models[0]), `model totals for case ${index}`);
+      assert.deepEqual(merged.dailyUsageBuckets.map(({ requests: _requests, ...bucket }) => bucket),
+        separately.dailyUsageBuckets.map(({ requests: _requests, ...bucket }) => bucket), `daily totals for case ${index}`);
+      assert.equal(merged.last24hTokens, separately.last24hTokens, `rolling total for case ${index}`);
+    }
+  }
 });
 
 test("breaks provider usage down by model, heaviest first", () => {

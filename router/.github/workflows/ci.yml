@@ -4,7 +4,13 @@ name: CI
   push:
     branches: [main]
   pull_request: {}
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: Checks to run (runtime skips the Homebrew source install)
+        type: choice
+        default: all
+        options: [all, runtime]
 
 permissions:
   contents: read
@@ -30,7 +36,22 @@ jobs:
         if: runner.os == 'Linux'
         run: npx playwright install --with-deps chromium
       - run: npm run check
-      - run: npm test
+      - name: Test (POSIX)
+        if: runner.os != 'Windows'
+        run: npm test
+      - name: Test (Windows, bounded ACL helper concurrency)
+        if: runner.os == 'Windows'
+        env:
+          CODEX_ROUTER_WINDOWS_PRIVATE_SYNC_TIMEOUT_MS: 45000
+        # Private-file tests launch real PowerShell ACL helpers. Avoid starving
+        # their existing deadlines on shared runners; retain every test and
+        # all within-file request/race concurrency assertions.
+        # A cold PowerShell launch exceeded 15s on a shared Windows runner.
+        # Give only this test process the existing bounded startup allowance;
+        # the shipped 15s default and ACL verification remain unchanged.
+        env:
+          CODEX_ROUTER_WINDOWS_PRIVATE_SYNC_TIMEOUT_MS: "45000"
+        run: node --test --test-timeout=600000 --test-concurrency=2 test/*.test.mjs
       - run: npm audit --omit=dev --audit-level=high
       - name: Test the macOS tray
         if: runner.os == 'macOS'
@@ -93,7 +114,7 @@ jobs:
       - name: Set up Homebrew
         id: set-up-homebrew
         if: steps.changed.outputs.run == 'true'
-        uses: Homebrew/actions/setup-homebrew@f8d4222eb633e65c2a0157383cf80861fc7fae7f # 2026.09.07.1
+        uses: Homebrew/actions/setup-homebrew@61b401267256bb9c047d6d1481b176d5772a0ba7 # 2026.11.23.1
       - name: Cache Homebrew Bundler RubyGems
         id: cache-homebrew-gems
         if: steps.changed.outputs.run == 'true'
@@ -113,7 +134,7 @@ jobs:
   # Python dependency tree is large. Run this on the candidate stable commit
   # before opening the homebrew/core pull request.
   homebrew-install:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && (inputs.scope == 'all' || inputs.scope == '')
     strategy:
       fail-fast: false
       matrix:
@@ -122,7 +143,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Set up Homebrew
-        uses: Homebrew/actions/setup-homebrew@f8d4222eb633e65c2a0157383cf80861fc7fae7f # 2026.09.07.1
+        uses: Homebrew/actions/setup-homebrew@61b401267256bb9c047d6d1481b176d5772a0ba7 # 2026.11.23.1
       - name: Build and test the formula from source
         run: packaging/homebrew/check-core-readiness.sh --install
 
@@ -173,6 +194,9 @@ jobs:
           path: ${{ matrix.download_cache }}
           key: electron-builder-${{ runner.os }}-${{ hashFiles('apps/control-center/package-lock.json') }}
           restore-keys: electron-builder-${{ runner.os }}-
+      - name: Install router runtime dependencies for packaged smoke
+        working-directory: .
+        run: npm ci --omit=dev
       - name: Install Electron dependencies
         run: npm ci
       - name: Check Electron sources
@@ -388,11 +412,31 @@ jobs:
           set -euo pipefail
           app="$RUNNER_TEMP/Codex Router.app"
           outer="$app/Contents/MacOS/ModelRouterTray"
-          embedded="$app/Contents/Resources/Control Center.app/Contents/MacOS/Codex Router"
           log="$RUNNER_TEMP/model-router-macos-smoke.log"
 
           query_lifecycle() {
-            /usr/bin/env -u ELECTRON_RUN_AS_NODE "$embedded" --query-lifecycle
+            # A GUI query helper registers as this same macOS application. If
+            # it overlaps NSWorkspace.openApplication, LaunchServices can fail
+            # the real window launch. Observe the existing record without
+            # starting another application, using the exact same validator.
+            node scripts/query-control-center-lifecycle.mjs
+          }
+
+          diagnose_app_launch() {
+            /usr/bin/osascript -l JavaScript -e '
+              ObjC.import("AppKit");
+              const result = [];
+              for (const identifier of ["io.github.codex-router.tray", "io.github.codex-router.control-center"]) {
+                const apps = $.NSRunningApplication.runningApplicationsWithBundleIdentifier(identifier);
+                for (let index = 0; index < apps.count; index += 1) {
+                  const app = apps.objectAtIndex(index);
+                  result.push({ identifier, pid: Number(app.processIdentifier),
+                    finishedLaunching: Boolean(app.isFinishedLaunching),
+                    terminated: Boolean(app.isTerminated), bundlePath: app.bundleURL.path.js });
+                }
+              }
+              JSON.stringify(result);
+            ' >&2 || true
           }
 
           wait_for_lifecycle() {
@@ -401,7 +445,11 @@ jobs:
             expected_visible=$3
             last_state=
             for _ in {1..120}; do
-              last_state=$(query_lifecycle 2>/dev/null || true)
+              if ! last_state=$(query_lifecycle); then
+                diagnose_app_launch
+                cat "$log" >&2 || true
+                return 1
+              fi
               if node -e '
                 try {
                   const state = JSON.parse(process.argv[1]);
@@ -423,6 +471,7 @@ jobs:
             done
             printf 'Timed out waiting for Control Center lifecycle %s/%s/%s; last state: %s\n' \
               "$expected_running" "$expected_ready" "$expected_visible" "$last_state" >&2
+            diagnose_app_launch
             cat "$log" >&2 || true
             return 1
           }
@@ -484,11 +533,8 @@ jobs:
           }
           trap cleanup EXIT
 
-          sleep 1
-          if ! kill -0 "$pid" 2>/dev/null; then
-            wait "$pid" || true
-            cat "$log"
-            echo "Unified macOS host exited before its first reopen event." >&2
+          if ! node scripts/wait-macos-app-ready.mjs "$pid" "$app"; then
+            cat "$log" >&2 || true
             exit 1
           fi
 

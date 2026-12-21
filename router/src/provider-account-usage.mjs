@@ -3,13 +3,14 @@ import { readFileSync } from "node:fs";
 import { grokOAuthStatus, grokSessionEntry } from "./grok-oauth-status.mjs";
 import { ensureFreshGrokOAuthToken } from "./grok-oauth-session.mjs";
 import { ensureFreshKimiOAuthToken, kimiIdentityHeaders } from "./kimi-oauth-session.mjs";
+import { resolveKimiCodeEnvironment } from "./kimi-region.mjs";
 import {
   assertGitHubCopilotCredential,
   githubCopilotAccountHeaders,
 } from "./github-copilot-session.mjs";
 import { kimiOAuthStatus } from "./oauth-status.mjs";
 import { PROVIDERS } from "./model-registry.mjs";
-import { resolveProviderCredential } from "./provider-credentials.mjs";
+import { resolveProviderApiKeyForRequest } from "./provider-api-key-routing.mjs";
 import {
   OPENCODE_SESSION_FALLBACKS,
   openCodeSessionHeaders,
@@ -17,6 +18,14 @@ import {
 import { cooldownUntil } from "./rate-limit-headers.mjs";
 import { rateLimitSnapshotFor } from "./rate-limit-state.mjs";
 import { VERSION } from "./version.mjs";
+
+// Account views use the same non-committing pool preview as the request path.
+// A present unusable pool must not open an unrelated legacy account.
+async function accountCredential(providerOrId) {
+  const provider = typeof providerOrId === "string" ? PROVIDERS.get(providerOrId) : providerOrId;
+  const { credential } = await resolveProviderApiKeyForRequest(provider);
+  return credential;
+}
 
 const REQUEST_TIMEOUT_MS = 8_000;
 
@@ -104,6 +113,32 @@ export function kimiApiBalanceMetrics(payload, currency = "USD") {
       Number.isFinite(voucher) ? `Voucher ${voucher.toFixed(2)}` : undefined,
     ].filter(Boolean).join(" · "),
     available: payload.status !== false && (payload.code === undefined || payload.code === 0),
+  }];
+}
+
+// StepFun's GET /v1/accounts answers a prepaid or postpaid account with the
+// usable `balance` plus its cash/voucher split. A postpaid account's balance is
+// what is left of the billing arrangement rather than a wallet, so the account
+// type rides in the detail line instead of being flattened away.
+export function stepFunBalanceMetrics(payload, currency = "USD") {
+  const value = numberValue(payload?.balance);
+  if (!Number.isFinite(value)) return [];
+  const cash = numberValue(payload.total_cash_balance);
+  const voucher = numberValue(payload.total_voucher_balance);
+  const type = typeof payload.type === "string" && payload.type.trim()
+    ? payload.type.trim()
+    : undefined;
+  return [{
+    kind: "balance",
+    label: "API balance",
+    value,
+    currency,
+    detail: [
+      type === "prepaid" ? "Prepaid" : type === "postpaid" ? "Postpaid" : undefined,
+      Number.isFinite(cash) ? `Cash ${cash.toFixed(2)}` : undefined,
+      Number.isFinite(voucher) ? `Voucher ${voucher.toFixed(2)}` : undefined,
+    ].filter(Boolean).join(" · "),
+    available: true,
   }];
 }
 
@@ -288,7 +323,7 @@ export function opencodeGoUsageMetrics(payload) {
 
 // Command Code's billing API reports plan windows as used/cap credit
 // counters; resetAt is an epoch that stays 0 until the window first opens.
-export function commandCodeCreditsMetrics(payload) {
+export function commandCodeCreditsMetrics(payload, { summary, subscription } = {}) {
   const windows = payload?.windowLimits;
   if (!windows || typeof windows !== "object") return [];
   const windowMetric = (label, detail) => {
@@ -334,7 +369,53 @@ export function commandCodeCreditsMetrics(payload) {
     ...balance,
     windowMetric("5-hour limit", windows.fiveHour),
     windowMetric("Weekly limit", windows.weekly),
+    commandCodeMonthlyMetric(credits, summary, subscription),
   ].filter(Boolean);
+}
+
+// The credits route carries no monthly window and no monthly grant, only the
+// remaining plan balance. The billing-period spend from the usage summary plus
+// that remainder recovers the grant without a plan table; the subscription
+// supplies the period end. Any missing piece yields no metric rather than a
+// confident percentage, and a past-due subscription is not metered at all,
+// matching the provider's own Studio page.
+function commandCodeMonthlyMetric(credits, summary, subscription) {
+  const remaining = numberValue(credits?.monthlyCredits);
+  const used = numberValue(summary?.totalMonthlyCredits);
+  if (!Number.isFinite(remaining) || !Number.isFinite(used) || remaining < 0 || used < 0) return undefined;
+  const limit = remaining + used;
+  if (limit <= 0) return undefined;
+  const plan = commandCodeSubscription(subscription);
+  if (plan?.status === "past_due") return undefined;
+  const periodEnd = plan?.currentPeriodEnd;
+  const resetRaw = typeof periodEnd === "string" && !/^\d+$/.test(periodEnd.trim())
+    ? Date.parse(periodEnd)
+    : numberValue(periodEnd);
+  const resetMs = Number.isFinite(resetRaw) && resetRaw > 0
+    ? resetRaw > 1e12 ? resetRaw : resetRaw * 1_000
+    : undefined;
+  return quotaMetric(
+    "Monthly limit",
+    {
+      limit,
+      used,
+      remaining,
+      ...(resetMs !== undefined ? { resetTime: new Date(resetMs).toISOString() } : {}),
+    },
+    "credits",
+  );
+}
+
+function commandCodeSubscription(payload) {
+  const list = Array.isArray(payload)
+    ? payload
+    : Array.isArray(payload?.subscriptions)
+      ? payload.subscriptions
+      : payload && typeof payload === "object"
+        ? [payload.subscription ?? payload]
+        : [];
+  const entries = list.filter((entry) => entry && typeof entry === "object");
+  return entries.find((entry) => entry.status === "active" || entry.status === "trialing") ?? entries[0];
 }
 
 // Venice funds inference from three independent pools -- funded USD, VCU from
@@ -468,7 +549,7 @@ async function requestJson(url, key, headers = {}, fetchImpl = fetch) {
 }
 
 async function deepSeekAccount(fetchImpl) {
-  const credential = resolveProviderCredential("deepseek");
+  const credential = await accountCredential("deepseek");
   if (!credential) return { status: "not-configured", source: "official-api", metrics: [] };
   const configuredBase = process.env.DEEPSEEK_API_BASE_URL?.trim();
   if (configuredBase && new URL(configuredBase).origin !== "https://api.deepseek.com") {
@@ -492,7 +573,7 @@ async function deepSeekAccount(fetchImpl) {
 // and this probe is parameterized rather than pinned to one of them.
 async function kimiApiAccount(fetchImpl, providerId = "kimi-api") {
   const provider = PROVIDERS.get(providerId);
-  const credential = resolveProviderCredential(provider);
+  const credential = await accountCredential(provider);
   if (!credential) return { status: "not-configured", source: "official-api", metrics: [] };
   const baseURL = (process.env[provider.baseUrlEnv] || provider.baseUrl).replace(/\/+$/, "");
   const host = new URL(baseURL).hostname;
@@ -506,9 +587,30 @@ async function kimiApiAccount(fetchImpl, providerId = "kimi-api") {
   return { status: "available", source: "official-api", metrics };
 }
 
+// Both StepFun platforms publish the same account endpoint on their own host.
+// The China console bills in CNY, the global one in USD, and a custom base URL
+// is never queried: an operator-pointed endpoint is not StepFun's billing API.
+async function stepFunAccount(fetchImpl, providerId) {
+  const provider = PROVIDERS.get(providerId);
+  const credential = await accountCredential(provider);
+  if (!credential) return { status: "not-configured", source: "official-api", metrics: [] };
+  const baseURL = (process.env[provider.baseUrlEnv] || provider.baseUrl).replace(/\/+$/, "");
+  const host = new URL(baseURL).hostname;
+  if (!new Set(["api.stepfun.ai", "api.stepfun.com"]).has(host)) {
+    return withHeaderQuota(
+      providerId,
+      localOnly("Account balance is unavailable for a custom StepFun endpoint"),
+    );
+  }
+  const payload = await requestJson(`${baseURL}/accounts`, credential.value, {}, fetchImpl);
+  const metrics = stepFunBalanceMetrics(payload, host === "api.stepfun.com" ? "CNY" : "USD");
+  if (!metrics.length) throw new Error("StepFun account response did not include a balance");
+  return { status: "available", source: "official-api", metrics };
+}
+
 async function chutesAccount(fetchImpl) {
   const provider = PROVIDERS.get("chutes");
-  const credential = resolveProviderCredential(provider);
+  const credential = await accountCredential(provider);
   if (!credential) return { status: "not-configured", source: "official-api", metrics: [] };
   const baseURL = (process.env[provider.baseUrlEnv] || provider.baseUrl).replace(/\/+$/, "");
   if (new URL(baseURL).origin !== "https://llm.chutes.ai") {
@@ -544,7 +646,7 @@ async function chutesAccount(fetchImpl) {
 
 async function opencodeGoAccount(fetchImpl) {
   const provider = PROVIDERS.get("opencode-go");
-  const credential = resolveProviderCredential(provider);
+  const credential = await accountCredential(provider);
   if (!credential) return { status: "not-configured", source: "official-api", metrics: [] };
   const baseURL = (process.env[provider.baseUrlEnv] || provider.baseUrl).replace(/\/+$/, "");
   if (new URL(baseURL).origin !== "https://opencode.ai") {
@@ -563,20 +665,23 @@ const MINIMAX_ACCOUNT_HOSTS = new Set(["api.minimax.io", "api.minimaxi.com"]);
 
 async function minimaxTokenPlanAccount(fetchImpl) {
   const provider = PROVIDERS.get("minimax-token-plan");
-  const credential = resolveProviderCredential(provider);
+  const credential = await accountCredential(provider);
   if (!credential) return { status: "not-configured", source: "official-api", metrics: [] };
   const baseURL = (process.env[provider.baseUrlEnv] || provider.baseUrl).replace(/\/+$/, "");
   if (!MINIMAX_ACCOUNT_HOSTS.has(new URL(baseURL).hostname)) {
     return localOnly("Plan usage is unavailable for a custom MiniMax endpoint");
   }
-  const payload = await requestJson(`${baseURL}/coding_plan/remains`, credential.value, {}, fetchImpl);
+  let payload;
+  try {
+    payload = await requestJson(`${baseURL}/coding_plan/remains`, credential.value, {}, fetchImpl);
+  } catch (error) {
+    // JSON parser errors can quote the upstream body, including an echoed key.
+    if (error instanceof SyntaxError) throw new Error("MiniMax coding plan response was not valid JSON");
+    throw error;
+  }
   const status = payload?.base_resp?.status_code;
   if (status !== undefined && status !== 0) {
-    throw new Error(
-      typeof payload?.base_resp?.status_msg === "string" && payload.base_resp.status_msg
-        ? payload.base_resp.status_msg
-        : `MiniMax coding plan API returned status ${status}`,
-    );
+    throw new Error(`MiniMax coding plan API returned status ${Number.isInteger(status) ? status : "unknown"}`);
   }
   const metrics = minimaxQuotaMetrics(payload);
   if (!metrics.length) throw new Error("MiniMax coding plan response was incomplete");
@@ -586,11 +691,12 @@ async function minimaxTokenPlanAccount(fetchImpl) {
 async function kimiOAuthAccount(fetchImpl) {
   const status = kimiOAuthStatus();
   if (!status.configured) return { status: "not-configured", source: "official-api", metrics: [] };
-  const accessToken = await ensureFreshKimiOAuthToken();
+  const context = resolveKimiCodeEnvironment();
+  const accessToken = await ensureFreshKimiOAuthToken({ context });
   const payload = await requestJson(
-    "https://api.kimi.com/coding/v1/usages",
+    `${context.apiBase}/usages`,
     accessToken,
-    kimiIdentityHeaders(),
+    kimiIdentityHeaders(context),
     fetchImpl,
   );
   const metrics = kimiQuotaMetrics(payload);
@@ -744,7 +850,7 @@ export function zaiQuotaMetrics(data) {
 }
 
 async function zaiCodingAccount(fetchImpl) {
-  const credential = resolveProviderCredential("zai-coding");
+  const credential = await accountCredential("zai-coding");
   if (!credential) return { status: "not-configured", source: "official-api", metrics: [] };
   const response = await fetchImpl(ZAI_QUOTA_URL, {
     headers: {
@@ -755,11 +861,7 @@ async function zaiCodingAccount(fetchImpl) {
   });
   const payload = await response.json().catch(() => ({}));
   if (!response.ok || payload?.success !== true || payload?.code !== 200) {
-    throw new Error(
-      typeof payload?.msg === "string" && payload.msg
-        ? payload.msg
-        : `Z.ai quota API returned HTTP ${response.status}`,
-    );
+    throw new Error(`Z.ai quota API returned HTTP ${response.status}`);
   }
   const metrics = zaiQuotaMetrics(payload.data);
   if (!metrics.length) throw new Error("Z.ai quota response was incomplete");
@@ -779,7 +881,7 @@ async function zaiCodingAccount(fetchImpl) {
 // Studio link and observed router traffic instead of an error state.
 async function commandCodeAccount(fetchImpl) {
   const provider = PROVIDERS.get("commandcode");
-  const credential = resolveProviderCredential(provider);
+  const credential = await accountCredential(provider);
   if (!credential) return { status: "not-configured", source: "official-api", metrics: [] };
   const fallback = (message) => ({
     ...withHeaderQuota("commandcode", localOnly(message)),
@@ -790,13 +892,13 @@ async function commandCodeAccount(fetchImpl) {
     return fallback("Account usage is unavailable for a custom Command Code endpoint");
   }
   try {
-    const payload = await requestJson(
-      "https://api.commandcode.ai/alpha/billing/credits",
-      credential.value,
-      {},
-      fetchImpl,
-    );
-    const metrics = commandCodeCreditsMetrics(payload);
+    const read = (route) => requestJson(`https://api.commandcode.ai/alpha/${route}`, credential.value, {}, fetchImpl);
+    const [payload, summary, subscription] = await Promise.all([
+      read("billing/credits"),
+      read("usage/summary").catch(() => undefined),
+      read("billing/subscriptions").catch(() => undefined),
+    ]);
+    const metrics = commandCodeCreditsMetrics(payload, { summary, subscription });
     if (!metrics.length) {
       return fallback("Command Code reported no plan windows; showing router traffic");
     }
@@ -812,7 +914,7 @@ async function commandCodeAccount(fetchImpl) {
 }
 
 async function githubCopilotAccount(fetchImpl) {
-  const credential = resolveProviderCredential("github-copilot");
+  const credential = await accountCredential("github-copilot");
   if (!credential) return { status: "not-configured", source: "official-api", metrics: [] };
   const token = assertGitHubCopilotCredential(credential.value);
   const response = await fetchImpl("https://api.github.com/copilot_internal/user", {
@@ -839,7 +941,7 @@ async function githubCopilotAccount(fetchImpl) {
 
 async function veniceAccount(fetchImpl) {
   const provider = PROVIDERS.get("venice");
-  const credential = resolveProviderCredential(provider);
+  const credential = await accountCredential(provider);
   if (!credential) return { status: "not-configured", source: "official-api", metrics: [] };
   const fallback = (message) => ({
     ...withHeaderQuota("venice", localOnly(message)),
@@ -875,7 +977,7 @@ async function veniceAccount(fetchImpl) {
 
 async function openRouterAccount(fetchImpl) {
   const provider = PROVIDERS.get("openrouter");
-  const credential = resolveProviderCredential(provider);
+  const credential = await accountCredential(provider);
   if (!credential) return { status: "not-configured", source: "official-api", metrics: [] };
   const fallback = (message) => ({
     ...withHeaderQuota("openrouter", localOnly(message)),
@@ -916,10 +1018,13 @@ async function accountUsageFor(providerId, fetchImpl) {
     if (providerId === "kimi-api" || providerId === "kimi-api-cn") {
       return await kimiApiAccount(fetchImpl, providerId);
     }
+    if (providerId === "stepfun-api" || providerId === "stepfun-api-cn") {
+      return await stepFunAccount(fetchImpl, providerId);
+    }
     if (providerId === "kimi-oauth") return await kimiOAuthAccount(fetchImpl);
     if (providerId === "grok-oauth") return await grokOAuthAccount(fetchImpl);
     if (providerId === "grok-api") {
-      return resolveProviderCredential("grok-api")
+      return await accountCredential("grok-api")
         ? withHeaderQuota(
             providerId,
             localOnly("xAI API account balance is unavailable; showing router traffic"),
@@ -927,7 +1032,7 @@ async function accountUsageFor(providerId, fetchImpl) {
         : { status: "not-configured", source: "official-api", metrics: [] };
     }
     if (providerId === "anthropic-api") {
-      return resolveProviderCredential("anthropic-api")
+      return await accountCredential("anthropic-api")
         ? withHeaderQuota(
             providerId,
             localOnly("Anthropic API account balance is unavailable; showing router traffic"),
@@ -939,7 +1044,7 @@ async function accountUsageFor(providerId, fetchImpl) {
       // The quota route zai-coding polls reports a Coding Plan's windows; a
       // pay-per-token platform key has no plan behind it and Z.ai publishes no
       // balance API, so link the billing page instead of inventing a number.
-      return resolveProviderCredential("zai-api")
+      return await accountCredential("zai-api")
         ? {
             ...withHeaderQuota(
               providerId,
@@ -952,7 +1057,7 @@ async function accountUsageFor(providerId, fetchImpl) {
     if (providerId === "qwen-plan") {
       // Alibaba plan quotas are only visible behind a console session; never
       // import browser cookies. Link to the console instead.
-      return resolveProviderCredential("qwen-plan")
+      return await accountCredential("qwen-plan")
         ? {
             ...withHeaderQuota(
               providerId,
@@ -963,7 +1068,7 @@ async function accountUsageFor(providerId, fetchImpl) {
         : { status: "not-configured", source: "official-api", metrics: [] };
     }
     if (providerId === "ollama-cloud") {
-      return resolveProviderCredential("ollama-cloud")
+      return await accountCredential("ollama-cloud")
         ? {
             ...withHeaderQuota(
               providerId,
@@ -976,12 +1081,20 @@ async function accountUsageFor(providerId, fetchImpl) {
     if (providerId === "commandcode") return await commandCodeAccount(fetchImpl);
     if (providerId === "venice") return await veniceAccount(fetchImpl);
     if (providerId === "openrouter") return await openRouterAccount(fetchImpl);
+    if (providerId === "aimlapi") {
+      return await accountCredential("aimlapi")
+        ? {
+            ...localOnly("Showing router traffic; check AI/ML API for account usage and limits"),
+            dashboardUrl: "https://aimlapi.com/app/",
+          }
+        : { status: "not-configured", source: "official-api", metrics: [] };
+    }
     if (providerId === "nousresearch") {
       // Nous Portal shows credits and the subscription tier only in the
       // browser: the inference API answers 404 on both /credits and /key, so
       // there is no number to fetch and inventing one would be worse than the
       // link. Router traffic still fills the usage card.
-      return resolveProviderCredential("nousresearch")
+      return await accountCredential("nousresearch")
         ? {
             ...withHeaderQuota(
               providerId,

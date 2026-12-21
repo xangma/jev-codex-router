@@ -9,6 +9,38 @@ const MAX_PRECONTENT_MS = 30_000;
 // Bound its unfinished frame separately from the accumulated prelude hold.
 const MAX_INCOMPLETE_EVENT_BYTES = 10 * 1024 * 1024;
 
+// The pre-content budget has to cover the prefill, and the prefill scales with
+// the prompt. A 577k-token request legitimately spends 70-130s before the first
+// content byte, and a flat budget reads that as an empty completion: measured
+// 2026-09-21, a routed client whose context had grown to ~577k tokens was
+// answered with explicit `precontent_limit` 502s while the same requests
+// succeeded whenever the prefill happened to fit the budget.
+//
+// Scale the budget with the request size so small turns keep failing fast while
+// large ones get the time their prefill needs. Tokens are estimated at the
+// usual four bytes per token; the allowance only ever grows, and never past
+// `maxMs` (unless the configured base is already larger, which is the
+// operator's explicit choice).
+export const PRELUDE_MS_PER_THOUSAND_TOKENS = 150;
+export const PRELUDE_BUDGET_MAX_MS = 600_000;
+
+export function preludeBudgetMs({
+  baseMs,
+  requestBytes = 0,
+  perThousandTokensMs = PRELUDE_MS_PER_THOUSAND_TOKENS,
+  maxMs = PRELUDE_BUDGET_MAX_MS,
+} = {}) {
+  const base = Number.isFinite(baseMs) && baseMs >= 0 ? baseMs : 0;
+  const bytes = Number.isFinite(requestBytes) && requestBytes > 0 ? requestBytes : 0;
+  const rate =
+    Number.isFinite(perThousandTokensMs) && perThousandTokensMs >= 0
+      ? perThousandTokensMs
+      : PRELUDE_MS_PER_THOUSAND_TOKENS;
+  const scaled = base + (bytes / 4 / 1000) * rate;
+  const ceiling = Math.max(Number.isFinite(maxMs) && maxMs > 0 ? maxMs : PRELUDE_BUDGET_MAX_MS, base);
+  return Math.max(base, Math.min(ceiling, Math.round(scaled)));
+}
+
 export class EmptyCompletionPreludeLimitError extends Error {
   constructor(kind) {
     super(
@@ -45,18 +77,6 @@ function isTerminalEvent(eventType, dataText) {
 
 const FAILURE_TERMINAL_EVENT_TYPES = new Set(["error", "response.failed", "response.incomplete"]);
 
-// An upstream that states the turn failed: a typed failure event, or an
-// untyped `data:` payload whose JSON names one.
-function isFailureTerminalEvent(eventType, dataText) {
-  if (FAILURE_TERMINAL_EVENT_TYPES.has(eventType)) return true;
-  if (eventType !== undefined || !dataText || dataText === "[DONE]") return false;
-  try {
-    return FAILURE_TERMINAL_EVENT_TYPES.has(JSON.parse(dataText)?.type);
-  } catch {
-    return false;
-  }
-}
-
 function sseFields(block) {
   let eventType = undefined;
   const dataLines = [];
@@ -67,12 +87,19 @@ function sseFields(block) {
       dataLines.push(value.startsWith(" ") ? value.slice(1) : value);
     }
   }
-  return {
-    eventType,
-    // The SSE algorithm joins repeated data fields with a line feed before
-    // dispatch. Overwriting them truncates valid multiline JSON.
-    dataText: dataLines.length ? dataLines.join("\n") : undefined,
-  };
+  // Resolve the event name once for both guards. Responses gateways may use
+  // data-only frames or the generic SSE message name; their JSON type has the
+  // same meaning for content, liveness, failure and terminal suppression.
+  const dataText = dataLines.length ? dataLines.join("\n") : undefined;
+  if ((!eventType || eventType === "message") && dataText && dataText !== "[DONE]") {
+    try {
+      const type = JSON.parse(dataText)?.type;
+      if (typeof type === "string") eventType = type;
+    } catch {
+      // Malformed data remains indeterminate; never infer an empty turn.
+    }
+  }
+  return { eventType, dataText };
 }
 
 function nextSseBlock(buffer) {
@@ -246,12 +273,11 @@ function partHasContent(part) {
 
 function itemHasContent(item) {
   if (!item || typeof item !== "object") return false;
-  if (item.type === "reasoning") return false;
-  // Native tool_search_call (including calls restored by NamespaceToolCallTransform)
-  // and other tool items are output even without assistant text. Unknown typed
-  // items are not proof of emptiness either: preserve them for the client to
-  // validate, rather than silently replaying a possibly executable tool call.
-  if (item.type && item.type !== "message") return true;
+  // Namespace restoration turns the Chat search relay back into this native
+  // client action before the guard runs. Treating it as empty hides discovery
+  // from the client and repeats the same generation without its tool result.
+  if (["function_call", "custom_tool_call", "tool_search_call"].includes(item.type)) return true;
+  if (item.type && item.type !== "message") return false;
   if (Array.isArray(item.content)) return item.content.some(partHasContent);
   return partHasContent(item);
 }
@@ -661,7 +687,7 @@ export class EmptyCompletionGuard extends Transform {
     // completion. Holding it would only delay the error the client needs
     // (until the prelude or stall timer, which then reports a second failure),
     // and retrying it would replay a request the provider already refused.
-    if (isFailureTerminalEvent(eventType, dataText)) {
+    if (FAILURE_TERMINAL_EVENT_TYPES.has(eventType)) {
       this.#clearTimer();
       this.#release();
       // A stream already released for liveness or a time limit stops parsing
@@ -764,7 +790,7 @@ export class EmptyCompletionGuard extends Transform {
     if (!dataText || dataText === "[DONE]") return false;
     try {
       const data = JSON.parse(dataText);
-      return isLivenessEvent(eventType ?? data?.type, data);
+      return isLivenessEvent(eventType, data);
     } catch {
       return false;
     }
@@ -774,7 +800,7 @@ export class EmptyCompletionGuard extends Transform {
     if (!dataText || dataText === "[DONE]") return false;
     try {
       const data = JSON.parse(dataText);
-      return isContentEvent(eventType ?? data?.type, data);
+      return isContentEvent(eventType, data);
     } catch {
       // Indeterminate, not "no content": the payload could not be parsed, so
       // the absence of recognized content says nothing about whether the turn

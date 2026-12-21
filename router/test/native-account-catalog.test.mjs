@@ -16,6 +16,24 @@ const headersProvider = async () => ({
 });
 const noLock = (operation) => operation();
 
+test("an installed-client version change persists its metadata even when models are identical", () =>
+  withCache(async (cachePath) => {
+    const models = [{ slug: "gpt-stable" }];
+    const now = Date.parse("2026-09-06T00:00:00.000Z");
+    writeFileSync(cachePath, JSON.stringify(fixtureCache(models, { client_version: "0.152.0" })));
+    const result = await refreshNativeAccountCatalog({
+      cachePath, version: "0.153.2", now, headersProvider, discoveryOff: () => false, lock: noLock,
+      fetchImpl: async () => new Response(JSON.stringify({ models }), { status: 200 }),
+    });
+    assert.equal(result.status, "revalidated");
+    assert.equal(JSON.parse(readFileSync(cachePath, "utf8")).client_version, "0.153.2");
+    const next = await refreshNativeAccountCatalog({
+      cachePath, version: "0.153.2", now: now + 1, discoveryOff: () => false, lock: noLock,
+      fetchImpl() { assert.fail("the refreshed same-client cache must not fetch again"); },
+    });
+    assert.equal(next.status, "fresh");
+  }));
+
 function fixtureCache(models, overrides = {}) {
   return {
     fetched_at: "2026-08-01T00:00:00.000Z",
@@ -164,7 +182,6 @@ test("discovery-disabled refresh reads no cache, credential, version, or network
   const result = await refreshNativeAccountCatalog({
     cachePath: new Proxy({}, { get: forbidden }),
     discoveryOff: () => true,
-    sharingEnabled: () => false,
     lock: forbidden,
     versionProvider: forbidden,
     headersProvider: forbidden,
@@ -233,6 +250,29 @@ test("an account switch during the request cannot overwrite the new account cach
       }),
       fetchImpl: async () => new Response(JSON.stringify({
         models: [{ slug: "gpt-from-old-account" }],
+      }), { status: 200 }),
+    });
+    assert.equal(result.status, "failed");
+    assert.equal(readFileSync(cachePath, "utf8"), contents);
+  }));
+
+test("a same-workspace login switch during the request cannot overwrite the new user's cache", () =>
+  withCache(async (cachePath) => {
+    const contents = JSON.stringify(fixtureCache([{ slug: "gpt-before-switch" }]));
+    writeFileSync(cachePath, contents);
+    let reads = 0;
+    const result = await refreshNativeAccountCatalog({
+      cachePath,
+      force: true,
+      version: "0.153.2",
+      discoveryOff: () => false,
+      lock: noLock,
+      headersProvider: async () => ({
+        authorization: `Bearer ${reads++ === 0 ? ACCESS : "different-user-token"}`,
+        "chatgpt-account-id": ACCOUNT,
+      }),
+      fetchImpl: async () => new Response(JSON.stringify({
+        models: [{ slug: "gpt-from-old-user" }],
       }), { status: 200 }),
     });
     assert.equal(result.status, "failed");
@@ -417,30 +457,4 @@ test("an unparseable version on either side never blocks a refresh", () =>
       fetchImpl: async () => new Response(JSON.stringify({ models }), { status: 200 }),
     });
     assert.equal(result.status, "updated");
-  }));
-
-
-test("explicit native consent permits only the fixed account catalog under no-discovery", () =>
-  withCache(async (cachePath) => {
-    let calls = 0;
-    const result = await refreshNativeAccountCatalog({
-      cachePath, force: true, version: "0.153.2", headersProvider,
-      discoveryOff: () => true, sharingEnabled: () => true, lock: noLock,
-      fetchImpl: async (url, init) => {
-        calls += 1;
-        assert.equal(new URL(url).origin, "https://chatgpt.com");
-        assert.equal(new URL(url).pathname, "/backend-api/codex/models");
-        assert.equal(init.redirect, "manual");
-        return new Response(JSON.stringify({ models: [{ slug: "gpt-6-luna" }] }));
-      },
-    });
-    assert.equal(result.status, "updated");
-    assert.equal(calls, 1);
-    let consented = true;
-    const revoked = await refreshNativeAccountCatalog({
-      cachePath, discoveryOff: () => true, sharingEnabled: () => consented,
-      lock: (operation) => { consented = false; return operation(); },
-      fetchImpl: () => { throw new Error("revoked consent reached transport"); },
-    });
-    assert.deepEqual(revoked, { status: "disabled" });
   }));

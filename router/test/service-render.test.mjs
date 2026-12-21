@@ -26,6 +26,7 @@ function serviceEnv(platform, testRoot, target = "codex") {
     CODEX_ROUTER_STATE_DIR: path.join(testRoot, "router state"),
     MODEL_ROUTER_STATE_DIR: path.join(testRoot, `${target} router state`),
     MODEL_ROUTER_TARGET: target,
+    MODEL_ROUTER_LAUNCH_AGENTS_DIR: path.join(testRoot, "LaunchAgents"),
     CODEX_ROUTER_SERVICE_PLATFORM: platform,
     XDG_CONFIG_HOME: path.join(testRoot, "xdg config"),
   };
@@ -56,22 +57,156 @@ function render(script, platform, testRoot, target = "codex", sourceRoot = root)
   return serviceCommand(script, platform, testRoot, "render", target, sourceRoot);
 }
 
-test("service regeneration retains persisted hook opt-in on all platforms", () => {
+test("macOS service regeneration preserves only the selected archive directory", {
+  skip: process.platform !== "darwin",
+}, () => {
+  const testRoot = mkdtempSync(path.join(os.tmpdir(), "archive-service-"));
+  const agents = path.join(testRoot, "LaunchAgents");
+  const file = path.join(agents, "io.github.codex-router.plist");
+  const key = "MODEL_ROUTER_TOOL_RESULT_RETENTION_DIR";
+  const directory = path.join(testRoot, "Archive & <evidence> 'quoted'", "results ");
+  const output = command => JSON.parse(execFileSync("/usr/bin/plutil", [
+    "-convert", "json", "-o", "-", "-",
+  ], { input: command, encoding: "utf8" })).EnvironmentVariables;
+  const run = (command, value) => serviceCommand("service-macos.mjs", "darwin", testRoot,
+    command, "codex", root, { [key]: value });
+  try {
+    const fresh = output(run("render", undefined));
+    assert.equal(Object.hasOwn(fresh, key), false);
+    assert.equal(existsSync(agents), false, "render must not write service state");
+    const configured = run("render", directory);
+    assert.equal(output(configured)[key], directory, "preserve path characters exactly");
+    mkdirSync(agents);
+    writeFileSync(file, configured.replace("<key>PATH</key>",
+      "<key>UNRELATED_SETTING</key><string>must-not-be-copied</string><key>PATH</key>"));
+    execFileSync("/usr/bin/plutil", ["-convert", "binary1", file]);
+    assert.equal(output(run("render", undefined))[key], directory);
+    run("install", undefined);
+    let saved = output(readFileSync(file, "utf8"));
+    assert.equal(saved[key], directory, "maintenance without the original shell keeps the path");
+    assert.equal(Object.hasOwn(saved, "UNRELATED_SETTING"), false);
+    const replacement = path.join(testRoot, "different archive");
+    run("install", replacement);
+    assert.equal(output(readFileSync(file, "utf8"))[key], replacement);
+    run("install", "");
+    saved = output(readFileSync(file, "utf8"));
+    assert.equal(Object.hasOwn(saved, key), false, "explicit empty value resets to default");
+    run("install", undefined);
+    assert.equal(Object.hasOwn(output(readFileSync(file, "utf8")), key), false,
+      "a reset survives later maintenance");
+    assert.equal(statSync(file).mode & 0o777, 0o600);
+  } finally {
+    rmSync(testRoot, { recursive: true, force: true });
+  }
+});
+
+test("macOS invalid saved archive settings fail before service or state replacement", {
+  skip: process.platform !== "darwin",
+}, () => {
+  const testRoot = mkdtempSync(path.join(os.tmpdir(), "archive-service-invalid-"));
+  const agents = path.join(testRoot, "LaunchAgents");
+  const file = path.join(agents, "io.github.codex-router.plist");
+  const state = path.join(testRoot, "codex router state");
+  const attempts = path.join(state, "startup-attempts.json");
+  const marker = JSON.stringify({ version: 1, consecutiveFailures: 3, lastFailureAt: 123,
+    nextAttemptNotBefore: 456 });
+  const key = "MODEL_ROUTER_TOOL_RESULT_RETENTION_DIR";
+  try {
+    mkdirSync(agents);
+    mkdirSync(state);
+    for (const contents of ["not a plist", `<plist version="1.0"><dict><key>EnvironmentVariables</key><dict><key>${key}</key><integer>42</integer></dict></dict></plist>`]) {
+      writeFileSync(file, contents);
+      writeFileSync(attempts, marker);
+      const result = spawnSync(process.execPath, [path.join(root, "src/service-macos.mjs"), "install"], {
+        cwd: root, encoding: "utf8", env: { ...serviceEnv("darwin", testRoot), [key]: undefined },
+      });
+      assert.notEqual(result.status, 0);
+      assert.match(result.stderr, /Cannot preserve the archive directory/);
+      assert.equal(readFileSync(file, "utf8"), contents);
+      assert.equal(readFileSync(attempts, "utf8"), marker, "preflight precedes startup-state reset");
+      assert.doesNotMatch(result.stderr, /not a plist|<integer>/, "never echo saved configuration");
+    }
+    // An explicit replacement can recover from an unusable prior definition.
+    serviceCommand("service-macos.mjs", "darwin", testRoot, "install", "codex", root, { [key]: "" });
+    assert.doesNotMatch(readFileSync(file, "utf8"), /MODEL_ROUTER_TOOL_RESULT_RETENTION_DIR/);
+    const original = path.join(testRoot, "original.plist");
+    const contents = readFileSync(file, "utf8");
+    writeFileSync(original, contents);
+    rmSync(file);
+    symlinkSync(original, file);
+    assert.throws(() => serviceCommand("service-macos.mjs", "darwin", testRoot,
+      "render", "codex", root, { [key]: undefined }), /Cannot preserve the archive directory/);
+    assert.equal(readFileSync(original, "utf8"), contents, "a redirected definition is untouched");
+  } finally {
+    rmSync(testRoot, { recursive: true, force: true });
+  }
+});
+
+test("all service platforms persist a bounded Z.ai idle override", () => {
+  const testRoot = mkdtempSync(path.join(os.tmpdir(), "zai-idle-service-"));
+  try {
+    for (const [platform, script] of [["darwin", "service-macos.mjs"], ["linux", "service-linux.mjs"], ["win32", "service-windows.mjs"]]) {
+      const absent = serviceCommand(script, platform, testRoot, "render", "codex", root, {
+        CODEX_ROUTER_ZAI_CODING_STREAM_STALL_MS: undefined,
+      });
+      assert.doesNotMatch(absent, /CODEX_ROUTER_ZAI_CODING_STREAM_STALL_MS/, platform);
+      for (const [setting, expected] of [["90000", "90000"], ["invalid;value", "180000"]]) {
+        const output = serviceCommand(script, platform, testRoot, "render", "codex", root, {
+          CODEX_ROUTER_ZAI_CODING_STREAM_STALL_MS: setting,
+        });
+        const expectedLine = platform === "darwin"
+          ? `<key>CODEX_ROUTER_ZAI_CODING_STREAM_STALL_MS</key>\n    <string>${expected}</string>`
+          : platform === "linux"
+            ? `Environment="CODEX_ROUTER_ZAI_CODING_STREAM_STALL_MS=${expected}"`
+            : `set "CODEX_ROUTER_ZAI_CODING_STREAM_STALL_MS=${expected}"`;
+        assert.ok(output.includes(expectedLine), `${platform}: ${expectedLine}`);
+        assert.doesNotMatch(output, /invalid;value/, platform);
+      }
+    }
+  } finally {
+    rmSync(testRoot, { recursive: true, force: true });
+  }
+});
+
+test("all service platforms persist a bounded native catalog polling override", () => {
+  const testRoot = mkdtempSync(path.join(os.tmpdir(), "native-poll-service-"));
+  const name = "CODEX_ROUTER_NATIVE_CATALOG_POLL_INTERVAL_MS";
+  try {
+    for (const [platform, script] of [["darwin", "service-macos.mjs"], ["linux", "service-linux.mjs"], ["win32", "service-windows.mjs"]]) {
+      const absent = serviceCommand(script, platform, testRoot, "render", "codex", root, { [name]: undefined });
+      assert.ok(!absent.includes(name), platform);
+      for (const [setting, expected] of [["86400000", "86400000"], ["2147483648", "300000"], ["invalid;value", "300000"]]) {
+        const output = serviceCommand(script, platform, testRoot, "render", "codex", root, { [name]: setting });
+        const expectedLine = platform === "darwin"
+          ? `<key>${name}</key>\n    <string>${expected}</string>`
+          : platform === "linux"
+            ? `Environment="${name}=${expected}"`
+            : `set "${name}=${expected}"`;
+        assert.ok(output.includes(expectedLine), `${platform}: ${expectedLine}`);
+        assert.doesNotMatch(output, /invalid;value/, platform);
+      }
+    }
+  } finally {
+    rmSync(testRoot, { recursive: true, force: true });
+  }
+});
+
+for (const [flagName, fileName] of [["CODEX_ROUTER_GROK_PATCH_HOOK", "grok-patch-hook.json"], ["CODEX_ROUTER_GROK_PATCH_FEEDBACK", "grok-patch-feedback.json"]]) test(`service regeneration retains ${flagName} independently on all platforms`, () => {
   const testRoot = mkdtempSync(path.join(os.tmpdir(), "router-hook-service-"));
   const stateDir = path.join(testRoot, "codex router state");
   mkdirSync(stateDir, { recursive: true });
-  const file = path.join(stateDir, "grok-patch-hook.json");
+  const file = path.join(stateDir, fileName);
   try {
     for (const [platform, script] of [["darwin", "service-macos.mjs"], ["linux", "service-linux.mjs"], ["win32", "service-windows.mjs"]]) {
       for (const [contents, enabled] of [['{"version":1,"enabled":true}', true], ['{"version":1,"enabled":false}', false], ['{"version":2,"enabled":true}', false], ['{', false]]) {
         writeFileSync(file, contents, { mode: 0o600 });
-        const output = serviceCommand(script, platform, testRoot, "render", "codex", root, { CODEX_ROUTER_GROK_PATCH_HOOK: undefined });
-        assert.equal(output.includes("CODEX_ROUTER_GROK_PATCH_HOOK"), enabled, `${platform}: ${contents}`);
+        const output = serviceCommand(script, platform, testRoot, "render", "codex", root, { CODEX_ROUTER_GROK_PATCH_HOOK: undefined, CODEX_ROUTER_GROK_PATCH_FEEDBACK: undefined });
+        assert.equal(output.includes(flagName), enabled, `${platform}: ${contents}`);
       }
     }
     writeFileSync(file, '{"version":1,"enabled":true}', { mode: 0o600 });
     for (const flag of ["0", "1", "true", ""]) {
-      assert.deepEqual(serviceGrokPatchHookEnvironment({ stateDir, environment: { CODEX_ROUTER_GROK_PATCH_HOOK: flag } }), { CODEX_ROUTER_GROK_PATCH_HOOK: flag === "1" ? "1" : "0" });
+      assert.deepEqual(serviceGrokPatchHookEnvironment({ stateDir, environment: { [flagName]: flag } }), { [flagName]: flag === "1" ? "1" : "0" });
     }
   } finally {
     rmSync(testRoot, { recursive: true, force: true });
@@ -135,24 +270,6 @@ function launchdXml(value) {
     .replaceAll("'", "&apos;");
 }
 
-test("macOS service forwards explicit skill and agent-default opt-outs", () => {
-  const testRoot = mkdtempSync(path.join(os.tmpdir(), "router-minimal-service-"));
-  try {
-    const output = serviceCommand("service-macos.mjs", "darwin", testRoot, "render", "codex", root, {
-      CODEX_ROUTER_MANAGE_AGENT_DEFAULTS: "0", CODEX_ROUTER_INSTALL_SKILLS: "0",
-    });
-    for (const key of ["CODEX_ROUTER_MANAGE_AGENT_DEFAULTS", "CODEX_ROUTER_INSTALL_SKILLS"]) {
-      assert.ok(output.includes(`<key>${key}</key>\n    <string>0</string>`));
-    }
-    const defaults = serviceCommand("service-macos.mjs", "darwin", testRoot, "render", "codex", root, {
-      CODEX_ROUTER_MANAGE_AGENT_DEFAULTS: undefined, CODEX_ROUTER_INSTALL_SKILLS: undefined,
-    });
-    assert.doesNotMatch(defaults, /CODEX_ROUTER_MANAGE_AGENT_DEFAULTS|CODEX_ROUTER_INSTALL_SKILLS/);
-  } finally {
-    rmSync(testRoot, { recursive: true, force: true });
-  }
-});
-
 test("background service definitions render for macOS, Linux, and Windows", () => {
   const testRoot = mkdtempSync(path.join(os.tmpdir(), "codex-router-services-"));
   try {
@@ -184,6 +301,68 @@ test("background service definitions render for macOS, Linux, and Windows", () =
     // console code page is not UTF-8 (see service-windows.mjs).
     assert.match(windows, /set "PYTHONIOENCODING=utf-8"/);
     assert.match(windows, /set "PYTHONUTF8=1"/);
+  } finally {
+    rmSync(testRoot, { recursive: true, force: true });
+  }
+});
+
+test("Windows service renders startup defaults unless valid operator overrides are set", () => {
+  const testRoot = mkdtempSync(path.join(os.tmpdir(), "codex-router-startup-timeouts-"));
+  const settings = [
+    ["CODEX_ROUTER_VENV_PROBE_TIMEOUT_MS", "300000"],
+    ["CODEX_ROUTER_VENV_PROBE_RETRY_TIMEOUT_MS", "300000"],
+    ["CODEX_ROUTER_WINDOWS_PROCESS_PROBE_TIMEOUT_MS", "900000"],
+    ["CODEX_ROUTER_WINDOWS_PRIVATE_SYNC_TIMEOUT_MS", "900000"],
+    ["CODEX_ROUTER_STARTUP_HEALTH_TIMEOUT_MS", "300000"],
+    ["CODEX_ROUTER_GATEWAY_HEALTH_TIMEOUT_MS", "900000"],
+  ];
+  const unset = Object.fromEntries(settings.map(([name]) => [name, undefined]));
+  try {
+    const absent = serviceCommand(
+      "service-windows.mjs",
+      "win32",
+      testRoot,
+      "render",
+      "codex",
+      root,
+      unset,
+    );
+    for (const [name] of settings) {
+      assert.doesNotMatch(absent, new RegExp(`set "${name}=`), `${name} must use its consumer default`);
+    }
+
+    const configured = serviceCommand(
+      "service-windows.mjs",
+      "win32",
+      testRoot,
+      "render",
+      "codex",
+      root,
+      Object.fromEntries(settings),
+    );
+    for (const [name, value] of settings) {
+      assert.ok(configured.includes(`set "${name}=${value}"`), `${name} override was not rendered`);
+    }
+
+    for (const invalid of ["12ms", "1.5", "900001", "0"]) {
+      const rejected = serviceCommand(
+        "service-windows.mjs",
+        "win32",
+        testRoot,
+        "render",
+        "codex",
+        root,
+        {
+          ...unset,
+          CODEX_ROUTER_VENV_PROBE_TIMEOUT_MS: invalid,
+        },
+      );
+      assert.doesNotMatch(
+        rejected,
+        /set "CODEX_ROUTER_VENV_PROBE_TIMEOUT_MS=/,
+        `invalid override ${JSON.stringify(invalid)} must not be rendered`,
+      );
+    }
   } finally {
     rmSync(testRoot, { recursive: true, force: true });
   }
@@ -439,9 +618,10 @@ test("the Windows scheduled task runs the VBS launcher through wscript.exe", () 
     );
 
     assert.equal(action.execute, "wscript.exe");
-    // //B and //NoLogo keep the windowless host quiet; the launcher path takes a
-    // single quote pair because wscript.exe uses the standard argument parser.
-    assert.equal(action.argument, `//B //NoLogo "${launcherPath}"`);
+    // The explicit engine keeps unrelated `.vbs` file associations from
+    // disabling the launcher. //B and //NoLogo keep the windowless host quiet;
+    // the path takes one quote pair because wscript.exe uses the standard parser.
+    assert.equal(action.argument, `//E:VBScript //B //NoLogo "${launcherPath}"`);
     // The console-visible cmd.exe action is what issue #98 reported.
     assert.doesNotMatch(`${action.execute} ${action.argument}`, /cmd\.exe/);
   } finally {
@@ -471,11 +651,11 @@ test("Windows explicit stop disables heartbeat while start and restart re-enable
   assert.match(source, /function setTaskEnabled\(enabled\)/);
   assert.match(
     source,
-    /command === "stop"\) \{[\s\S]*?setTaskEnabled\(false\);[\s\S]*?endTask\(\);/,
+    /command === "stop"\) \{[\s\S]*?setTaskEnabled\(false\);[\s\S]*?endTask\(\{ taskDisabled: registered \}\);/,
   );
   assert.match(
     source,
-    /if \(command === "restart"\) endTask\(\);[\s\S]*?setTaskEnabled\(true\);[\s\S]*?schtasks\(\["\/Run"/,
+    /if \(command === "restart"\) \{\s*endTask\(\);\s*resetStartupAttempts\(\);\s*\}[\s\S]*?setTaskEnabled\(true\);[\s\S]*?schtasks\(\["\/Run"/,
   );
 });
 
@@ -493,8 +673,8 @@ test("Windows explicit stop disables heartbeat while start and restart re-enable
 // launcher reports the parse or runtime error on stderr instead of arriving as
 // an unexplained exit code.
 const WINDOWS_SCRIPT_HOSTS = [
-  { name: "cscript.exe", args: ["//NoLogo"] },
-  { name: "wscript.exe", args: ["//B", "//NoLogo"] },
+  { name: "cscript.exe", args: ["//E:VBScript", "//NoLogo"] },
+  { name: "wscript.exe", args: ["//E:VBScript", "//B", "//NoLogo"] },
 ];
 
 // Resolved absolutely: these live in the system directory, and naming them
@@ -613,16 +793,18 @@ test(
       const stateDir = windowsStateDir(testRoot);
       const wrapperPath = path.join(stateDir, "start-codex-router.cmd");
       const launcherPath = path.join(stateDir, "start-codex-router-hidden.vbs");
+      const stubs = schedulerStubs(path.join(testRoot, "absent"), {
+        schtasksFail: "/Create /Query", powershellFail: "Register-ScheduledTask", registrationState: "absent",
+      });
       const run = (command) =>
-        JSON.parse(serviceCommand("service-windows.mjs", "win32", testRoot, command));
+        JSON.parse(serviceCommand("service-windows.mjs", "win32", testRoot, command, "codex", root, { PATH: stubs.path }));
 
-      // schtasks.exe and powershell.exe are absent off Windows. The launchers
-      // are still generated, but the service is not truthfully reported as
-      // installed when no Task Scheduler definition exists.
+      // A successful enumeration proves the task absent and registration is
+      // blocked. The launchers are generated without claiming an installed task.
       const first = run("install");
       assert.equal(first.installed, false);
-      // The launchers really were written even though no Task Scheduler
-      // answered. The report says so outright instead of leaving `path` to
+      // The launchers really were written despite blocked registration. The
+      // report says so outright instead of leaving `path` to
       // imply it (issue #760).
       assert.equal(first.launchers, true);
       assert.equal(existsSync(wrapperPath), true);
@@ -666,6 +848,7 @@ function schedulerStubs(directory, options = {}) {
     runningQueries = 0,
     authoritativeState = "0|0|0",
     authoritativeFail = false,
+    registrationState = "present",
   } = options;
   mkdirSync(directory, { recursive: true });
   const logPath = path.join(directory, "calls.log");
@@ -692,6 +875,9 @@ function schedulerStubs(directory, options = {}) {
       authoritativeFail
         ? "    exit 1"
         : `    printf '%s' ${JSON.stringify(authoritativeState)}`,
+      "    ;;",
+      "  *'Get-ScheduledTask -ErrorAction Stop'*)",
+      `    printf '%s' ${JSON.stringify(registrationState)}`,
       "    ;;",
       "  *Get-ScheduledTask*)",
       "    count=0",
@@ -796,6 +982,7 @@ test(
           // is exactly what schtasks.exe does for a name it cannot find.
           const stubs = schedulerStubs(path.join(testRoot, "scheduler"), {
             schtasksFail: "/Query",
+            registrationState: "absent",
           });
           const result = runWindowsService(testRoot, command, { PATH: stubs.path });
 
@@ -994,8 +1181,9 @@ test(
       // The surviving definition is queried before it is started: /Run against
       // a name that failed to register recovers nothing and reports its own
       // error over the one that actually matters.
+      const recoveryQuery = calls.findIndex((line, index) => index > at("/Create") && line.includes("/Query"));
       assert.ok(
-        at("/Create") < at("/Query") && at("/Query") < at("/Run"),
+        at("/Create") < recoveryQuery && recoveryQuery < at("/ENABLE") && at("/ENABLE") < at("/Run"),
         `the recovery must query before it runs:\n${calls.join("\n")}`,
       );
       assert.equal(calls.filter((line) => line.includes("/Run")).length, 1);
@@ -1014,6 +1202,7 @@ test(
       const stubs = schedulerStubs(path.join(testRoot, "gone"), {
         schtasksFail: "/Create /Query",
         powershellFail: "Register-ScheduledTask",
+        registrationState: "absent",
       });
       const result = runWindowsService(testRoot, "install", { PATH: stubs.path });
       // Still best effort: the launchers are written and the caller retries,
@@ -1159,10 +1348,12 @@ test(
   () => {
     const testRoot = mkdtempSync(path.join(os.tmpdir(), "codex-router-win-stop-"));
     try {
-      // No stubs on PATH, so schtasks.exe is missing exactly as it is when the
-      // task does not exist. stop used to throw that straight at the caller
-      // while uninstall and restart tolerated it.
-      const result = runWindowsService(testRoot, "stop");
+      // Failed schtasks queries do not establish absence. A successful empty
+      // enumeration proves there is no heartbeat to disable.
+      const stubs = schedulerStubs(path.join(testRoot, "absent"), {
+        schtasksFail: "/Query", registrationState: "absent",
+      });
+      const result = runWindowsService(testRoot, "stop", { PATH: stubs.path });
       assert.equal(result.status, 0, result.stderr);
       assert.deepEqual(JSON.parse(result.stdout), { state: "stopped" });
     } finally {
@@ -1192,3 +1383,36 @@ test(
     }
   },
 );
+
+test("all service definitions persist only valid startup cooldown settings", () => {
+  const testRoot = mkdtempSync(path.join(os.tmpdir(), "startup-backoff-render-"));
+  try {
+    for (const [platform, script] of [["darwin", "service-macos.mjs"], ["linux", "service-linux.mjs"], ["win32", "service-windows.mjs"]]) {
+      for (const setting of [undefined, "0", "1", "true", "1\nINJECT=value"]) {
+        const output = serviceCommand(script, platform, testRoot, "render", "codex", root, { CODEX_ROUTER_DISABLE_STARTUP_BACKOFF: setting });
+        const valid = setting === "0" || setting === "1";
+        assert.equal(output.includes("CODEX_ROUTER_DISABLE_STARTUP_BACKOFF"), valid, `${platform}: ${setting}`);
+        assert.doesNotMatch(output, /INJECT=value/);
+        if (valid) {
+          const expected = platform === "darwin"
+            ? `<key>CODEX_ROUTER_DISABLE_STARTUP_BACKOFF</key>\n    <string>${setting}</string>`
+            : platform === "linux"
+              ? `Environment="CODEX_ROUTER_DISABLE_STARTUP_BACKOFF=${setting}"`
+              : `set "CODEX_ROUTER_DISABLE_STARTUP_BACKOFF=${setting}"`;
+          assert.ok(output.includes(expected), platform);
+        }
+      }
+    }
+  } finally { rmSync(testRoot, { recursive: true, force: true }); }
+});
+
+test("feedback activation leaves the legacy hook disabled and honors separate overrides", () => {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), "router-feedback-isolated-"));
+  try {
+    writeFileSync(path.join(stateDir, "grok-patch-hook.json"), '{"version":1,"enabled":false}');
+    writeFileSync(path.join(stateDir, "grok-patch-feedback.json"), '{"version":1,"enabled":true}');
+    assert.deepEqual(serviceGrokPatchHookEnvironment({ stateDir, environment: {} }), { CODEX_ROUTER_GROK_PATCH_FEEDBACK: "1" });
+    assert.deepEqual(serviceGrokPatchHookEnvironment({ stateDir, environment: { CODEX_ROUTER_GROK_PATCH_HOOK: "0" } }), { CODEX_ROUTER_GROK_PATCH_HOOK: "0", CODEX_ROUTER_GROK_PATCH_FEEDBACK: "1" });
+    assert.deepEqual(serviceGrokPatchHookEnvironment({ stateDir, environment: { CODEX_ROUTER_GROK_PATCH_FEEDBACK: "0" } }), { CODEX_ROUTER_GROK_PATCH_FEEDBACK: "0" });
+  } finally { rmSync(stateDir, { recursive: true, force: true }); }
+});

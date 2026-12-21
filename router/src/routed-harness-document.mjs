@@ -18,11 +18,16 @@
 // line range and replaces those lines, which is why a user's comments,
 // anchors, and hand-formatting survive a publish.
 
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import path from "node:path";
+import { existsSync, readFileSync } from "node:fs";
 
-import { protectPrivateFile } from "./file-security.mjs";
-import { scanYamlDocument, spliceYamlBlock, yamlNode, yamlScalar } from "./yaml-structure.mjs";
+import { writePrivateFile } from "./file-security.mjs";
+import {
+  scanYamlDocument,
+  spliceYamlBlock,
+  unaccountedLines,
+  yamlNode,
+  yamlScalar,
+} from "./yaml-structure.mjs";
 
 /** Reads a client's document, or "" when it does not exist yet. */
 export function readHarnessDocument(target) {
@@ -38,18 +43,7 @@ export function readHarnessDocument(target) {
  * have created them that way itself.
  */
 export function writeHarnessDocument(target, contents) {
-  mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
-  const temporary = `${target}.tmp.${process.pid}`;
-  writeFileSync(temporary, contents, { encoding: "utf8", mode: 0o600 });
-  try {
-    protectPrivateFile(temporary);
-    renameSync(temporary, target);
-    protectPrivateFile(target);
-  } catch (error) {
-    if (existsSync(temporary)) unlinkSync(temporary);
-    throw error;
-  }
-  return target;
+  return writePrivateFile(target, contents);
 }
 
 // ---------------------------------------------------------------------------
@@ -224,39 +218,6 @@ export function renderYamlMapping(value, indent = "", lines = []) {
 }
 
 /** Returns the document text with `keyPath` replaced by `value`, as block YAML. */
-// Lines inside `node`'s indented region that none of its registered children
-// account for.
-//
-// Two separate blind spots make `children.size` an unsafe proxy for "this node
-// holds nothing but ours":
-//
-//   - `children` is the lexer's map of mapping keys it was able to register. A
-//     block sequence, a merge key, or a key `PLAIN_KEY` declines is invisible
-//     there while still living inside the node. This is how removal came to
-//     splice away a whole `providers:` sequence and leave a zero-byte file.
-//   - `endIndex` deliberately stops before a trailing comment block, so a
-//     comment the publish step pushed below our key sits outside the node's
-//     own range while still being spliced away with it.
-//
-// So the region is walked by indentation -- every following line that is blank
-// or indented deeper than the node -- rather than read off `endIndex`.
-function unaccountedLines(document, node) {
-  const covered = new Set();
-  for (const child of node.children.values()) {
-    for (let index = child.index; index <= child.endIndex; index += 1) covered.add(index);
-  }
-  const rest = [];
-  for (let index = node.index + 1; index < document.lines.length; index += 1) {
-    const text = String(document.lines[index] ?? "");
-    if (/^\s*$/.test(text)) continue;
-    const indent = text.length - text.replace(/^\s*/, "").length;
-    if (indent <= node.indent) break;
-    if (covered.has(index)) continue;
-    rest.push({ index, text });
-  }
-  return rest;
-}
-
 export function applyYamlValue(contents, keyPath, value) {
   const document = scanYamlDocument(contents);
   const parent = keyPath.length > 1 ? yamlNode(document, keyPath.slice(0, -1)) : undefined;

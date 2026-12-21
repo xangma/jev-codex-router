@@ -1,39 +1,22 @@
 import { execFileSync } from "node:child_process";
 import {
   chmodSync,
-  closeSync,
   existsSync,
-  fsyncSync,
   mkdirSync,
-  openSync,
   readFileSync,
-  renameSync,
-  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import lockfile from "proper-lockfile";
+import { discoveryDisabled } from "./discovery-mode.mjs";
+import { acquireFileLock, runWithLockRelease } from "./file-lock.mjs";
 
-import { protectPrivateFile } from "./file-security.mjs";
+import { writePrivateFile } from "./file-security.mjs";
+import { resolveKimiCodeEnvironment } from "./kimi-region.mjs";
 import { VERSION } from "./version.mjs";
 
 const KIMI_CLIENT_ID = "17e5f671-d194-4dfb-9706-5516cb48c098";
-const KIMI_CODE_HOME =
-  process.env.KIMI_CODE_HOME || path.join(os.homedir(), ".kimi-code");
-const OAUTH_HOST = (
-  process.env.KIMI_CODE_OAUTH_HOST ||
-  process.env.KIMI_OAUTH_HOST ||
-  "https://auth.kimi.com"
-).replace(/\/+$/, "");
-const CREDENTIALS_PATH = path.join(
-  KIMI_CODE_HOME,
-  "credentials",
-  "kimi-code.json",
-);
-const OAUTH_LOCK_TARGET = path.join(KIMI_CODE_HOME, "oauth", "kimi-code");
-const DEVICE_ID_PATH = path.join(KIMI_CODE_HOME, "device_id");
 let refreshInFlight;
 
 function oauthError(message, { code = "oauth_error", status = 502 } = {}) {
@@ -70,10 +53,10 @@ function macOSProductVersion() {
   }
 }
 
-function readDeviceId() {
+function readDeviceId(context) {
   let value;
   try {
-    value = readFileSync(DEVICE_ID_PATH, "utf8").trim();
+    value = readFileSync(path.join(context.home, "device_id"), "utf8").trim();
   } catch {
     throw unauthorizedError("Kimi device id is missing; run `kimi login` first.");
   }
@@ -83,7 +66,9 @@ function readDeviceId() {
   return value;
 }
 
-export function kimiIdentityHeaders() {
+export function kimiIdentityHeaders(context) {
+  if (discoveryDisabled()) throw unauthorizedError("Credential discovery is disabled; re-run setup to enable it.");
+  context ||= resolveKimiCodeEnvironment();
   const platform =
     os.type() === "Darwin"
       ? `macOS ${macOSProductVersion() || os.release()} ${os.arch()}`
@@ -95,7 +80,7 @@ export function kimiIdentityHeaders() {
     "X-Msh-Device-Name": asciiHeader(os.hostname()),
     "X-Msh-Device-Model": asciiHeader(platform),
     "X-Msh-Os-Version": asciiHeader(os.release()),
-    "X-Msh-Device-Id": asciiHeader(readDeviceId()),
+    "X-Msh-Device-Id": asciiHeader(readDeviceId(context)),
   };
 }
 
@@ -132,12 +117,14 @@ function validateToken(value) {
   };
 }
 
-export function readKimiOAuthToken() {
-  if (!existsSync(CREDENTIALS_PATH)) {
+export function readKimiOAuthToken(context) {
+  if (discoveryDisabled()) throw unauthorizedError("Credential discovery is disabled; re-run setup to enable it.");
+  const file = (context || resolveKimiCodeEnvironment()).credentialsPath;
+  if (!existsSync(file)) {
     throw unauthorizedError("Kimi OAuth credentials were not found; run `kimi login`.");
   }
   try {
-    return validateToken(JSON.parse(readFileSync(CREDENTIALS_PATH, "utf8")));
+    return validateToken(JSON.parse(readFileSync(file, "utf8")));
   } catch (error) {
     if (error?.code === "oauth_unauthorized") throw error;
     throw unauthorizedError("Kimi OAuth credential file is invalid; run `kimi login`.");
@@ -164,30 +151,12 @@ function sameToken(left, right) {
   );
 }
 
-function atomicSaveToken(token) {
-  const directory = path.dirname(CREDENTIALS_PATH);
+function atomicSaveToken(token, context) {
+  const file = context.credentialsPath;
+  const directory = path.dirname(file);
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   chmodSync(directory, 0o700);
-  const temporary = `${CREDENTIALS_PATH}.tmp.${process.pid}`;
-  const descriptor = openSync(temporary, "w", 0o600);
-  try {
-    writeFileSync(descriptor, `${JSON.stringify(token, null, 2)}\n`, "utf8");
-    fsyncSync(descriptor);
-  } finally {
-    closeSync(descriptor);
-  }
-  try {
-    protectPrivateFile(temporary);
-    renameSync(temporary, CREDENTIALS_PATH);
-    protectPrivateFile(CREDENTIALS_PATH);
-  } catch (error) {
-    try {
-      unlinkSync(temporary);
-    } catch {
-      // Best-effort cleanup only.
-    }
-    throw error;
-  }
+  writePrivateFile(file, `${JSON.stringify(token, null, 2)}\n`, { fsync: true });
 }
 
 function revokedTombstone(token) {
@@ -205,16 +174,16 @@ function delay(milliseconds) {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }
 
-async function refreshToken(refreshTokenValue) {
+async function refreshToken(refreshTokenValue, context) {
   const retryable = new Set([429, 500, 502, 503, 504]);
   let lastError;
   for (let attempt = 0; attempt < 3; attempt += 1) {
     let response;
     try {
-      response = await fetch(`${OAUTH_HOST}/api/oauth/token`, {
+      response = await fetch(`${context.oauthHost}/api/oauth/token`, {
         method: "POST",
         headers: {
-          ...kimiIdentityHeaders(),
+          ...kimiIdentityHeaders(context),
           Accept: "application/json",
           "Content-Type": "application/x-www-form-urlencoded",
         },
@@ -264,28 +233,33 @@ async function refreshToken(refreshTokenValue) {
   throw lastError || transientError("Kimi OAuth refresh failed.");
 }
 
-export async function ensureFreshKimiOAuthToken({ force = false } = {}) {
+export async function ensureFreshKimiOAuthToken({ force = false, context } = {}) {
+  if (discoveryDisabled()) throw unauthorizedError("Credential discovery is disabled; re-run setup to enable it.");
+  context ||= resolveKimiCodeEnvironment();
   const current = refreshInFlight;
   if (current) {
-    if (!force || current.force) return current.promise;
+    const sameContext = current.context.credentialsPath === context.credentialsPath
+      && current.context.oauthHost === context.oauthHost;
+    if (sameContext && (!force || current.force)) return current.promise;
     try {
       await current.promise;
     } catch {
       // The original caller owns its failure. A forced caller still needs its
       // own attempt because the non-forced refresh may have kept the old token.
     }
-    return ensureFreshKimiOAuthToken({ force: true });
+    return ensureFreshKimiOAuthToken({ force, context });
   }
 
   const promise = (async () => {
-    const initial = readKimiOAuthToken();
+    const initial = readKimiOAuthToken(context);
+    const lockTarget = path.join(context.home, "oauth", "kimi-code");
     if (!force && !shouldRefresh(initial)) return initial.access_token;
 
     let release;
     try {
-      mkdirSync(path.dirname(OAUTH_LOCK_TARGET), { recursive: true, mode: 0o700 });
-      writeFileSync(OAUTH_LOCK_TARGET, "", { flag: "a", mode: 0o600 });
-      release = await lockfile.lock(OAUTH_LOCK_TARGET, {
+      mkdirSync(path.dirname(lockTarget), { recursive: true, mode: 0o700 });
+      writeFileSync(lockTarget, "", { flag: "a", mode: 0o600 });
+      release = await acquireFileLock(lockTarget, {
         retries: { retries: 120, factor: 1, minTimeout: 500, maxTimeout: 1_000 },
         stale: 5_000,
         realpath: false,
@@ -295,37 +269,31 @@ export async function ensureFreshKimiOAuthToken({ force = false } = {}) {
       throw transientError("Kimi OAuth refresh lock is unavailable.", error);
     }
 
-    try {
-      const latest = readKimiOAuthToken();
+    return runWithLockRelease(async () => {
+      const latest = readKimiOAuthToken(context);
       if (!force && !shouldRefresh(latest)) return latest.access_token;
       if (force && !sameToken(initial, latest)) return latest.access_token;
       try {
-        const refreshed = await refreshToken(latest.refresh_token);
-        atomicSaveToken(refreshed);
+        const refreshed = await refreshToken(latest.refresh_token, context);
+        atomicSaveToken(refreshed, context);
         return refreshed.access_token;
       } catch (error) {
         if (error?.code === "oauth_unauthorized") {
           await delay(100);
-          const recovered = readKimiOAuthToken();
+          const recovered = readKimiOAuthToken(context);
           if (recovered.refresh_token !== latest.refresh_token) {
             return recovered.access_token;
           }
-          atomicSaveToken(revokedTombstone(latest));
+          atomicSaveToken(revokedTombstone(latest), context);
         } else if (error?.code === "oauth_transient" && !force && !isHardExpired(latest)) {
           return latest.access_token;
         }
         throw error;
       }
-    } finally {
-      try {
-        await release();
-      } catch {
-        // The lock may have been reaped as stale after a long network pause.
-      }
-    }
+    }, release);
   })().finally(() => {
     if (refreshInFlight?.promise === promise) refreshInFlight = undefined;
   });
-  refreshInFlight = { promise, force };
+  refreshInFlight = { promise, force, context };
   return promise;
 }

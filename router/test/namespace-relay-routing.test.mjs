@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import http from "node:http";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -10,6 +9,7 @@ import { fileURLToPath } from "node:url";
 
 import { GROK_PATCH_HOOK_PREFIX, GROK_PATCH_HOOK_HEADER, GROK_PATCH_HOOK_CAPABILITY } from "../src/grok-patch-hook-transport.mjs";
 import { callerBaseUrl } from "../src/caller-auth.mjs";
+import { openPort } from "./port-pool.mjs";
 import { GROK_STRUCTURED_PATCH_CODEC, serializeStructuredPatch } from "../src/grok-structured-patch.mjs";
 import {
   APPLY_PATCH_TOOL_NAME,
@@ -18,14 +18,13 @@ import {
   GROK_APPLY_PATCH_UPDATE_EXAMPLE,
 } from "../src/grok-apply-patch-guidance.mjs";
 
-// End-to-end proof of the namespace relay through the REAL router: a routed
-// request carrying the client's namespace toolset must reach the (mock)
-// gateway with every namespace flattened into plain functions -- including the
-// MCP namespaces (mcp__node_repl__js and friends) that LiteLLM's bridge drops
-// when left as namespace entries -- and function calls streaming back must be
-// restored to the client's native { name, namespace } shape. The router must
-// not execute any app tool itself. The whole scenario runs twice and must
-// produce byte-identical outgoing and incoming bodies (determinism).
+import { addHttpFixtureDiagnostic, closeHttpFixture, observeHttpFixture } from "./http-fixture.mjs";
+
+// Real Router preparation and client restoration against explicit gateway/API
+// stubs. Chat models flatten namespaces for the gateway; Responses models keep
+// their native declarations and history on the API hop. The real Router/API
+// boundary is covered separately in direct-responses-runtime.test.mjs.
+// No app tool is executed here.
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const CALLER_KEY = "test-router-caller-capability-with-sufficient-length";
@@ -53,28 +52,17 @@ async function bodyJson(request) {
   return JSON.parse(Buffer.concat(chunks).toString("utf8"));
 }
 
-async function openPort() {
-  const server = net.createServer();
-  await new Promise((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", resolve);
-  });
-  const address = server.address();
-  assert.ok(typeof address === "object" && address);
-  const port = address.port;
-  await new Promise((resolve) => server.close(resolve));
-  return port;
-}
 
 async function mockServer(handler) {
   const server = http.createServer(handler);
+  const snapshot = observeHttpFixture(server);
   await new Promise((resolve, reject) => {
     server.once("error", reject);
     server.listen(0, "127.0.0.1", resolve);
   });
   const address = server.address();
   assert.ok(typeof address === "object" && address);
-  return { server, port: address.port };
+  return { server, port: address.port, snapshot };
 }
 
 function run(script, env) {
@@ -82,11 +70,17 @@ function run(script, env) {
     env?.MODEL_ROUTER_STATE_DIR || env?.CODEX_ROUTER_STATE_DIR
       ? {}
       : { MODEL_ROUTER_STATE_DIR: mkdtempSync(path.join(os.tmpdir(), "relay-routing-state-")) };
+  const isolatedState = env?.MODEL_ROUTER_STATE_DIR || env?.CODEX_ROUTER_STATE_DIR || stateIsolation.MODEL_ROUTER_STATE_DIR;
   const child = spawn(process.execPath, [path.join(root, "src", script)], {
     cwd: root,
     env: {
       ...process.env,
       ...stateIsolation,
+      MODEL_ROUTER_STATE_DIR: isolatedState,
+      CODEX_ROUTER_STATE_DIR: isolatedState,
+      CODEX_HOME: path.join(isolatedState, "codex"),
+      CODEX_NATIVE_BASE_URL: `${env?.CODEX_ROUTER_GATEWAY_BASE_URL || "http://127.0.0.1:9"}/forbidden-native`,
+      CODEX_ROUTER_API_BASE_URL: env?.CODEX_ROUTER_GATEWAY_BASE_URL || "http://127.0.0.1:9/unused-api/v1",
       CODEX_ROUTER_CALLER_KEY: CALLER_KEY,
       CODEX_ROUTER_INTERNAL_KEY: INTERNAL_KEY,
       CODEX_ROUTER_SHOW_ALL_MODELS: "1",
@@ -120,6 +114,21 @@ async function waitFor(url, child, headers = {}) {
   throw new Error(`Timed out waiting for ${url}: ${child.testErrors()}`);
 }
 
+// HTTP completion and stderr delivery are independent cross-process events.
+// Wait for the full diagnostic record before teardown, especially on Windows
+// where SIGTERM can terminate the child before its asynchronous pipe is drained.
+async function waitForLog(child, pattern) {
+  const deadline = Date.now() + 5_000;
+  while (Date.now() < deadline) {
+    if (pattern.test(child.testErrors())) return;
+    if (child.exitCode !== null || child.signalCode !== null) {
+      throw new Error(`Child exited before log record: ${child.testErrors()}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error(`Timed out waiting for log record: ${child.testErrors()}`);
+}
+
 async function stopChild(child) {
   if (child.exitCode !== null || child.signalCode !== null) return;
   child.kill("SIGTERM");
@@ -127,7 +136,7 @@ async function stopChild(child) {
 }
 
 async function closeServer(server) {
-  await new Promise((resolve) => server.close(resolve));
+  await closeHttpFixture(server);
 }
 
 // The namespace inventory the Codex client actually sends on routed requests
@@ -902,10 +911,12 @@ async function scenario(
     prepareRouterEnv,
     visionJsonBody,
     expectedStatus = 200,
+    routerLogPattern,
   } = {},
 ) {
   const gatewayBodies = [];
   const gatewayHeaders = [];
+  const upstreamPaths = [];
   const visionBodies = [];
   const gateway = await mockServer(async (request, response) => {
     if (request.url === "/vision/v1/chat/completions" && visionJsonBody) {
@@ -918,7 +929,8 @@ async function scenario(
       );
       return;
     }
-    if (request.url === "/v1/responses") {
+    if (["/gateway/v1/responses", "/api/v1/responses"].includes(request.url)) {
+      upstreamPaths.push(request.url);
       const gatewayBody = await bodyJson(request);
       gatewayBodies.push(gatewayBody);
       gatewayHeaders.push(request.headers);
@@ -942,13 +954,17 @@ async function scenario(
     : {};
   const router = run("router.mjs", {
     CODEX_ROUTER_PORT: String(routerPort),
-    CODEX_ROUTER_GATEWAY_BASE_URL: `http://127.0.0.1:${gateway.port}/v1`,
+    CODEX_ROUTER_GATEWAY_BASE_URL: `http://127.0.0.1:${gateway.port}/gateway/v1`,
+    CODEX_ROUTER_API_BASE_URL: `http://127.0.0.1:${gateway.port}/api/v1`,
     CODEX_ROUTER_QUIET: "1",
     ...routerEnv,
     ...preparedRouterEnv,
   });
+  let phase = "router readiness";
+  let clientResponse;
   try {
     await waitFor(`${routerBase(routerPort)}/models`, router);
+    phase = "response headers";
     const response = await fetch(`${routerBase(routerPort)}${endpoint}`, {
       method: "POST",
       headers: {
@@ -958,9 +974,19 @@ async function scenario(
       },
       body: JSON.stringify(requestPayload(stream, model)),
     });
+    clientResponse = response;
     assert.equal(response.status, expectedStatus, `router status ${response.status}`);
+    phase = "response body";
     const clientBody = await response.text();
-    return { gatewayBodies, gatewayHeaders, visionBodies, clientBody, router, status: response.status };
+    if (routerLogPattern) await waitForLog(router, routerLogPattern);
+    return { gatewayBodies, gatewayHeaders, upstreamPaths, visionBodies, clientBody, router, status: response.status };
+  } catch (error) {
+    addHttpFixtureDiagnostic(error, {
+      phase, model, status: clientResponse?.status,
+      contentType: clientResponse?.headers.get("content-type"),
+      gateway: gateway.snapshot(), router: router.testErrors(),
+    });
+    throw error;
   } finally {
     await stopChild(router);
     await closeServer(gateway.server);
@@ -1026,6 +1052,242 @@ test("Groq refuses more than 128 client tools before contacting the gateway", as
         limit: 128,
       },
     );
+  } finally {
+    rmSync(fixture.directory, { recursive: true, force: true });
+  }
+});
+
+// Moonshot rejects the whole request over a `$ref` that points outside
+// `#/$defs/`, and the router repairs the tool list for that route before the
+// tool-search pass runs. A definition the transcript already called is added
+// back after that pass, so it has to be repaired again or an unrepaired
+// connector schema reaches Kimi's validator (the restore counterpart of
+// "the kimi route expands Codex automation definitions with sibling refs").
+function deferredConnectorSchema() {
+  return {
+    type: "object",
+    properties: {
+      filters: {
+        type: "object",
+        properties: {
+          priceRange: {
+            type: "object",
+            properties: { min: { type: "number" }, max: { type: "number" } },
+            required: ["min"],
+          },
+          inboundTotalDurationRange: {
+            $ref: "#/properties/filters/properties/priceRange",
+          },
+        },
+      },
+    },
+  };
+}
+
+function foreignRefs(value, found = []) {
+  if (Array.isArray(value)) {
+    for (const entry of value) foreignRefs(entry, found);
+    return found;
+  }
+  if (!value || typeof value !== "object") return found;
+  for (const [key, entry] of Object.entries(value)) {
+    if (key === "$ref" && typeof entry === "string" && !entry.startsWith("#/$defs/")) {
+      found.push(entry);
+    } else foreignRefs(entry, found);
+  }
+  return found;
+}
+
+function deferredConnectorPayload(stream, model) {
+  return {
+    model,
+    stream,
+    input: [
+      { type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] },
+      {
+        type: "function_call",
+        name: "_flights_search",
+        namespace: "wego",
+        call_id: "call_wego",
+        arguments: '{"filters":{}}',
+      },
+      { type: "function_call_output", call_id: "call_wego", output: "{}" },
+    ],
+    tools: [
+      {
+        type: "tool_search",
+        execution: "client",
+        description: "Search deferred tools.",
+        parameters: {
+          type: "object",
+          properties: { query: { type: "string" } },
+          required: ["query"],
+          additionalProperties: false,
+        },
+      },
+      { type: "function", name: "exec_command" },
+      {
+        type: "namespace",
+        name: "wego",
+        tools: [
+          {
+            type: "function",
+            name: "_flights_search",
+            defer_loading: true,
+            description: "Search flights.",
+            inputSchema: deferredConnectorSchema(),
+          },
+        ],
+      },
+    ],
+  };
+}
+
+test("a Moonshot route repairs a deferred definition restored after the search pass", async () => {
+  const result = await scenario(false, {
+    model: "opencode-go/kimi-k2.7-code",
+    requestPayload: deferredConnectorPayload,
+    jsonBody: () => ({ id: "kimi-deferred-restore", output: [] }),
+  });
+  assert.equal(result.gatewayBodies.length, 1);
+  const outgoing = result.gatewayBodies[0];
+  const restored = outgoing.tools.find((tool) => tool.name === "wego___flights_search");
+  assert.ok(restored, "the called connector is declared");
+  assert.deepEqual(
+    foreignRefs(restored.parameters),
+    [],
+    "Moonshot only accepts pointers into #/$defs/",
+  );
+  assert.deepEqual(
+    restored.parameters.properties.filters.properties.inboundTotalDurationRange.properties,
+    { min: { type: "number" }, max: { type: "number" } },
+  );
+});
+
+// The forced choice is resolved after the tool list is built, so the router
+// has to hand it to the tool-search pass on every chat-completions route --
+// not only the bounded Groq one -- or the request leaves naming a withheld
+// deferred tool it never declares.
+test("a forced choice on a withheld deferred tool declares it on any route", async () => {
+  const result = await scenario(false, {
+    model: "opencode-go/kimi-k2.7-code",
+    requestPayload: (stream, model) => {
+      const payload = deferredConnectorPayload(stream, model);
+      return {
+        ...payload,
+        input: payload.input.slice(0, 1),
+        tool_choice: { type: "function", name: "wego___flights_search" },
+      };
+    },
+    jsonBody: () => ({ id: "kimi-deferred-choice", output: [] }),
+  });
+  const outgoing = result.gatewayBodies[0];
+  assert.ok(
+    outgoing.tools.some((tool) => tool.name === "wego___flights_search"),
+    "the forced connector is declared",
+  );
+});
+
+function selectedConnectorPayload(stream, model, input, toolChoice, plainTools = 1) {
+  const payload = groqToolSurfacePayload(stream, model, { plainTools, input, toolChoice });
+  payload.tools.push({
+    type: "namespace",
+    name: "mcp__codex_apps__gmail",
+    tools: [
+      { type: "function", name: "search", inputSchema: { type: "object", properties: {} } },
+      { type: "function", name: "unused", inputSchema: { type: "object", properties: {} } },
+    ],
+  });
+  return payload;
+}
+
+for (const [label, input] of [
+  ["string", "find the message"],
+  ["structured", [{ type: "message", role: "user", content: "find the message" }]],
+]) {
+  for (const kind of ["forced", "allowed"]) {
+    test(`Groq restores a selected connector for ${label} input and ${kind} choice`, async () => {
+      const fixture = groqModelFixture();
+      try {
+        const reference = { type: "function", namespace: "mcp__codex_apps__gmail", name: "search" };
+        const toolChoice = kind === "forced" ? reference
+          : { type: "allowed_tools", mode: "required", tools: [reference] };
+        const result = await scenario(false, {
+          model: fixture.model,
+          requestPayload: (stream, model) => selectedConnectorPayload(stream, model, input, toolChoice),
+          jsonBody: () => ({ id: `connector-${label}-${kind}`, output: [] }),
+          routerEnv: { MODEL_ROUTER_USER_MODELS: fixture.userModels, CODEX_ROUTER_APP_CONNECTORS: "none" },
+        });
+        assert.equal(result.gatewayBodies.length, 1);
+        const outgoing = result.gatewayBodies[0];
+        assert.deepEqual(outgoing.input, input, "selection preserves the client's input shape and content");
+        const names = outgoing.tools.map(tool => tool.name);
+        assert.ok(names.includes("mcp__codex_apps__gmail__search"));
+        assert.ok(!names.includes("mcp__codex_apps__gmail__unused"));
+        assert.ok(names.includes("core_tool_0"));
+        const flattenedReference = { type: "function", name: "mcp__codex_apps__gmail__search" };
+        assert.deepEqual(outgoing.tool_choice, kind === "forced" ? flattenedReference
+          : { type: "allowed_tools", mode: "required", tools: [flattenedReference] });
+      } finally {
+        rmSync(fixture.directory, { recursive: true, force: true });
+      }
+    });
+  }
+}
+
+test("Groq refuses string-input connector restoration when all 128 tool slots are occupied", async () => {
+  const fixture = groqModelFixture();
+  try {
+    const result = await scenario(false, {
+      model: fixture.model,
+      requestPayload: (stream, model) => selectedConnectorPayload(stream, model, "find the message",
+        { type: "function", namespace: "mcp__codex_apps__gmail", name: "search" }, 125),
+      routerEnv: { MODEL_ROUTER_USER_MODELS: fixture.userModels, CODEX_ROUTER_APP_CONNECTORS: "none" },
+      expectedStatus: 400,
+    });
+    assert.equal(result.gatewayBodies.length, 0);
+    const error = JSON.parse(result.clientBody).error;
+    assert.equal(error.code, "groq_tool_limit_exceeded");
+    assert.match(error.message, /1 discovered tools/);
+    assert.match(error.message, /only 0 slots remain/);
+  } finally {
+    rmSync(fixture.directory, { recursive: true, force: true });
+  }
+});
+
+test("Groq keeps a colliding plain choice at 128 tools and refuses its hidden namespace sibling", async () => {
+  const fixture = groqModelFixture();
+  try {
+    const payload = (stream, model, toolChoice) => {
+      const request = selectedConnectorPayload(stream, model, "find the message", toolChoice, 124);
+      request.tools.push({ type: "function", name: "mcp__codex_apps__gmail__search",
+        description: "Plain collision owner.", parameters: { type: "object", properties: {} } });
+      return request;
+    };
+    const environment = { MODEL_ROUTER_USER_MODELS: fixture.userModels, CODEX_ROUTER_APP_CONNECTORS: "none" };
+    const plain = await scenario(false, {
+      model: fixture.model,
+      requestPayload: (stream, model) => payload(stream, model,
+        { type: "function", name: "mcp__codex_apps__gmail__search" }),
+      jsonBody: () => ({ id: "plain-collision-choice", output: [] }),
+      routerEnv: environment,
+    });
+    assert.equal(plain.gatewayBodies.length, 1);
+    const outgoing = plain.gatewayBodies[0];
+    const selected = outgoing.tools.find(tool => tool.description === "Plain collision owner.");
+    assert.ok(selected);
+    assert.equal(outgoing.tools.length, 128);
+    assert.deepEqual(outgoing.tool_choice, { type: "function", name: selected.name });
+
+    const connector = await scenario(false, {
+      model: fixture.model,
+      requestPayload: (stream, model) => payload(stream, model,
+        { type: "function", namespace: "mcp__codex_apps__gmail", name: "search" }),
+      routerEnv: environment,
+      expectedStatus: 400,
+    });
+    assert.equal(connector.gatewayBodies.length, 0);
+    assert.equal(JSON.parse(connector.clientBody).error.code, "groq_tool_limit_exceeded");
   } finally {
     rmSync(fixture.directory, { recursive: true, force: true });
   }
@@ -1378,7 +1640,7 @@ test("Groq rejects a known history overflow before spending a vision or gateway 
   }
 });
 
-test("non-Groq routes preserve the full expanded and discovered tool surface", async () => {
+test("non-Groq discovery routes preserve the reduced client and discovered tool surface", async () => {
   const result = await scenario(false, {
     requestPayload: (stream, model) => groqToolSurfacePayload(stream, model, {
       plainTools: 110,
@@ -1389,10 +1651,13 @@ test("non-Groq routes preserve the full expanded and discovered tool surface", a
   });
   assert.equal(result.gatewayBodies.length, 1);
   const outgoing = result.gatewayBodies[0];
-  assert.equal(outgoing.tools.length, 149);
+  assert.equal(outgoing.tools.length, 134);
   const names = new Set(outgoing.tools.map((tool) => tool.name));
-  assert.ok(names.has("codex_app__create_thread"));
-  assert.ok(names.has("plugin_management__uninstall_plugin"));
+  assert.ok(names.has("codex_app__load_workspace_dependencies"));
+  assert.ok(names.has("codex_app__navigate_to_codex_page"));
+  assert.ok(names.has("codex_app__read_thread_terminal"));
+  assert.equal(names.has("codex_app__create_thread"), false);
+  assert.equal(names.has("plugin_management__uninstall_plugin"), false);
   for (let index = 0; index < 20; index += 1) {
     assert.ok(names.has(`discovered_tool_${index}`));
   }
@@ -1653,8 +1918,92 @@ test("bounded routes preserve one alias for pre-flattened MCP definitions and hi
   }
 });
 
+test("OpenRouter Muse preserves bounded aliases through MCP history and streamed or JSON responses", async () => {
+  const namespace = "mcp__neon__apm__production__snapshot__read_only";
+  const name = "get_monitor_snapshot_with_complete_context";
+  const wireName = `${namespace}__${name}`;
+  for (const stream of [true, false]) {
+    const result = await scenario(stream, {
+      model: "openrouter/muse-spark-1.3-contributor",
+      requestPayload: preflattenedBoundedMcpPayload,
+      sseBody: (outgoing) => {
+        const providerName = outgoing.tools.find(
+          (tool) => tool.description === "Long preflattened MCP fixture.",
+        ).name;
+        return [
+          sseEvent({
+            type: "response.output_item.done",
+            item: {
+              type: "function_call",
+              name: providerName,
+              call_id: "call_snapshot",
+              arguments: "{}",
+            },
+          }),
+          sseEvent({ type: "response.completed" }),
+          "data: [DONE]\n\n",
+        ].join("");
+      },
+      jsonBody: (outgoing) => {
+        const providerName = outgoing.tools.find(
+          (tool) => tool.description === "Long preflattened MCP fixture.",
+        ).name;
+        return {
+          id: "resp_preflattened_bounded",
+          output: [{
+            type: "function_call",
+            name: providerName,
+            call_id: "call_snapshot",
+            arguments: "{}",
+          }],
+        };
+      },
+    });
+    assert.equal(result.gatewayBodies.length, 1);
+    const outgoing = result.gatewayBodies[0];
+    assert.equal(outgoing.client_metadata, undefined);
+    const providerTool = outgoing.tools.find(
+      (tool) => tool.description === "Long preflattened MCP fixture.",
+    );
+    assert.notEqual(providerTool.name, wireName);
+    assert.ok(providerTool.name.length <= 64);
+    const historyCall = outgoing.input.find(
+      (item) => item.call_id === "call_previous_snapshot",
+    );
+    assert.equal(historyCall.name, providerTool.name);
+    assert.equal(historyCall.namespace, undefined);
+
+    const call = stream
+      ? functionCallsFromSse(result.clientBody).get("call_snapshot")
+      : JSON.parse(result.clientBody).output[0];
+    assert.deepEqual(
+      { namespace: call.namespace, name: call.name },
+      { namespace, name },
+    );
+  }
+});
+
 test("non-streaming routed responses restore namespace calls before client dispatch", async () => {
-  const result = await scenario(false);
+  const result = await scenario(false, {
+    requestPayload: (stream, model) => {
+      const payload = routedRequestPayload(stream, model);
+      payload.input.push(
+        {
+          type: "function_call",
+          name: "send_message_to_thread",
+          namespace: "codex_app",
+          call_id: "call_prior_followup",
+          arguments: JSON.stringify({ threadId: "thread_1", prompt: "prior" }),
+        },
+        {
+          type: "function_call_output",
+          call_id: "call_prior_followup",
+          output: "{}",
+        },
+      );
+      return payload;
+    },
+  });
   assert.equal(result.gatewayBodies.length, 1);
   assert.equal(result.gatewayBodies[0].stream, false);
 
@@ -1822,6 +2171,7 @@ test("Responses-native routes preserve pre-flattened tools and restore call iden
       jsonBody: () => ({ id: "resp_flat_json", output: [call] }),
     });
     assert.equal(result.gatewayBodies.length, 1);
+    assert.deepEqual(result.upstreamPaths, ["/api/v1/responses"], "Responses preparation must reach the explicit API stub");
     const outgoing = result.gatewayBodies[0];
     assert.equal(outgoing.model, "meta-muse-spark-1-2");
     assert.equal(
@@ -1852,6 +2202,7 @@ test("Responses-native routed providers inherit the model on fresh local thread 
     requestPayload: routedToolSearchHistoryPayload,
   };
   const streamed = await scenario(true, options);
+  assert.deepEqual(streamed.upstreamPaths, ["/api/v1/responses"]);
   assert.equal(streamed.gatewayBodies[0].model, "meta-muse-spark-1-2");
   assert.ok(
     streamed.gatewayBodies[0].tools.some((tool) => tool?.type === "namespace"),
@@ -1884,6 +2235,82 @@ test("Responses-native routed providers inherit the model on fresh local thread 
     target: { type: "projectless" },
     model: "meta/muse-spark-1.2",
   });
+});
+
+test("Azure routed spawns leave the model default to Codex while explicit overrides survive", async () => {
+  const directory = mkdtempSync(path.join(os.tmpdir(), "azure-spawn-default-"));
+  const providersFile = path.join(directory, "generic-providers.json");
+  const userModelsFile = path.join(directory, "user-models.json");
+  const model = "azure-kmamc/gpt-6-sol";
+  writeFileSync(providersFile, JSON.stringify({
+    version: 1,
+    providers: [{
+      id: "azure-kmamc",
+      displayName: "Azure test",
+      baseUrl: "http://127.0.0.1:1/v1",
+      adapter: "openai-responses",
+      headers: {},
+      allowPrivate: true,
+      enabled: true,
+    }],
+  }));
+  writeFileSync(userModelsFile, JSON.stringify({
+    version: 1,
+    models: [{
+      slug: model,
+      gatewayModel: "azure-test-sol",
+      compHash: "azure-test-sol-user-v1",
+      upstreamModel: "gpt-6-sol",
+      provider: "azure-kmamc",
+      listed: true,
+      displayName: "Azure test Sol",
+      description: "Local collaboration fixture.",
+      priority: 100,
+      defaultEffort: "high",
+      reasoningLevels: [{ effort: "high", description: "Deep reasoning" }],
+      contextWindow: 131072,
+      autoCompact: 110000,
+      inputModalities: ["text"],
+    }],
+  }));
+  try {
+    const result = await scenario(false, {
+      model,
+      routerEnv: {
+        MODEL_ROUTER_STATE_DIR: directory,
+        MODEL_ROUTER_GENERIC_PROVIDERS: providersFile,
+        MODEL_ROUTER_USER_MODELS: userModelsFile,
+        CODEX_HOME: path.join(directory, "codex-home"),
+      },
+      requestPayload: (stream, selectedModel) => ({
+        model: selectedModel,
+        stream,
+        input: [{ type: "message", role: "user", content: "Delegate." }],
+        tools: [
+          { type: "namespace", name: "collaboration", tools: [{ type: "function", name: "spawn_agent" }] },
+          { type: "namespace", name: "codex_app", tools: [{ type: "function", name: "create_thread" }] },
+        ],
+      }),
+      jsonBody: () => ({
+        id: "resp_azure_spawn",
+        output: [
+          { type: "function_call", namespace: "collaboration", name: "spawn_agent",
+            call_id: "default", arguments: '{"message":"Default child."}' },
+          { type: "function_call", namespace: "collaboration", name: "spawn_agent",
+            call_id: "explicit", arguments: '{"message":"Explicit child.","model":"azure-kmamc/gpt-6-luna"}' },
+          { type: "function_call", namespace: "codex_app", name: "create_thread",
+            call_id: "local", arguments: '{"prompt":"Local thread.","target":{"type":"projectless"}}' },
+        ],
+      }),
+    });
+    assert.equal(result.gatewayBodies[0].model, "azure-test-sol");
+    const calls = JSON.parse(result.clientBody).output;
+    assert.deepEqual(JSON.parse(calls[0].arguments), { message: "Default child." });
+    assert.equal(JSON.parse(calls[1].arguments).model, "azure-kmamc/gpt-6-luna");
+    assert.equal(JSON.parse(calls[2].arguments).model, model);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 const GO_NAMESPACE = "mcp__codex_apps__github";
@@ -2246,6 +2673,107 @@ test("OpenCode Go Muse removes recursive tool refs in both response modes", asyn
   }
 });
 
+// Issue #792 added the cycle-closing repair for the direct Meta Muse Spark 1.3
+// Contributor route, but it ran only in the api-forwarder, which understands
+// top-level `type: "function"` tools. A Responses-native endpoint keeps Codex's
+// `type: "namespace"` entries, so the app and MCP toolset -- where the
+// recursive `$defs` actually lives -- reached Meta unchanged and a tool-bearing
+// turn still came back as HTTP 400 `Recursive JSON schemas are not currently
+// supported`. The route's own `toolSchemaRecursion` flag now opts it into the
+// router-side repair too; the sibling Meta route without that measured proof
+// keeps its payload byte-identical, which is the control below.
+test("direct Meta Muse Spark 1.3 Contributor breaks recursive refs inside namespace tools", async () => {
+  const recursiveNamespaceChild = () => ({
+    type: "function",
+    name: "automation_update",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { $ref: "#/$defs/__schema0" },
+        branch: { type: "string" },
+      },
+      $defs: {
+        __schema0: {
+          anyOf: [
+            { type: "string" },
+            { type: "array", items: { $ref: "#/$defs/__schema0" } },
+            {
+              type: "object",
+              additionalProperties: { $ref: "#/$defs/__schema0" },
+            },
+          ],
+        },
+      },
+    },
+  });
+  const requestPayload = (stream, model) => ({
+    model,
+    stream,
+    input: [
+      {
+        type: "message",
+        role: "user",
+        content: [{ type: "input_text", text: "hi" }],
+      },
+    ],
+    tools: [
+      { type: "namespace", name: "codex_app", tools: [recursiveNamespaceChild()] },
+      {
+        type: "function",
+        name: "inspect",
+        parameters: {
+          type: "object",
+          properties: { child: { $ref: "#/$defs/Row" } },
+          $defs: {
+            Row: {
+              type: "object",
+              properties: { child: { $ref: "#/$defs/Row" } },
+            },
+          },
+        },
+      },
+    ],
+  });
+  const namespaceChildOf = (body) =>
+    body.tools
+      .find((tool) => tool.type === "namespace")
+      .tools.find((tool) => tool.name === "automation_update");
+
+  const verified = await scenario(true, {
+    model: "meta/muse-spark-1.3-contributor",
+    requestPayload,
+  });
+  const outgoing = verified.gatewayBodies[0];
+  const repairedChild = namespaceChildOf(outgoing);
+  // Definitions and acyclic references survive; only the edge that closes the
+  // cycle is blanked.
+  assert.equal(repairedChild.inputSchema.properties.id.$ref, "#/$defs/__schema0");
+  assert.deepEqual(
+    repairedChild.inputSchema.$defs.__schema0.anyOf[1].items,
+    {},
+  );
+  assert.deepEqual(
+    repairedChild.inputSchema.$defs.__schema0.anyOf[2].additionalProperties,
+    {},
+  );
+  const repairedFlatTool = outgoing.tools.find((tool) => tool.name === "inspect");
+  assert.deepEqual(repairedFlatTool.parameters.$defs.Row.properties.child, {});
+
+  const control = await scenario(true, {
+    model: "meta/muse-spark-1.3",
+    requestPayload,
+  });
+  const controlChild = namespaceChildOf(control.gatewayBodies[0]);
+  assert.deepEqual(controlChild.inputSchema.$defs.__schema0.anyOf[1].items, {
+    $ref: "#/$defs/__schema0",
+  });
+  assert.deepEqual(
+    control.gatewayBodies[0].tools.find((tool) => tool.name === "inspect")
+      .parameters.$defs.Row.properties.child,
+    { $ref: "#/$defs/Row" },
+  );
+});
+
 test("OpenCode Go compaction removes native tool history before the strict endpoint", async () => {
   const result = await scenario(false, {
     endpoint: "/responses/compact",
@@ -2409,9 +2937,10 @@ function grokApplyPatchSseBody() {
   ].join("");
 }
 
-test("Grok 4.6 OAuth annotates native custom apply_patch and leaves history, collisions, and other models alone", async () => {
+test("Grok structured-patch opt-out retains native guidance, history and collisions", async () => {
   const guided = await scenario(true, {
     model: "grok-oauth/grok-4.6",
+    routerEnv: { CODEX_ROUTER_GROK_STRUCTURED_PATCH: "0" },
     requestPayload: grokApplyPatchPayload,
     sseBody: grokApplyPatchSseBody,
   });
@@ -2487,11 +3016,11 @@ function structuredPatchSse(body) {
   ].join("");
 }
 
-test("Grok structured patch opt-in crosses the real Router with collision, choice and historical identity intact", async () => {
+test("Grok structured patch default crosses the real Router with collision, choice and historical identity intact", async () => {
   for (const stream of [true, false]) {
     const result = await scenario(stream, {
       model: "grok-oauth/grok-4.6",
-      routerEnv: { CODEX_ROUTER_GROK_STRUCTURED_PATCH: "1" },
+      routerEnv: { CODEX_ROUTER_GROK_STRUCTURED_PATCH: "" },
       requestPayload: (stream, model) => ({ ...grokApplyPatchPayload(stream, model), tool_choice: { type: "custom", name: "apply_patch" } }),
       sseBody: structuredPatchSse,
       jsonBody: (body) => ({ id: "response_structured", output: [structuredPatchCall(body)] }),
@@ -2505,7 +3034,8 @@ test("Grok structured patch opt-in crosses the real Router with collision, choic
     assert.deepEqual(outgoing.tools.find((tool) => tool.name === "future_custom"), { type: "custom", name: "future_custom", description: "leave me" });
     assert.deepEqual(outgoing.tool_choice, { type: "function", name: tool.name });
     const old = outgoing.input.find((item) => item.call_id === "call_history");
-    assert.equal(old.name, tool.name);
+    assert.notEqual(old.name, tool.name);
+    assert.equal(outgoing.tools.some((tool) => tool.name === old.name), false);
     assert.equal(Object.hasOwn(old, "id"), false);
     assert.equal(JSON.parse(old.arguments).input, grokApplyPatchPayload(stream, outgoing.model).input[1].input);
     assert.deepEqual(outgoing.input.find((item) => item.type === "function_call_output"), { type: "function_call_output", call_id: "call_history", output: "Done!" });
@@ -2529,7 +3059,13 @@ test("the enabled flag leaves another route and undeclared native patch requests
     requestPayload: grokApplyPatchPayload,
     sseBody: grokApplyPatchSseBody,
   });
-  assert.deepEqual(control.gatewayBodies, disabled.gatewayBodies);
+  const withoutOwnedTimingId = (body) => {
+    const { extra_headers, ...rest } = body;
+    assert.deepEqual(Object.keys(extra_headers), ["x-codex-router-request-id"]);
+    assert.match(extra_headers["x-codex-router-request-id"], /^[0-9a-f-]{36}:[0-9]+$/);
+    return rest;
+  };
+  assert.deepEqual(control.gatewayBodies.map(withoutOwnedTimingId), disabled.gatewayBodies.map(withoutOwnedTimingId));
   assert.equal(control.clientBody, disabled.clientBody);
   const undeclared = await scenario(false, {
     model: "grok-oauth/grok-4.6",
@@ -2878,4 +3414,141 @@ test("hy4's prior reasoning is replayed as thinking, never as its own visible pr
     false,
     "the dropped reasoning must not survive as an item either",
   );
+});
+
+// Console Go's validator rejects Codex's collaboration item by name on the two
+// Muse Contributor routes, so a delegated child died before its first token
+// (`input[5] did not match any supported type`). The handoff payload is
+// recovered first, and the route then presents it as the equivalent user
+// message; a sibling Console Go route, whose upstream accepts the item, keeps
+// the shape it was written for.
+test("Console Go Muse Contributor routes carry Codex handoffs as user messages", async () => {
+  const handoff = {
+    type: "agent_message",
+    author: "/root",
+    recipient: "/root/worker",
+    content: [
+      {
+        type: "input_text",
+        text: "Message Type: NEW_TASK\nTask name: /root/worker\nSender: /root\nPayload:\n",
+      },
+      { type: "encrypted_content", encrypted_content: "Synthetic delegated task." },
+    ],
+  };
+  const outgoingFor = async (model) => {
+    const result = await scenario(true, {
+      model,
+      requestPayload: (stream, slug) => ({ model: slug, stream, input: [handoff] }),
+    });
+    return result.gatewayBodies.at(-1);
+  };
+
+  const expected = {
+    type: "message",
+    role: "user",
+    content: [
+      handoff.content[0],
+      { type: "input_text", text: "Synthetic delegated task." },
+    ],
+  };
+  for (const slug of [
+    "opencode-go-responses/muse-spark-1.3-contributor",
+    "opencode-go-responses/muse-spark-1.2-contributor",
+  ]) {
+    assert.deepEqual((await outgoingFor(slug)).input, [expected], slug);
+  }
+  assert.deepEqual(
+    (await outgoingFor("opencode-go-responses/gpt-5.6-luna")).input,
+    [{ ...handoff, content: expected.content }],
+    "an untouched Console Go route keeps the collaboration item",
+  );
+});
+
+
+test("Grok timing records a rejected streamed patch as failed despite committed HTTP 200", async () => {
+  const result = await scenario(true, {
+    model: "grok-oauth/grok-4.7",
+    routerLogPattern: /^\[grok-timing\] [^\r\n]+\r?\n/m,
+    routerEnv: { CODEX_ROUTER_GROK_STRUCTURED_PATCH: "1", CODEX_ROUTER_GROK_PATCH_HOOK: "0" },
+    requestPayload: (stream, model) => ({ model, stream, input: "Synthetic patch rejection.", tools: [{ type: "custom", name: "apply_patch" }] }),
+    sseBody: (body) => {
+      const name = body.tools.find(tool => tool.parameters?.properties?.operations)?.name;
+      assert.ok(name, "the actual routed structured patch schema is advertised");
+      return [
+        { type: "response.created", response: { id: "resp_timing_failure", status: "in_progress", model: body.model, output: [] } },
+        { type: "response.output_item.added", output_index: 0, item: {
+          id: "fc_timing", call_id: "call_timing", type: "function_call", name, arguments: "", status: "in_progress",
+        } },
+        { type: "response.function_call_arguments.done", item_id: "fc_timing", output_index: 0, arguments: '{"operations":[]}' },
+        { type: "response.completed", response: { id: "resp_timing_failure", status: "completed", output: [] } },
+      ].map(event => `data: ${JSON.stringify(event)}\n\n`).join("");
+    },
+  });
+  assert.equal(result.status, 200);
+  assert.equal(result.gatewayBodies.length, 1);
+  assert.doesNotMatch(result.clientBody, /"type":"response.completed"/);
+  const rows = result.router.testErrors().split("\n").filter(line => line.startsWith("[grok-timing] "))
+    .map(line => JSON.parse(line.slice("[grok-timing] ".length)));
+  assert.equal(rows.length, 1, "finish and close must not duplicate timing records");
+  assert.equal(rows[0].httpStatus, 200);
+  assert.equal(rows[0].requestStatus, 502);
+  assert.equal(rows[0].generationOutcome, "failed");
+  assert.match(result.router.testErrors(), /invalid custom tool arguments done/);
+});
+
+
+test("Grok timing waits for a successful handler outcome after the response finishes", async () => {
+  const result = await scenario(false, {
+    model: "grok-oauth/grok-4.7",
+    routerLogPattern: /^\[grok-timing\] [^\r\n]+\r?\n/m,
+    requestPayload: (stream, model) => ({ model, stream, input: "Synthetic completed response.",
+      client_metadata: { "x-codex-turn-metadata": JSON.stringify({ thread_source: "composer_predictions", prediction_source_thread_id: "private" }) },
+    }),
+    jsonBody: (body) => ({ id: "resp_timing_ok", object: "response", status: "completed", model: body.model,
+      output: [{ type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: "done" }] }],
+      usage: { input_tokens: 10, output_tokens: 1, total_tokens: 11 },
+    }),
+  });
+  const rows = result.router.testErrors().split("\n").filter(line => line.startsWith("[grok-timing] "))
+    .map(line => JSON.parse(line.slice("[grok-timing] ".length)));
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].httpStatus, 200);
+  assert.equal(rows[0].requestStatus, 200);
+  assert.equal(rows[0].generationOutcome, "completed");
+  assert.equal(rows[0].clientSource, "composer_predictions");
+  assert.doesNotMatch(JSON.stringify(rows), /private/);
+});
+
+test("local custom tool rejection preserves its cause and prevents automatic replay with or without response metadata", async () => {
+  for (const trusted of [true, false]) {
+    for (const argumentsText of [JSON.stringify({ content: "second" }), '{"content":"first"} trailing', JSON.stringify({ content: null })]) {
+      const result = await scenario(true, {
+        model: "zai-coding/glm-5.3-flash",
+        requestPayload: (stream, model) => ({ model, stream, input: "Apply a synthetic patch.", tools: [{ type: "custom", name: "apply_patch" }] }),
+        sseBody: () => [
+          sseEvent({ type: "response.created", ...(trusted ? { sequence_number: 0 } : {}), response: {
+            id: "resp_rejected", ...(trusted ? { model: "zai-coding-glm-5-3-flash", created_at: 1791840000 } : {}), status: "in_progress", output: [],
+          } }),
+          sseEvent({ type: "response.output_item.added", sequence_number: 1, output_index: 0, item: {
+            type: "custom_tool_call", id: "call_rejected", call_id: "call_rejected", name: "apply_patch", input: "", status: "in_progress",
+          } }),
+          sseEvent({ type: "response.function_call_arguments.delta", sequence_number: 2, output_index: 0, item_id: "call_rejected", delta: JSON.stringify({ content: "first" }) }),
+          sseEvent({ type: "response.function_call_arguments.done", sequence_number: 3, output_index: 0, item_id: "call_rejected", arguments: argumentsText }),
+          sseEvent({ type: "response.output_item.done", sequence_number: 4, output_index: 0, item: {
+            type: "custom_tool_call", id: "call_rejected", call_id: "call_rejected", name: "apply_patch", input: "second", status: "completed",
+          } }),
+          sseEvent({ type: "response.completed", sequence_number: 5, response: { id: "resp_rejected", output: [] } }),
+        ].join(""),
+      });
+      const events = result.clientBody.split(/\r?\n/).filter((line) => line.startsWith("data: {")).map((line) => JSON.parse(line.slice(6)));
+      assert.equal(result.gatewayBodies.length, 1, "the Router must not replay a committed request");
+      const failures = events.filter((event) => event.type === "response.failed");
+      assert.equal(failures.length, 1, `one terminal rejection is required (trusted=${trusted})`);
+      assert.equal(failures[0].code, "ERR_NAMESPACE_RELAY_COMMITTED_STREAM");
+      assert.equal(failures[0].response.error.code, "invalid_prompt");
+      assert.match(failures[0].response.error.message, /custom tool argument deltas disagree|invalid custom tool arguments done/);
+      assert.equal(events.some((event) => event.type === "response.output_item.done" || event.type === "response.completed"), false, "unsafe input cannot complete or execute");
+      if (!trusted) assert.equal(Object.hasOwn(failures[0].response, "created_at"), false, "missing identity must not be invented");
+    }
+  }
 });

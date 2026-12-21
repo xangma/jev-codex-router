@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { Transform } from "node:stream";
 import { isDeepStrictEqual } from "node:util";
 
+import { appConnectorPolicy } from "./app-connector-policy.mjs";
 import { jsonNumberIsStableForRewrite } from "./json-number-rewrite.mjs";
 import { HeaderlessSseDetector } from "./sse-prefix.mjs";
 import { coerceFunctionCallArguments } from "./tool-arguments.mjs";
@@ -12,11 +13,6 @@ import {
   nonRecursiveToolSchema,
   providerToolSchema,
 } from "./tool-schema-root.mjs";
-import {
-  buildInterruptAgentCall,
-  filterAlreadyInterrupted,
-  interruptTargetFromCall,
-} from "./subagent-completion.mjs";
 
 // The Codex client ships most of its toolset as `type: "namespace"` entries:
 // the collaboration runtime, the app toolset (threads, automations,
@@ -57,12 +53,21 @@ const SPAWN_AGENT_MODELS = new WeakMap();
 const TOOL_SEARCH_RELAYS = new WeakMap();
 const CUSTOM_TOOL_RELAYS = new WeakMap();
 const CUSTOM_TOOL_CODECS = new WeakMap();
+// Legacy argument envelopes remain evidence in history, never executable tools.
+const HISTORICAL_CUSTOM_TOOLS = new WeakMap();
 const FUNCTION_RELAYS = new WeakMap();
 // Flattened custom definitions retain the exact native identity beside the
 // object. A literal plain name containing `__` must never acquire a namespace.
 const CUSTOM_TOOL_IDENTITIES = new WeakMap();
 const NAME_ALIASES = new WeakMap();
 const PLAIN_TOOL_NAMES = new WeakMap();
+// Provider-facing declarations withheld from the eager surface because Codex
+// registered them with `defer_loading` and a live search relay can return
+// them. Kept beside the namespace map so the history passes can put one back
+// the moment stored history proves the model already called it: a search may
+// have aged out of the transcript while its call survived.
+const DEFERRED_DEFINITIONS = new WeakMap();
+const TOOL_SCHEMA_ADAPTERS = new WeakMap();
 // A provider-facing function reference can retain the same spelling as a
 // bridged custom/tool-search relay while a later-discovered ordinary function
 // with that native name receives an alias. Object identity is the only honest
@@ -373,8 +378,14 @@ export function bridgeCustomTools(
   const nativeToProvider = new Map();
   const providerToNative = new Map();
   const providerCodecs = new Map();
+  const historicalNames = new Map();
+  const historicalOnly = new Set();
   for (const [identity, { native, wireName }] of nativeTools) {
-    const availableName = availableCustomToolName(wireName, visibleNames);
+    const codec = native.namespace === undefined ? codecs?.get(native.name) : undefined;
+    const availableName = availableCustomToolName(
+      codec?.providerName ? `${wireName}_${codec.providerName}` : wireName,
+      visibleNames,
+    );
     const providerName = Number.isInteger(maxNameLength)
       ? reserveSpecialProviderName(
           namespaces,
@@ -384,7 +395,17 @@ export function bridgeCustomTools(
       : availableName;
     visibleNames.add(providerName);
     nativeToProvider.set(identity, providerName);
-    providerToNative.set(providerName, native.namespace === undefined ? native.name : native);
+    const declared = tools?.some((tool) => tool?.type === "custom" && keyOf(tool) === identity);
+    if (!codec?.providerName || declared) {
+      providerToNative.set(providerName, native.namespace === undefined ? native.name : native);
+    }
+    if (codec?.providerName) {
+      const candidate = availableCustomToolName(`${wireName}_history_v1`, visibleNames);
+      const historicalName = reserveSpecialProviderName(namespaces, `custom-history:${identity}`, candidate);
+      visibleNames.add(historicalName);
+      historicalNames.set(identity, historicalName);
+      historicalOnly.add(historicalName);
+    }
     // History/forced choice alone never grants a codec-backed tool. It must
     // be a plain native custom tool declared in this exact client request.
     if (
@@ -395,6 +416,7 @@ export function bridgeCustomTools(
   }
   CUSTOM_TOOL_RELAYS.set(namespaces, providerToNative);
   CUSTOM_TOOL_CODECS.set(namespaces, providerCodecs);
+  HISTORICAL_CUSTOM_TOOLS.set(namespaces, historicalOnly);
 
   let changedTools = false;
   const routedTools = Array.isArray(tools)
@@ -477,7 +499,9 @@ export function bridgeCustomTools(
       const routedCall = withoutIncompatibleFunctionItemId({
         ...rest,
         type: "function_call",
-        name: providerName,
+        name: historicalArguments === undefined
+          ? historicalNames.get(keyOf(item)) ?? providerName
+          : providerName,
         arguments: historicalArguments ?? JSON.stringify({ [CUSTOM_TOOL_INPUT_PROPERTY]: customInput }),
       });
       SPECIAL_FUNCTION_REFERENCES.add(routedCall);
@@ -545,6 +569,7 @@ export function registerFunctionRelays(namespaces, relays) {
         ? { nativeNamespace: relay.nativeNamespace }
         : {}),
       rewriteArguments: relay.rewriteArguments,
+      ...(typeof relay.argumentErrorCode === "function" ? { argumentErrorCode: relay.argumentErrorCode } : {}),
       maxArgumentBytes: Number.isInteger(relay.maxArgumentBytes) && relay.maxArgumentBytes > 0
         ? relay.maxArgumentBytes
         : 256 * 1024,
@@ -588,11 +613,12 @@ function schemaStringValues(schema, values = new Set()) {
 }
 
 // A fresh local thread inherits the routed session model when the caller did
-// not choose one. An in-session subagent is always pinned to the routed parent:
-// its model argument is generated by the parent model, not an independent user
-// choice, and preserving a cross-provider value can silently cross a billing
-// boundary. Follow-up messages intentionally keep the target thread's settings,
-// and cloud tasks require model omission, so neither is rewritten.
+// not choose one. An in-session subagent keeps an explicit model: the client
+// offers the override as a plain string, Codex validates it against its own
+// list before dispatch, and returning it to the routed parent made a
+// cross-provider child impossible. Only a call that omits the model inherits
+// the parent. Follow-up messages intentionally keep the target thread's
+// settings, and cloud tasks require model omission, so neither is rewritten.
 export const SPAWN_MODEL_TOOLS = new Set(["create_thread", "spawn_agent"]);
 const SPAWN_MODEL_NAMESPACES = new Map([
   ["codex_app", new Set(["create_thread"])],
@@ -648,6 +674,8 @@ function isSubagentSpawnCall(item) {
 export function injectSessionModelForSpawnCalls(item, model, effortForModel) {
   if (!isSpawnModelCall(item)) return item;
   if (typeof model !== "string" || !model) return item;
+  // Azure's plaintext handoff lets Codex honor its configured subagent model.
+  if (model.startsWith("azure-kmamc/") && isSubagentSpawnCall(item)) return item;
   if (typeof item.arguments !== "string") return item;
   if (!jsonArgumentsAreUnambiguous(item.arguments, { allowEmpty: true })) return item;
   let args;
@@ -974,7 +1002,7 @@ export function jsonArgumentsAreUnambiguous(value, { allowEmpty = false } = {}) 
 // copy.
 export function repairToolSchemaRoot(
   tool,
-  { nonRecursive = false, inlineForeignRefs: inlineRefs = false, declareTypes = false } = {},
+  { nonRecursive = false, inlineForeignRefs: inlineRefs = false, declareTypes = false, schemaAdapter = providerToolSchema } = {},
 ) {
   // Moonshot alone rejects a `$ref` that does not point into `#/$defs/` or one
   // that carries sibling keywords, so only the route that asks for it pays the
@@ -982,7 +1010,7 @@ export function repairToolSchemaRoot(
   // The normalizer returns a clean schema by identity, so an ordinary toolset
   // is not copied.
   const relaySchema = (schema) => {
-    const repaired = providerToolSchema(schema);
+    const repaired = schemaAdapter(schema);
     const inlined = inlineRefs ? inlineForeignRefs(repaired) : repaired;
     // After inlining, so a type is declared on the branches a `$ref` brought in
     // rather than only on the reference that pointed at them.
@@ -1008,6 +1036,7 @@ export function repairToolSchemaRoot(
       const repaired = repairToolSchemaRoot(child, {
         nonRecursive,
         inlineForeignRefs: inlineRefs,
+        schemaAdapter,
       });
       if (repaired !== child) changed = true;
       return repaired;
@@ -1207,12 +1236,16 @@ export function stripUnissuedEncryptedReasoningInclude(include) {
   return next.length > 0 ? next : undefined;
 }
 
-function flattenNamespaceChild(namespace, fn, providerName) {
+function flattenNamespaceChild(namespace, fn, providerName, schemaAdapter = providerToolSchema) {
   const clientSchema = fn.parameters ?? fn.inputSchema;
   const parameters =
-    clientSchema === undefined ? undefined : providerToolSchema(clientSchema);
+    clientSchema === undefined ? undefined : schemaAdapter(clientSchema);
+  // `defer_loading` is a Codex/Responses registration flag, not a provider one.
+  // A search-discovered definition still carries it, and a tool the provider
+  // can call must not describe itself as one it cannot see.
+  const { defer_loading: _deferred, ...declaration } = fn;
   const flattened = {
-    ...fn,
+    ...declaration,
     name: providerName ?? `${namespace}${NAMESPACE_DELIMITER}${fn.name}`,
     ...(parameters === undefined ? {} : { parameters }),
   };
@@ -1225,13 +1258,34 @@ function flattenNamespaceChild(namespace, fn, providerName) {
 // Flatten every namespace entry into plain functions named
 // `<namespace>__<tool>`. Returns the set of namespaces that were flattened
 // (name -> tool names) so callers can rename history and restore calls.
+// Every Codex app connector is registered as its own namespace under this
+// prefix (`mcp__codex_apps__airtable`, `mcp__codex_apps__github`, ...). The
+// app's own toolset is `mcp__codex_app`, one underscore-delimited segment
+// short of the prefix, so it is never matched here.
+const APP_CONNECTOR_NAMESPACE_PREFIX = "mcp__codex_apps__";
+
+// Withholding the connectors changes what a routed model is shown, so it is
+// opt-in: unset or empty leaves every connector eager, exactly as the router
+// behaved before. The operator turns it on with `CODEX_ROUTER_APP_CONNECTORS`,
+// read per request rather than cached at import. Set it in the service's
+// environment before starting the router. Comma-separated, trimmed,
+// case-insensitive:
+//   unset / empty -> withhold nothing
+//   `none`        -> withhold every connector
+//   `all`         -> withhold nothing, stated explicitly
+//   `airtable,gmail` -> keep those eager, withhold the rest
+// `none` beside ids is the same allow-list: any non-empty value other than
+// `all` turns withholding on, and the ids left after the two keywords are the
+// ones that stay eager. An id that matches no registered connector is simply
+// never found, so a stale entry costs nothing.
 export function flattenNamespaceTools(
   tools,
-  { bridgeToolSearch = true, maxNameLength, aliasCollisions = false } = {},
+  { bridgeToolSearch = true, maxNameLength, aliasCollisions = false, schemaAdapter = providerToolSchema } = {},
 ) {
   if (!Array.isArray(tools)) return { tools, flattened: false, namespaces: new Map() };
   const flattened = [];
   const namespaces = new Map();
+  TOOL_SCHEMA_ADAPTERS.set(namespaces, schemaAdapter);
   const plainToolNames = new Set();
   PLAIN_TOOL_NAMES.set(namespaces, plainToolNames);
   initializeNameAliases(namespaces, tools, maxNameLength, aliasCollisions);
@@ -1244,6 +1298,37 @@ export function flattenNamespaceTools(
       )
     : undefined;
   let toolSearchRelay;
+  // Codex marks every tool it registered with deferLoading as
+  // `defer_loading: true` and pairs them with a client-executed `tool_search`
+  // control (the `LoadableToolSpec` wire shape). The Responses backend keeps
+  // those definitions out of the model's context until a search returns them;
+  // a chat-completions provider has no such concept. Keep explicit deferred
+  // function definitions out of the eager surface and make them available
+  // through the bridged search relay, whose `tool_search_output` definitions
+  // `flattenToolSearchHistory` adds back on the next turn. Only a live relay
+  // makes that reachable, so without one every definition is still sent.
+  const deferralRelayAvailable =
+    bridgeToolSearch &&
+    tools.some((tool) => tool?.type === "tool_search" && tool.execution === "client");
+  const deferred = (tool) => deferralRelayAvailable && tool?.defer_loading === true;
+  // Routed clients may send connector registries without deferral markers or
+  // a search control. The operator can then withhold connector functions by
+  // namespace even without a relay. Unset or `all` preserves ordinary eager
+  // declarations; explicit deferred functions still use the rule above.
+  // The app's own tools, collaboration, repls, image tools and plain functions
+  // are outside this connector policy. Custom tools also stay visible because
+  // they have no function-search recovery path. This controls declarations,
+  // not client execution rights: a registered withheld function is restored
+  // when stored history, a forced choice or an allowed-tools entry names it.
+  const connectorPolicy = appConnectorPolicy();
+  const withholdConnectors = bridgeToolSearch && connectorPolicy.withhold;
+  const withheldConnector = (tool) => {
+    if (!withholdConnectors || typeof tool?.name !== "string") return false;
+    if (!tool.name.startsWith(APP_CONNECTOR_NAMESPACE_PREFIX)) return false;
+    const id = tool.name.slice(APP_CONNECTOR_NAMESPACE_PREFIX.length).toLowerCase();
+    return !connectorPolicy.eager.has(id);
+  };
+  const deferredDefinitions = new Map();
   let changed = false;
   for (const tool of tools) {
     // Codex registers deferred tools client-side and exposes this native
@@ -1258,7 +1343,7 @@ export function flattenNamespaceTools(
       changed = true;
       if (bridgeToolSearch && tool.execution === "client" && !toolSearchRelay) {
         const parameters =
-          tool.parameters === undefined ? undefined : providerToolSchema(tool.parameters);
+          tool.parameters === undefined ? undefined : schemaAdapter(tool.parameters);
         const description = providerToolSearchDescription(tool.description, toolSearchName);
         flattened.push({
           type: "function",
@@ -1272,6 +1357,7 @@ export function flattenNamespaceTools(
     }
     if (tool?.type === "namespace" && Array.isArray(tool.tools)) {
       const names = new Set();
+      const namespaceDeferred = deferred(tool) || withheldConnector(tool);
       for (const fn of tool.tools) {
         if (!fn?.name) continue;
         // Codex names function schemas `inputSchema`, while LiteLLM's
@@ -1289,18 +1375,36 @@ export function flattenNamespaceTools(
         // never touches automations still dies on its first message. Normalize
         // only the provider-facing copy; `inputSchema` stays exactly as the
         // client sent it.
-        flattened.push(
-          flattenNamespaceChild(
-            tool.name,
-            fn,
-            providerNameForNative(namespaces, tool.name, fn.name),
-          ),
-        );
-        names.add(fn.name);
+        // The provider name is reserved even for a deferred child, so the
+        // alias table a later search-discovered definition is flattened
+        // against stays identical to the eager one.
+        const providerName = providerNameForNative(namespaces, tool.name, fn.name);
+        // The registered model enum also governs restored calls, even while
+        // the definition is deferred and absent from the provider inventory.
         if (tool.name === "collaboration" && fn.name === "spawn_agent") {
           const schema = fn.parameters ?? fn.inputSchema;
           schemaStringValues(schema?.properties?.model, spawnAgentModels);
         }
+        // Only functions have a recoverable deferred definition. Custom tools
+        // use their own call/history relay and must remain provider-visible.
+        const functionChild = fn.type === undefined || fn.type === "function";
+        if (functionChild && (namespaceDeferred || deferred(fn))) {
+          // Omitting the definition must not also unregister the identity:
+          // the namespace still owns this name, so stored calls are still
+          // renamed to the provider spelling and still restored on the way
+          // back. Keep the withheld declaration so a call that outlived its
+          // search re-includes it below.
+          changed = true;
+          names.add(fn.name);
+          deferredDefinitions.set(providerName, {
+            tool: flattenNamespaceChild(tool.name, fn, providerName, schemaAdapter),
+            namespace: tool.name,
+            name: fn.name,
+          });
+          continue;
+        }
+        flattened.push(flattenNamespaceChild(tool.name, fn, providerName, schemaAdapter));
+        names.add(fn.name);
       }
       if (names.size > 0) {
         namespaces.set(tool.name, names);
@@ -1316,17 +1420,39 @@ export function flattenNamespaceTools(
     // the flattened children left every client-declared tool to fail on the
     // provider that objects. `providerToolSchema` returns anything it does not
     // recognize unchanged, so a tool with an ordinary root is not copied.
-    let repaired = repairToolSchemaRoot(tool);
+    let repaired = repairToolSchemaRoot(tool, { schemaAdapter });
     const name = tool?.type === "function" ? providerFunctionName(repaired) : undefined;
     if (typeof name === "string" && name) {
       const providerName = providerNameForNative(namespaces, undefined, name);
       if (providerName !== name) repaired = withProviderFunctionName(repaired, providerName);
       plainToolNames.add(providerName);
     }
+    // `defer_loading` is a Codex registration flag; a provider-facing
+    // declaration must never carry it, whether it is sent eagerly here or
+    // withheld for the search relay.
+    if (repaired?.defer_loading !== undefined) {
+      const { defer_loading: _deferLoading, ...withoutFlag } = repaired;
+      repaired = withoutFlag;
+    }
+    // Only a function declaration can be withheld: restoring one means finding
+    // it again by the provider name a stored call carries, and a custom tool or
+    // any other top-level shape has no such identity here. Send those instead --
+    // withholding one would delete a tool outright, since no search the relay
+    // serves returns a definition nothing recorded.
+    if (deferred(tool) && typeof name === "string" && name) {
+      changed = true;
+      deferredDefinitions.set(providerFunctionName(repaired), {
+        tool: repaired,
+        namespace: undefined,
+        name,
+      });
+      continue;
+    }
     if (repaired !== tool) changed = true;
     flattened.push(repaired);
   }
   if (spawnAgentModels.size > 0) SPAWN_AGENT_MODELS.set(namespaces, spawnAgentModels);
+  if (deferredDefinitions.size > 0) DEFERRED_DEFINITIONS.set(namespaces, deferredDefinitions);
   if (toolSearchRelay) TOOL_SEARCH_RELAYS.set(namespaces, toolSearchRelay);
   return { tools: flattened, flattened: changed, namespaces };
 }
@@ -1464,6 +1590,7 @@ function validToolSearchHistoryArguments(value) {
 
 function discoveredProviderTools(toolSpecs, namespaces) {
   if (!Array.isArray(toolSpecs)) return [];
+  const schemaAdapter = TOOL_SCHEMA_ADAPTERS.get(namespaces) || providerToolSchema;
   const discovered = [];
   for (const tool of toolSpecs) {
     if (tool?.type === "namespace" && typeof tool.name === "string" && Array.isArray(tool.tools)) {
@@ -1474,6 +1601,7 @@ function discoveredProviderTools(toolSpecs, namespaces) {
             tool.name,
             fn,
             providerNameForNative(namespaces, tool.name, fn.name),
+            schemaAdapter,
           ),
           native: { namespace: tool.name, name: fn.name },
           nativeName: fn.name,
@@ -1485,7 +1613,7 @@ function discoveredProviderTools(toolSpecs, namespaces) {
     if (tool?.type !== "function" || !providerFunctionName(tool)) continue;
     const nativeName = providerFunctionName(tool);
     const providerName = providerNameForNative(namespaces, undefined, nativeName);
-    let providerTool = repairToolSchemaRoot(tool);
+    let providerTool = repairToolSchemaRoot(tool, { schemaAdapter });
     if (providerName !== nativeName) {
       providerTool = withProviderFunctionName(providerTool, providerName);
     }
@@ -1506,6 +1634,112 @@ function addDiscoveredNamespace(namespaces, native) {
     namespaces.set(native.namespace, names);
   }
   names.add(native.name);
+}
+
+// A tool the model has already called is never omitted. Deferred definitions
+// normally return through the search relay, but the pair that returned one can
+// age out or be compacted away while the call it produced survives; the
+// request would then cite a tool it does not declare. Collect the withheld
+// declaration for every stored call that resolves to one and is not already
+// provider-visible, so the caller can charge them against its tool budget
+// before it decides what else fits. Resolution applies the same precedence
+// `flattenNamespacedHistory` uses: an explicit namespace is exact, then a
+// withheld provider spelling, then an exact plain identity, then -- unless a
+// provider-visible plain tool or relay already owns the spelling, in which
+// case the call stays that tool's and restores nothing -- the raw wire
+// spelling, then a bare name owned by exactly one namespace.
+function referencedDeferredDefinitions(input, tools, namespaces, toolChoice) {
+  const withheld = DEFERRED_DEFINITIONS.get(namespaces);
+  if (!withheld?.size || !Array.isArray(tools)) return [];
+  const byIdentity = new Map();
+  const byWireName = new Map();
+  for (const entry of withheld.values()) {
+    byIdentity.set(nativeToolKey(entry.namespace, entry.name), entry);
+    if (entry.namespace !== undefined) {
+      byWireName.set(`${entry.namespace}${NAMESPACE_DELIMITER}${entry.name}`, entry);
+    }
+  }
+  const bareOwners = new Map();
+  for (const [namespace, names] of namespaces) {
+    for (const name of names) {
+      if (!bareOwners.has(name)) bareOwners.set(name, new Set());
+      bareOwners.get(name).add(namespace);
+    }
+  }
+  const providerNames = providerOwnedToolNames(namespaces);
+  const visible = providerVisibleToolNames(tools);
+  const restored = [];
+  const consider = (reference) => {
+    if (!reference || typeof reference !== "object" || Array.isArray(reference)) return;
+    if (SPECIAL_FUNCTION_REFERENCES.has(reference)) return;
+    const nestedName = reference.function?.name;
+    const name = typeof nestedName === "string" ? nestedName : reference.name;
+    if (typeof name !== "string" || !name) return;
+    const namespace =
+      typeof reference.namespace === "string" && reference.namespace
+        ? reference.namespace
+        : undefined;
+    let entry;
+    if (namespace) {
+      entry = byIdentity.get(nativeToolKey(namespace, name));
+    } else {
+      // A plain native function can share the raw spelling of a namespace
+      // child while their provider aliases differ. Match the plain identity
+      // first, as history and tool-choice rewriting do, so an eager plain
+      // choice cannot restore an unrelated connector or consume its slot.
+      const plainIdentity = nativeToolKey(undefined, name);
+      const plainProviderName = NAME_ALIASES.get(namespaces)?.nativeToProvider.get(plainIdentity);
+      entry = byIdentity.get(plainIdentity) ?? withheld.get(plainProviderName ?? name);
+      if (!entry && !plainProviderName && !providerNames.has(name)) {
+        entry = byWireName.get(name);
+        if (!entry) {
+          const owners = bareOwners.get(name);
+          if (owners?.size === 1) {
+            const [owner] = [...owners];
+            entry = byIdentity.get(nativeToolKey(owner, name));
+          }
+        }
+      }
+    }
+    if (!entry) return;
+    const providerName = providerFunctionName(entry.tool);
+    if (!providerName || visible.has(providerName)) return;
+    visible.add(providerName);
+    restored.push(entry.tool);
+  };
+  for (const item of Array.isArray(input) ? input : []) {
+    if (item?.type !== "function_call") continue;
+    consider(item);
+  }
+  // A forced choice is the request's own promise about its tool list, so a
+  // withheld definition it names is as compulsory as one a stored call names:
+  // without it the request leaves citing a tool it does not declare.
+  if (toolChoice?.type === "allowed_tools" && Array.isArray(toolChoice.tools)) {
+    for (const choice of toolChoice.tools) {
+      if (choice?.type === "function") consider(choice);
+    }
+  } else if (toolChoice?.type === "function") {
+    consider(toolChoice);
+  }
+  return restored;
+}
+
+// The provider-visible plain and special-relay spellings of this request. A
+// stored call naming one of them belongs to that tool, whatever a namespace
+// registration would otherwise make of the same name.
+function providerOwnedToolNames(namespaces) {
+  const nameRelay = NAME_ALIASES.get(namespaces);
+  const names = new Set([
+    ...(PLAIN_TOOL_NAMES.get(namespaces) || []),
+    ...(nameRelay?.providerToNative.keys() || []),
+    ...(nameRelay?.plainProviderNames || []),
+    ...(CUSTOM_TOOL_RELAYS.get(namespaces)?.keys() || []),
+    ...(HISTORICAL_CUSTOM_TOOLS.get(namespaces) || []),
+    ...(FUNCTION_RELAYS.get(namespaces)?.keys() || []),
+  ]);
+  const toolSearch = TOOL_SEARCH_RELAYS.get(namespaces);
+  if (toolSearch) names.add(toolSearch.providerName);
+  return names;
 }
 
 export class ToolSearchHistoryCapacityError extends Error {
@@ -1538,10 +1772,8 @@ export function flattenToolSearchHistory(
   { maxTools = Infinity, recoverWithoutRelay = false, toolChoice } = {},
 ) {
   const relay = TOOL_SEARCH_RELAYS.get(namespaces);
-  if (!Array.isArray(input)) {
-    return { input, tools, flattened: false };
-  }
   if (!Array.isArray(tools)) {
+    if (!Array.isArray(input)) return { input, tools, flattened: false };
     const routedInput = input.filter(
       (item) => item?.type !== "tool_search_call" && item?.type !== "tool_search_output",
     );
@@ -1551,6 +1783,22 @@ export function flattenToolSearchHistory(
       flattened: routedInput.length !== input.length,
     };
   }
+
+  // Tool choice applies independently of input history. String input and an
+  // instructions-only request can still require a withheld function.
+  const toolCapacity = Number.isInteger(maxTools) && maxTools >= 0 ? maxTools : Infinity;
+  // Charge compulsory definitions before admitting search discoveries, so a
+  // bounded provider surface cannot silently exceed its tool ceiling.
+  const deferredReferences = referencedDeferredDefinitions(input, tools, namespaces, toolChoice);
+  const restoreReferences = () => {
+    if (deferredReferences.length === 0) return { input, tools, flattened: false };
+    const available = Math.max(0, toolCapacity - tools.length);
+    if (deferredReferences.length > available) {
+      throw new ToolSearchHistoryCapacityError({ available, required: deferredReferences.length });
+    }
+    return { input, tools: [...tools, ...deferredReferences], flattened: true };
+  };
+  if (!Array.isArray(input)) return restoreReferences();
 
   const callsById = new Map();
   const invalidIds = new Set();
@@ -1597,7 +1845,7 @@ export function flattenToolSearchHistory(
     call.outputIndex = index;
   }
 
-  if (nativeItems === 0) return { input, tools, flattened: false };
+  if (nativeItems === 0) return restoreReferences();
 
   const callsByIndex = new Map();
   const outputsByIndex = new Map();
@@ -1609,12 +1857,17 @@ export function flattenToolSearchHistory(
     }
   }
 
-  const toolCapacity = Number.isInteger(maxTools) && maxTools >= 0 ? maxTools : Infinity;
-  const remainingToolCapacity = Math.max(0, toolCapacity - tools.length);
+  const availableToolCapacity = Math.max(0, toolCapacity - tools.length);
   const visibleNames = providerVisibleToolNames(tools);
   const initialNameAliases = new Map(
     NAME_ALIASES.get(namespaces)?.nativeToProvider || [],
   );
+  // The live tools' own wire spellings, captured before any discovery mints an
+  // alias of its own. `visibleNames` holds provider-facing names, and on a
+  // route that aliases collisions a discovery of the same wire spelling is
+  // handed a different one -- so comparing provider names alone let the stale
+  // discovered schema back in beside the live tool it was supposed to lose to.
+  const liveWireNames = new Set(NAME_ALIASES.get(namespaces)?.wireOwners?.keys() || []);
   const definitionOwnersByName = new Map();
   const discoveries = [];
   const discoveriesByOutputIndex = new Map();
@@ -1625,8 +1878,12 @@ export function flattenToolSearchHistory(
     for (const candidate of discoveredProviderTools(item.tools, namespaces)) {
       const name = providerFunctionName(candidate.tool);
       if (!name) continue;
+      const wireName = candidate.native
+        ? `${candidate.native.namespace}${NAMESPACE_DELIMITER}${candidate.native.name}`
+        : candidate.nativeName;
       const priorOwner = definitionOwnersByName.get(name);
-      const shadowedByClient = visibleNames.has(name) && !priorOwner;
+      const shadowedByClient =
+        (visibleNames.has(name) || liveWireNames.has(wireName)) && !priorOwner;
       const record = {
         ...candidate,
         name,
@@ -1644,6 +1901,27 @@ export function flattenToolSearchHistory(
     }
     discoveriesByOutputIndex.set(index, records);
   }
+
+  // A withheld definition the stored search also returned is one tool, not
+  // two. Reserving a slot for both overstates the surface, and the discovery
+  // then loses the race for the last slot -- leaving the relayed search output
+  // empty of the very tool the request goes on to declare. Resolve the overlap
+  // before any capacity is reserved: the discovery becomes compulsory, carries
+  // the single charge, and the restoration drops out.
+  const restoredDiscoveries = new Set();
+  const deferredRestorations = [];
+  for (const tool of deferredReferences) {
+    const discovery = definitionOwnersByName.get(providerFunctionName(tool));
+    if (discovery) {
+      restoredDiscoveries.add(discovery);
+      continue;
+    }
+    deferredRestorations.push(tool);
+  }
+  const remainingToolCapacity = Math.max(
+    0,
+    availableToolCapacity - deferredRestorations.length,
+  );
 
   // A bounded provider surface may omit only unused discoveries. Resolve each
   // stored call against the definitions that existed at that point in the
@@ -1724,6 +2002,11 @@ export function flattenToolSearchHistory(
     identityOwners.set(identity, CURRENT_DEFINITION);
     addOwner(providerOwners, name, identity);
   }
+  for (const name of HISTORICAL_CUSTOM_TOOLS.get(namespaces) || []) {
+    const identity = `special:history:${name}`;
+    identityOwners.set(identity, CURRENT_DEFINITION);
+    addOwner(providerOwners, name, identity);
+  }
   for (const name of FUNCTION_RELAYS.get(namespaces)?.keys() || []) {
     const identity = `special:function:${name}`;
     identityOwners.set(identity, CURRENT_DEFINITION);
@@ -1784,11 +2067,16 @@ export function flattenToolSearchHistory(
   } else if (toolChoice?.type === "function") {
     markReference(toolChoice);
   }
+  for (const discovery of restoredDiscoveries) referencedDefinitions.add(discovery);
   const requiredDefinitions = [...referencedDefinitions];
-  if (requiredDefinitions.length > remainingToolCapacity) {
+  // A restored definition is as compulsory as a referenced discovery: both are
+  // tools the transcript already called, so they are refused together rather
+  // than letting the restored ones push the surface past the limit unreported.
+  const requiredCount = requiredDefinitions.length + deferredRestorations.length;
+  if (requiredCount > availableToolCapacity) {
     throw new ToolSearchHistoryCapacityError({
-      available: remainingToolCapacity,
-      required: requiredDefinitions.length,
+      available: availableToolCapacity,
+      required: requiredCount,
     });
   }
   const acceptedDiscoveries = new Set(requiredDefinitions);
@@ -1873,6 +2161,17 @@ export function flattenToolSearchHistory(
     });
   }
 
+  // Last, so a definition the relay legitimately returned above still wins and
+  // the same tool is never declared twice; its slot was reserved either way.
+  const declaredNames = providerVisibleToolNames(routedTools);
+  for (const tool of deferredRestorations) {
+    const name = providerFunctionName(tool);
+    if (!name || declaredNames.has(name)) continue;
+    declaredNames.add(name);
+    if (routedTools === tools) routedTools = [...tools];
+    routedTools.push(tool);
+  }
+
   return {
     input: routedInput,
     tools: routedTools,
@@ -1899,15 +2198,7 @@ export function flattenNamespacedHistory(input, namespaces) {
       bareOwners.get(name).add(namespace);
     }
   }
-  const providerNames = new Set([
-    ...(PLAIN_TOOL_NAMES.get(namespaces) || []),
-    ...(nameRelay?.providerToNative.keys() || []),
-    ...(nameRelay?.plainProviderNames || []),
-    ...(CUSTOM_TOOL_RELAYS.get(namespaces)?.keys() || []),
-    ...(FUNCTION_RELAYS.get(namespaces)?.keys() || []),
-  ]);
-  const toolSearch = TOOL_SEARCH_RELAYS.get(namespaces);
-  if (toolSearch) providerNames.add(toolSearch.providerName);
+  const providerNames = providerOwnedToolNames(namespaces);
   return input.map((item) => {
     if (item?.type !== "function_call") return item;
     const { name } = item;
@@ -2108,6 +2399,7 @@ function flattenToolChoiceReference(reference, namespaces) {
       PLAIN_TOOL_NAMES.get(namespaces)?.has(name) ||
       NAME_ALIASES.get(namespaces)?.plainProviderNames.has(name) ||
       CUSTOM_TOOL_RELAYS.get(namespaces)?.has(name) ||
+      HISTORICAL_CUSTOM_TOOLS.get(namespaces)?.has(name) ||
       TOOL_SEARCH_RELAYS.get(namespaces)?.providerName === name;
     if (!providerName && alreadyProviderVisible) return reference;
     providerName ||= exactPlainProviderName || providerNameForWire(namespaces, name);
@@ -2223,6 +2515,7 @@ export function buildNamespaceLookups(namespaces) {
     toolSearch: TOOL_SEARCH_RELAYS.get(namespaces),
     customTools,
     customCodecs: CUSTOM_TOOL_CODECS.get(namespaces),
+    historicalCustomTools: HISTORICAL_CUSTOM_TOOLS.get(namespaces),
     functionRelays: FUNCTION_RELAYS.get(namespaces),
   };
 }
@@ -2251,6 +2544,10 @@ function sanitizeSpawnAgentModel(item, lookups) {
 // name (some models emit the unqualified form) is restored only when it is
 // unambiguous across every flattened namespace; a collision stays untouched
 // rather than guessing which runtime owns it.
+function providerFunctionNamespaceAbsent(item) {
+  return item?.namespace === undefined || item.namespace === null;
+}
+
 function functionRelayIdentityMatches(item, relay) {
   if (!relay || item?.type !== "function_call" || item.name !== relay.nativeName) return false;
   if (typeof relay.nativeNamespace === "string" && relay.nativeNamespace) {
@@ -2301,7 +2598,7 @@ function rewriteToolSearchFunctionCallItem(item, lookups, allowPlaceholder) {
     !relay ||
     item?.type !== "function_call" ||
     item.name !== relay.providerName ||
-    item.namespace !== undefined ||
+    !providerFunctionNamespaceAbsent(item) ||
     typeof item.call_id !== "string" ||
     !item.call_id
   ) {
@@ -2330,6 +2627,7 @@ function customToolInput(
   allowPlaceholder = false,
   property = CUSTOM_TOOL_INPUT_PROPERTY,
   codec,
+  diagnostic,
 ) {
   if (allowPlaceholder && (value === undefined || value === "")) return "";
   const argumentsText = codec?.preserveRawArguments === true ? value : coerceFunctionCallArguments(value);
@@ -2337,7 +2635,8 @@ function customToolInput(
   if (codec) {
     try {
       return codec.decodeArguments(argumentsText);
-    } catch {
+    } catch (error) {
+      if (diagnostic) diagnostic.code = codec.argumentErrorCode?.(error);
       return undefined;
     }
   }
@@ -2378,7 +2677,7 @@ function litellmCustomToolInput(argumentsText) {
 function rewriteCustomToolFunctionCallItem(item, lookups, allowPlaceholder) {
   if (
     item?.type !== "function_call" ||
-    item.namespace !== undefined ||
+    !providerFunctionNamespaceAbsent(item) ||
     !(lookups.customTools instanceof Map)
   ) {
     return undefined;
@@ -2409,7 +2708,7 @@ function customToolIdentity(value) {
 function customCallIdentityMatches(source, item, lookups) {
   if (typeof item.name !== "string" || !item.name) return false;
   if (source?.type === "function_call") {
-    if (source.namespace !== undefined) return false;
+    if (!providerFunctionNamespaceAbsent(source)) return false;
     const native = customToolIdentity(lookups.customTools?.get(source.name));
     return Boolean(native && native.name === item.name && native.namespace === item.namespace);
   }
@@ -2419,6 +2718,34 @@ function customCallIdentityMatches(source, item, lookups) {
     (item.namespace === undefined || (typeof item.namespace === "string" && Boolean(item.namespace)));
 }
 
+function markAzurePlaintextCollaborationCall(item, sessionModel) {
+  if (
+    !sessionModel?.startsWith("azure-kmamc/") ||
+    !["agents", "collaboration"].includes(item?.namespace) ||
+    !["spawn_agent", "send_message", "followup_task"].includes(item?.name) ||
+    item.encrypted_function_args !== undefined ||
+    !jsonArgumentsAreUnambiguous(item.arguments)
+  ) return item;
+  let args;
+  try {
+    args = JSON.parse(item.arguments);
+  } catch {
+    return item;
+  }
+  const message = args?.message;
+  if (typeof message !== "string" || !message || /^gAAAAA[A-Za-z0-9_-]+={0,2}$/.test(message)) {
+    return item;
+  }
+  return { ...item, encrypted_function_args: [] };
+}
+
+function restoreAzureCollaborationAlias(item, lookups, sessionModel) {
+  if (!sessionModel?.startsWith("azure-kmamc/") || item?.namespace !== "agents") return item;
+  const owners = lookups.bareToNamespaces.get(item.name);
+  if (!owners?.has("collaboration") || owners.has("agents")) return item;
+  return { ...item, namespace: "collaboration" };
+}
+
 function rewriteNamespaceFunctionCallItem(
   item,
   lookups,
@@ -2426,15 +2753,18 @@ function rewriteNamespaceFunctionCallItem(
   { allowIncompleteToolSearch = false, effortForModel } = {},
 ) {
   if (!item || item.type !== "function_call") return undefined;
+  if (lookups.historicalCustomTools?.has(item.name)) {
+    throw new NamespaceRelayCommittedStreamError("historical tool identity is not callable");
+  }
   if (!rawCodecItem(item, lookups) && !jsonArgumentsAreUnambiguous(item.arguments, { allowEmpty: true })) return undefined;
   const exactPlainProviderIdentity =
     lookups.identityAliases &&
-    item.namespace === undefined &&
+    providerFunctionNamespaceAbsent(item) &&
     lookups.plainToolNames?.has(item.name);
   const functionRelay = lookups.functionRelays instanceof Map
     ? lookups.functionRelays.get(item.name)
     : undefined;
-  if (functionRelay && item.namespace === undefined) {
+  if (functionRelay && providerFunctionNamespaceAbsent(item)) {
     if (allowIncompleteToolSearch && (item.arguments === undefined || item.arguments === "")) {
       return restoreFunctionRelayCall(item, functionRelay, item.arguments ?? "");
     }
@@ -2470,7 +2800,7 @@ function rewriteNamespaceFunctionCallItem(
   } else {
     const owners = lookups.bareToNamespaces.get(item.name);
     if (
-      item.namespace === undefined &&
+      providerFunctionNamespaceAbsent(item) &&
       !lookups.plainToolNames?.has(item.name) &&
       owners &&
       owners.size === 1
@@ -2482,6 +2812,7 @@ function rewriteNamespaceFunctionCallItem(
       };
     }
   }
+  rewritten = restoreAzureCollaborationAlias(rewritten, lookups, sessionModel);
   rewritten = sanitizeSpawnAgentModel(rewritten, lookups);
   // A client may declare an ordinary function whose literal name is
   // `codex_app__create_thread`. Its request-local alias resolves back to that
@@ -2491,6 +2822,7 @@ function rewriteNamespaceFunctionCallItem(
     rewritten = injectSessionModelForSpawnCalls(rewritten, sessionModel, effortForModel);
   }
   rewritten = rewriteFunctionCallArguments(rewritten);
+  rewritten = markAzurePlaintextCollaborationCall(rewritten, sessionModel);
   return rewritten === item ? undefined : rewritten;
 }
 
@@ -2521,7 +2853,7 @@ function rewriteOutputItems(output, lookups, sessionModel, { effortForModel } = 
 // Only the exact declared client-hook codec defers argument syntax to the
 // native hook. Identity, outer JSON, lifecycle and byte bounds stay enforced.
 function rawCodecItem(item, lookups) {
-  return item?.type === "function_call" && item.namespace === undefined &&
+  return item?.type === "function_call" && providerFunctionNamespaceAbsent(item) &&
     lookups?.customCodecs?.get(item.name)?.preserveRawArguments === true;
 }
 
@@ -2552,6 +2884,15 @@ export function rewriteNamespaceResponsePayload(payload, lookups, sessionModel, 
   effortForModel,
 } = {}) {
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) return undefined;
+  // Reject the provider-only history identity in every response shape, even
+  // when a forged namespace or custom-call type tries to bypass restoration.
+  for (const item of [payload.item, ...(Array.isArray(payload.output) ? payload.output : []),
+    ...(Array.isArray(payload.response?.output) ? payload.response.output : [])]) {
+    if (["function_call", "custom_tool_call"].includes(item?.type) &&
+        lookups.historicalCustomTools?.has(item.name)) {
+      throw new NamespaceRelayCommittedStreamError("historical tool identity is not callable");
+    }
+  }
   let rewritten =
     rewriteNamespaceFunctionCall(payload, lookups, sessionModel, { effortForModel }) || payload;
   let changed = rewritten !== payload;
@@ -2585,36 +2926,6 @@ export function rewriteNamespaceResponsePayload(payload, lookups, sessionModel, 
     changed = true;
   }
   return changed ? rewritten : undefined;
-}
-
-// Inject missing collaboration.interrupt_agent calls for children that already
-// finished (FINAL_ANSWER in the request input) when the model forgot to close
-// them. Codex 0.147 keeps those children Working until interrupt_agent runs or
-// the user opens the child. Sequence numbers continue after the last model
-// event so Codex accepts the spliced calls as part of the same response.
-function nextSequence(event, lastSequence) {
-  const value = Number(event?.sequence_number);
-  return Number.isFinite(value) ? value : lastSequence;
-}
-
-function trackInterruptFromItem(item, interrupted) {
-  if (!item) return;
-  const target = interruptTargetFromCall(item);
-  if (target) interrupted.add(target);
-}
-
-function appendInterruptCallsToOutput(output, pending, interrupted) {
-  const remaining = filterAlreadyInterrupted(pending, interrupted);
-  if (!remaining.length) return { output, injected: 0, remaining: [] };
-  const base = Array.isArray(output) ? [...output] : [];
-  for (const item of base) trackInterruptFromItem(item, interrupted);
-  const still = filterAlreadyInterrupted(remaining, interrupted);
-  for (const target of still) {
-    const call = buildInterruptAgentCall(target);
-    base.push(call);
-    interrupted.add(target);
-  }
-  return { output: base, injected: still.length, remaining: still };
 }
 
 const CUSTOM_TOOL_OPENING_LIMIT = 1024;
@@ -2744,8 +3055,6 @@ export class NamespaceToolCallTransform extends Transform {
   #ssePendingCr = false;
   #ssePendingLineWasBlank = false;
   #sseAtStreamStart = true;
-  #sseLineEnding = "\n";
-  #sseLineEndingObserved = false;
   #maxJsonCaptureBytes;
   #maxSseFrameBytes;
   #maxCommittedSseFrameBytes;
@@ -2757,13 +3066,6 @@ export class NamespaceToolCallTransform extends Transform {
   #lookups;
   #sessionModel;
   #effortForModel;
-  #pendingInterrupts;
-  #injectOnly = false;
-  #interruptedTargets = new Set();
-  #lastSequence = 0;
-  #injectQueue = [];
-  #injectionsDone = false;
-  #lastInjectedCalls = [];
   // Every observed output-item identity reserves both ids. Special relays keep
   // their source and native shapes here until terminal validation so a stream
   // cannot change owners or fall back to raw function-call events after its
@@ -2779,15 +3081,8 @@ export class NamespaceToolCallTransform extends Transform {
     this.#sessionModel = sessionModel;
     this.#effortForModel =
       typeof options.effortForModel === "function" ? options.effortForModel : undefined;
-    this.#pendingInterrupts = Array.isArray(options.pendingInterrupts)
-      ? [...options.pendingInterrupts]
-      : [];
-    // Native turns attach this transform only to close finished children. A
-    // native stream is otherwise relayed byte-identical, so inject-only mode
-    // must not run the namespace rewrites (they exist for routed providers)
-    // or re-serialize model-authored events it did not change.
-    this.#injectOnly = Boolean(options.injectOnly);
-    this.#requiresCodec = !this.#injectOnly && this.#lookups.customCodecs?.size > 0;
+    this.#requiresCodec =
+      this.#lookups.customCodecs?.size > 0 || this.#lookups.historicalCustomTools?.size > 0;
     this.#maxJsonCaptureBytes =
       Number.isInteger(options.maxJsonCaptureBytes) && options.maxJsonCaptureBytes > 0
         ? options.maxJsonCaptureBytes
@@ -2902,16 +3197,13 @@ export class NamespaceToolCallTransform extends Transform {
         this.push(body);
         return;
       }
-      let payload = original;
-      if (!this.#injectOnly) {
-        const rewritten = rewriteNamespaceResponsePayload(
-          payload,
-          this.#lookups,
-          this.#sessionModel,
-          { effortForModel: this.#effortForModel },
-        );
-        if (rewritten) payload = rewritten;
-      }
+      const rewritten = rewriteNamespaceResponsePayload(
+        original,
+        this.#lookups,
+        this.#sessionModel,
+        { effortForModel: this.#effortForModel },
+      );
+      const payload = rewritten || original;
       if (this.#requiresCodec) {
         const reason = this.#validateOutputItems(original, payload, { allowAtomic: true });
         if (reason) this.#rejectCodecPassthrough(reason);
@@ -2920,7 +3212,6 @@ export class NamespaceToolCallTransform extends Transform {
           if (itemReason) this.#rejectCodecPassthrough(itemReason);
         }
       }
-      payload = this.#injectJsonInterrupts(payload);
       // Parsing is only permission to inspect. A response the transform did
       // not semantically change retains its exact original representation.
       if (payload !== original) this.#commitSemanticMutation();
@@ -2933,24 +3224,15 @@ export class NamespaceToolCallTransform extends Transform {
       this.#ssePendingLineWasBlank = false;
       this.#completeSseLine(blankLine);
     }
-    let tailSeparator;
     if (!this.#rewriteDisabled && this.#sseBytes) {
       const tail = this.#takeSseFrame();
       this.#emitSseFrame(tail);
-      tailSeparator = this.#separatorAfterSseTail(tail);
     }
     if (!this.#rewriteDisabled && this.#hasOpenSpecialCalls()) {
       if (this.#semanticMutationCommitted || this.#requiresCodec) {
         throw new NamespaceRelayCommittedStreamError("unterminated special tool call");
       }
       this.#disableSseRewriting();
-    }
-    // Streams that omit response.completed / [DONE] still need the closes,
-    // unless an ambiguous frame made observing prior calls unsafe.
-    if (!this.#rewriteDisabled) {
-      const blocks = this.#drainInterruptBlocks();
-      if (blocks.length && tailSeparator?.length) this.push(tailSeparator);
-      for (const piece of blocks) this.push(piece);
     }
   }
 
@@ -3011,13 +3293,6 @@ export class NamespaceToolCallTransform extends Transform {
     this.#pendingBytes = 0;
     this.#pendingTailBytes = 0;
     return body;
-  }
-
-  #separatorAfterSseTail(frame) {
-    if (!frame.length) return Buffer.alloc(0);
-    const last = frame[frame.length - 1];
-    const missingLineEndings = last === CARRIAGE_RETURN || last === LINE_FEED ? 1 : 2;
-    return Buffer.from(this.#sseLineEnding.repeat(missingLineEndings), "utf8");
   }
 
   #consumeSseChunk(chunk) {
@@ -3169,7 +3444,6 @@ export class NamespaceToolCallTransform extends Transform {
   #sseFields(frame, atStreamStart) {
     let eventLine;
     let dataLine;
-    let lineEndingLine;
     let repeated = false;
     let start = 0;
     let firstLine = true;
@@ -3197,7 +3471,6 @@ export class NamespaceToolCallTransform extends Transform {
       }
       firstLine = false;
       const line = { start, parseStart, contentEnd, end };
-      if (!lineEndingLine && end > contentEnd) lineEndingLine = line;
       const lineLength = contentEnd - parseStart;
       const fieldLine = (name) =>
         lineLength >= name.length &&
@@ -3214,17 +3487,7 @@ export class NamespaceToolCallTransform extends Transform {
       if (repeated || contentEnd === frame.length) break;
       start = end;
     }
-    return { eventLine, dataLine, lineEndingLine, repeated };
-  }
-
-  #rememberSseLineEnding(frame, line) {
-    if (this.#sseLineEndingObserved || !line || line.end === line.contentEnd) return;
-    const terminator = frame.subarray(line.contentEnd, line.end);
-    if (terminator.equals(Buffer.from("\r\n"))) this.#sseLineEnding = "\r\n";
-    else if (terminator.equals(Buffer.from("\n"))) this.#sseLineEnding = "\n";
-    else if (terminator.equals(Buffer.from("\r"))) this.#sseLineEnding = "\r";
-    else return;
-    this.#sseLineEndingObserved = true;
+    return { eventLine, dataLine, repeated };
   }
 
   #emitSseFrame(frame) {
@@ -3265,8 +3528,6 @@ export class NamespaceToolCallTransform extends Transform {
 
   #disableSseRewriting() {
     this.#rewriteDisabled = true;
-    this.#injectionsDone = true;
-    this.#lastInjectedCalls = [];
     this.#callsByItemId.clear();
     this.#callsByCallId.clear();
     this.#trackedCallCount = 0;
@@ -3955,11 +4216,10 @@ export class NamespaceToolCallTransform extends Transform {
     if (!isUtf8(frame)) {
       return this.#unsafeSseFrame(frame, "invalid UTF-8");
     }
-    const { eventLine, dataLine, lineEndingLine, repeated } = this.#sseFields(
+    const { eventLine, dataLine, repeated } = this.#sseFields(
       frame,
       atStreamStart,
     );
-    this.#rememberSseLineEnding(frame, lineEndingLine);
     // SSE formally concatenates multiple data fields and gives repeated event
     // fields ordering semantics. Rewriting just one field would create bytes
     // whose EventSource meaning differs from the JSON we inspected. The
@@ -3988,12 +4248,11 @@ export class NamespaceToolCallTransform extends Transform {
           "non-generic SSE event without a matching JSON type",
         );
       }
-      // Inject before the stream terminator so Codex still executes the calls.
       if (dataText === "[DONE]") {
         if (this.#hasOpenSpecialCalls()) {
           return this.#unsafeSseFrame(frame, "stream ended before special tool call close");
         }
-        return [...this.#drainInterruptBlocks(), frame];
+        return [frame];
       }
       return [frame];
     }
@@ -4032,7 +4291,6 @@ export class NamespaceToolCallTransform extends Transform {
         if (conflict) return this.#unsafeSseFrame(frame, conflict);
       }
       if (
-        !this.#injectOnly &&
         (sourceEvent?.type === "response.custom_tool_call_input.delta" ||
           sourceEvent?.type === "response.custom_tool_call_input.done")
       ) {
@@ -4046,7 +4304,6 @@ export class NamespaceToolCallTransform extends Transform {
         }
       }
       if (
-        !this.#injectOnly &&
         event?.type === "response.function_call_arguments.delta"
       ) {
         const matched = this.#specialCallForArgumentsEvent(event);
@@ -4098,7 +4355,6 @@ export class NamespaceToolCallTransform extends Transform {
         }
       }
       if (
-        !this.#injectOnly &&
         event?.type === "response.function_call_arguments.done"
       ) {
         const matched = this.#specialCallForArgumentsEvent(event);
@@ -4122,7 +4378,9 @@ export class NamespaceToolCallTransform extends Transform {
           if (matched.state.kind === "function_codec") {
             const rewrittenArguments = matched.state.functionRelay?.rewriteArguments(event.arguments);
             if (typeof rewrittenArguments !== "string") {
-              return this.#unsafeSseFrame(frame, "invalid function relay arguments done");
+              const code = matched.state.functionRelay?.argumentErrorCode?.(event.arguments);
+              const diagnostic = typeof code === "string" && /^[a-z_]{1,32}:[a-z_]{1,48}$/.test(code) ? `: ${code}` : "";
+              return this.#unsafeSseFrame(frame, `invalid function relay arguments done${diagnostic}`);
             }
             const codecReason = this.#validateCodecSource(matched.state, event.arguments);
             if (codecReason) return this.#unsafeSseFrame(frame, codecReason);
@@ -4139,11 +4397,12 @@ export class NamespaceToolCallTransform extends Transform {
             matched.state.sourceType === "custom_tool_call"
               ? LITELLM_CUSTOM_TOOL_INPUT_PROPERTY
               : CUSTOM_TOOL_INPUT_PROPERTY;
+          const diagnostic = {};
           const input = matched.state.sourceType === "custom_tool_call" && !matched.state.codec
             ? litellmCustomToolInput(event.arguments)
-            : customToolInput(event.arguments, false, argumentProperty, matched.state.codec);
+            : customToolInput(event.arguments, false, argumentProperty, matched.state.codec, diagnostic);
           if (input === undefined) {
-            return this.#unsafeSseFrame(frame, "invalid custom tool arguments done");
+            return this.#unsafeSseFrame(frame, `invalid custom tool arguments done${diagnostic.code ? `: ${diagnostic.code}` : ""}`);
           }
           const codecReason = this.#validateCodecSource(matched.state, event.arguments);
           if (codecReason) return this.#unsafeSseFrame(frame, codecReason);
@@ -4168,14 +4427,12 @@ export class NamespaceToolCallTransform extends Transform {
           }
         }
       }
-      if (!this.#injectOnly) {
-        const next = rewriteNamespaceResponsePayload(event, this.#lookups, this.#sessionModel, {
-          effortForModel: this.#effortForModel,
-        });
-        if (next) {
-          event = next;
-          changed = true;
-        }
+      const namespaceRewrite = rewriteNamespaceResponsePayload(event, this.#lookups, this.#sessionModel, {
+        effortForModel: this.#effortForModel,
+      });
+      if (namespaceRewrite) {
+        event = namespaceRewrite;
+        changed = true;
       }
       if (sourceEvent?.type === "response.output_item.added") {
         const reason = this.#registerCall(sourceEvent.item, event.item);
@@ -4199,7 +4456,6 @@ export class NamespaceToolCallTransform extends Transform {
           return this.#unsafeSseFrame(frame, "terminal event before special tool call close");
         }
       }
-      this.#observeEvent(event);
       const replacements = [];
       if (
         eventLine &&
@@ -4207,33 +4463,6 @@ export class NamespaceToolCallTransform extends Transform {
         event.type !== originalEventType
       ) {
         replacements.push([eventLine, `event: ${event.type}`]);
-      }
-      // Inject finished-child interrupts before the response closes so Codex
-      // still executes them as ordinary tool calls in this turn.
-      if (event?.type === "response.completed" || eventName === "response.completed") {
-        const interruptBlocks = this.#drainInterruptBlocks();
-        const withOutput = this.#mergeInjectedIntoCompleted(event);
-        if (withOutput !== event) {
-          event = withOutput;
-          changed = true;
-        }
-        if (!changed) return [...interruptBlocks, frame];
-        this.#commitSemanticMutation();
-        replacements.push([dataLine, `data: ${JSON.stringify(event)}`]);
-        return [
-          ...interruptBlocks,
-          this.#rewrittenSseFrame(frame, replacements),
-        ];
-      }
-      if (event?.type === "response.done" || eventName === "response.done") {
-        const interruptBlocks = this.#drainInterruptBlocks();
-        if (!changed) return [...interruptBlocks, frame];
-        this.#commitSemanticMutation();
-        replacements.push([dataLine, `data: ${JSON.stringify(event)}`]);
-        return [
-          ...interruptBlocks,
-          this.#rewrittenSseFrame(frame, replacements),
-        ];
       }
       if (!changed) return [frame];
       this.#commitSemanticMutation();
@@ -4243,139 +4472,5 @@ export class NamespaceToolCallTransform extends Transform {
       if (error instanceof NamespaceRelayCommittedStreamError) throw error;
       return this.#unsafeSseFrame(frame, "event rewrite failure");
     }
-  }
-
-  #observeEvent(event) {
-    if (!event || typeof event !== "object") return;
-    this.#lastSequence = nextSequence(event, this.#lastSequence);
-    trackInterruptFromItem(event.item, this.#interruptedTargets);
-    if (Array.isArray(event.output)) {
-      for (const item of event.output) trackInterruptFromItem(item, this.#interruptedTargets);
-    }
-    if (Array.isArray(event.response?.output)) {
-      for (const item of event.response.output) {
-        trackInterruptFromItem(item, this.#interruptedTargets);
-      }
-    }
-  }
-
-  #remainingInterrupts() {
-    return filterAlreadyInterrupted(this.#pendingInterrupts, this.#interruptedTargets);
-  }
-
-  #drainInterruptBlocks() {
-    if (this.#injectionsDone) return [];
-    const remaining = this.#remainingInterrupts();
-    if (!remaining.length) {
-      this.#injectionsDone = true;
-      this.#lastInjectedCalls = [];
-      return [];
-    }
-    this.#commitSemanticMutation();
-    const blocks = [];
-    const injectedCalls = [];
-    for (const target of remaining) {
-      // Each transform is request-scoped, so a local counter would restart on
-      // every turn and reuse call IDs that remain in Codex conversation history.
-      // Use the same fresh-ID helper as the non-stream injection path instead.
-      const call = buildInterruptAgentCall(target);
-      this.#interruptedTargets.add(target);
-      injectedCalls.push(call);
-      const addedSeq = this.#lastSequence + 1;
-      const doneSeq = this.#lastSequence + 2;
-      this.#lastSequence = doneSeq;
-      const added = {
-        type: "response.output_item.added",
-        sequence_number: addedSeq,
-        item: {
-          type: "function_call",
-          name: call.name,
-          namespace: call.namespace,
-          call_id: call.call_id,
-          arguments: "",
-        },
-      };
-      const done = {
-        type: "response.output_item.done",
-        sequence_number: doneSeq,
-        item: {
-          type: "function_call",
-          name: call.name,
-          namespace: call.namespace,
-          call_id: call.call_id,
-          arguments: call.arguments,
-        },
-      };
-      blocks.push(
-        Buffer.from(
-          `event: response.output_item.added${this.#sseLineEnding}` +
-            `data: ${JSON.stringify(added)}${this.#sseLineEnding}${this.#sseLineEnding}`,
-          "utf8",
-        ),
-      );
-      blocks.push(
-        Buffer.from(
-          `event: response.output_item.done${this.#sseLineEnding}` +
-            `data: ${JSON.stringify(done)}${this.#sseLineEnding}${this.#sseLineEnding}`,
-          "utf8",
-        ),
-      );
-    }
-    this.#lastInjectedCalls = injectedCalls;
-    this.#injectionsDone = true;
-    return blocks;
-  }
-
-  #mergeInjectedIntoCompleted(event) {
-    // drainInterruptBlocks already marked targets interrupted and emitted the
-    // SSE tool calls. Mirror those calls into response.completed.output so
-    // non-incremental consumers still see them.
-    if (!event || typeof event !== "object") return event;
-    const injected = this.#lastInjectedCalls;
-    if (!Array.isArray(injected) || !injected.length) return event;
-    if (Array.isArray(event.response?.output)) {
-      return {
-        ...event,
-        response: {
-          ...event.response,
-          output: [...event.response.output, ...injected],
-        },
-      };
-    }
-    if (Array.isArray(event.output)) {
-      return { ...event, output: [...event.output, ...injected] };
-    }
-    return event;
-  }
-
-  #injectJsonInterrupts(payload) {
-    if (!payload || typeof payload !== "object") return payload;
-    // Non-streaming Responses put completed function calls in `output`.
-    if (Array.isArray(payload.output)) {
-      for (const item of payload.output) trackInterruptFromItem(item, this.#interruptedTargets);
-      const result = appendInterruptCallsToOutput(
-        payload.output,
-        this.#pendingInterrupts,
-        this.#interruptedTargets,
-      );
-      if (result.injected) payload = { ...payload, output: result.output };
-    }
-    if (payload.response && Array.isArray(payload.response.output)) {
-      for (const item of payload.response.output) {
-        trackInterruptFromItem(item, this.#interruptedTargets);
-      }
-      const result = appendInterruptCallsToOutput(
-        payload.response.output,
-        this.#pendingInterrupts,
-        this.#interruptedTargets,
-      );
-      if (result.injected) {
-        payload = {
-          ...payload,
-          response: { ...payload.response, output: result.output },
-        };
-      }
-    }
-    return payload;
   }
 }

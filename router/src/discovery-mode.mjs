@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { lstatSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -7,13 +7,9 @@ import { DISCOVERY_MODE_PATH } from "./paths.mjs";
 
 // Credential discovery is every read of a secret the operator did not hand to
 // this process directly: provider credential files, the macOS Keychain, other
-// CLIs' session files, OAuth credential files, and account-aware Codex probes.
-// An install made with `--no-discovery` promises none of those happen except
-// the router-managed credential bound to an explicitly enabled loopback
-// generic provider; that narrow readiness check is not credential discovery.
-// The separate explicit ChatGPT-session consent may read only Codex's own
-// auth.json.
-// The promise has to survive the installer process:
+// CLIs' session files, OAuth credential files, the Codex session, and the
+// `codex login status` probe. An install made with `--no-discovery` promises
+// none of those happen, and the promise has to survive the installer process:
 // the router, the doctor, and the tray all consult this switch, so the marker
 // is persisted in the state directory rather than carried in an environment
 // variable that dies with the setup run.
@@ -34,17 +30,27 @@ export function discoveryDisabled() {
 }
 
 function readDiscoveryModeFile() {
-  if (!existsSync(DISCOVERY_MODE_PATH)) return false;
   try {
     const parsed = JSON.parse(readFileSync(DISCOVERY_MODE_PATH, "utf8"));
-    // An unreadable or unrecognized file means the operator's intent cannot be
-    // proven, and the conservative reading of "cannot prove --no-discovery"
-    // is to keep discovery on: that is the state every install without the
-    // flag has always had.
-    return parsed?.version === 1 && parsed.discovery === "disabled";
-  } catch {
-    return false;
+    if (parsed?.version === 1 && ["enabled", "disabled"].includes(parsed.discovery)) {
+      return parsed.discovery === "disabled";
+    }
+  } catch (error) {
+    // No marker is the legacy default. A present policy that cannot be read
+    // does not grant permission to discover existing credentials.
+    if (error?.code === "ENOENT") {
+      try {
+        lstatSync(DISCOVERY_MODE_PATH);
+      } catch (entryError) {
+        if (entryError?.code === "ENOENT") return false;
+      }
+    }
   }
+  console.error(
+    `[codex-router] Invalid or unreadable discovery policy ${DISCOVERY_MODE_PATH}; ` +
+      "credential discovery remains disabled. Re-run setup to choose discovery mode.",
+  );
+  return true;
 }
 
 export function writeDiscoveryMode(disabled) {

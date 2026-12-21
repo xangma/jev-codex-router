@@ -2,6 +2,8 @@ import { spawn, spawnSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { routerNodeBinary } from "./node-runtime.mjs";
+
 import { MODEL_BY_SLUG } from "./model-registry.mjs";
 import {
   clearSubagentProof,
@@ -49,7 +51,7 @@ export function subagentVerificationCandidates(slugs, { force = false, now = Dat
     if (model.multiAgentVersion === "v2" || model.multiAgentVersion === "v1") continue;
     const status = proofs[slug]?.status;
     if (!force) {
-      if (status === "candidate" || status === "experimental" || status === "proven") continue;
+      if (status === "candidate" || status === "experimental" || status === "proven" || status === "verified") continue;
       if (status === "checking" && !checkingIsStale(proofs[slug], now)) continue;
     }
     candidates.push(slug);
@@ -118,7 +120,7 @@ export async function verifySubagentCandidates(slugs, { probe, force = false } =
 // the verdict and republishes the catalog when it lands.
 export function spawnDetachedVerification(
   slugs,
-  { execPath = process.execPath, deferCandidateResolution = false } = {},
+  { execPath = routerNodeBinary(), deferCandidateResolution = false } = {},
 ) {
   // A curation transaction has just written a new model overlay, but this
   // process still holds the old registry module. Let the fresh worker resolve
@@ -147,7 +149,7 @@ export function spawnDetachedVerification(
 }
 
 function refreshCatalog() {
-  const result = spawnSync(process.execPath, [path.join(REPO_ROOT, "src", "catalog.mjs")], {
+  const result = spawnSync(routerNodeBinary(), [path.join(REPO_ROOT, "src", "catalog.mjs")], {
     cwd: REPO_ROOT,
     env: { ...process.env, MODEL_ROUTER_TARGET: "codex" },
     stdio: "ignore",

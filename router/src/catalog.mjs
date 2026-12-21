@@ -1,16 +1,13 @@
 import { spawnSync } from "node:child_process";
 import {
   existsSync,
-  mkdirSync,
   readFileSync,
-  renameSync,
   unlinkSync,
-  writeFileSync,
 } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { protectPrivateFile } from "./file-security.mjs";
+import { writePrivateFile } from "./file-security.mjs";
 import { isManagedCodexBaseUrl } from "./caller-auth.mjs";
 import { applyInstructionOverlay } from "./instruction-overlays.mjs";
 import {
@@ -48,7 +45,7 @@ import {
   seedModelsHidden,
   readPickerOrder,
 } from "./model-picker-state.mjs";
-import { buildNativeAliasAssignments } from "./native-alias.mjs";
+import { buildNativeAliasAssignments, readNativeAliasSnapshot } from "./native-alias.mjs";
 import {
   NATIVE_CONTEXT_VARIANT_SLUGS,
   withNativeContextVariants,
@@ -64,7 +61,6 @@ import {
   readNativeCatalogSource,
 } from "./native-catalog-source.mjs";
 import { discoveryDisabled } from "./discovery-mode.mjs";
-import { nativeSessionAccessAllowed } from "./codex-native-session.mjs";
 import { withCatalogPublicationLock } from "./catalog-publication-lock.mjs";
 import { routedModelSearchAvailable } from "./search-capability.mjs";
 import {
@@ -210,15 +206,7 @@ export function nativeCatalogCanRefreshInPlace() {
 }
 
 function atomicContents(target, contents) {
-  mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
-  const temporary = `${target}.tmp.${process.pid}`;
-  writeFileSync(temporary, contents, {
-    encoding: "utf8",
-    mode: 0o600,
-  });
-  protectPrivateFile(temporary);
-  renameSync(temporary, target);
-  protectPrivateFile(target);
+  writePrivateFile(target, contents);
 }
 
 function atomicJson(target, value) {
@@ -258,12 +246,15 @@ function catalogContainsRoutedSlugs(catalog) {
 }
 
 function captureNative(cache) {
-  // Native consent permits the dedicated account cache. Keep CLI account
-  // probing disabled under no-discovery; the fixed catalog transport alone
-  // refreshes that cache without discovering other credentials.
+  // A discovery-disabled install promised that nothing account-derived is
+  // read: `debug models` without --bundled reflects the signed-in account's
+  // catalog, and `models_cache.json` is that same catalog written to disk, so
+  // both stay untouched and the bundled static list is the whole capture.
+  // This is the gate SECURITY.md's "the one Codex spawn that remains is
+  // `codex debug models --bundled`" claim rests on.
   const idle = discoveryDisabled();
   const routedActive = routedCatalogActive();
-  const resolved = cache ?? (nativeSessionAccessAllowed() ? readModelsCache() : {});
+  const resolved = cache ?? (idle ? {} : readModelsCache());
   // This is the account-aware catalog Codex itself cached after signing in.
   // Reading it directly also avoids asking `codex debug models` while the
   // router catalog is active, which would merely return our own merged output.
@@ -304,7 +295,18 @@ function captureNative(cache) {
   } catch (error) {
     fallbackError = error;
   }
-  const parsed = mergeNativeCatalogs(account, fallback);
+  // A valid account catalog is authoritative about which models exist. It is
+  // the only list that reflects the plan: the bundled catalog ships every model
+  // the build can address, published ones included, so appending its
+  // bundled-only entries offered a Free account models its plan cannot call
+  // (#1098). GPT-6.1 Sol showed up in the picker and every turn answered "This
+  // model isn't available". Bundled data still backfills schema fields for the
+  // slugs both lists share, which is the reason it was merged in the first
+  // place. Without an account catalog there is nothing authoritative to defer
+  // to, so the bundled list stays the whole capture.
+  const parsed = mergeNativeCatalogs(account, fallback, {
+    includeBundledOnly: !validNativeCatalog(account),
+  });
   if (!validNativeCatalog(parsed)) {
     const detail = accountError?.message || fallbackError?.message;
     throw new Error(
@@ -369,8 +371,10 @@ function nativeCatalog({ refreshNative = refresh } = {}) {
     }
     return catalog;
   }
-  // Account cache access has the same explicit native consent boundary.
-  const cache = nativeSessionAccessAllowed() ? readModelsCache() : {};
+  // `models_cache.json` is the signed-in account's catalog written to disk,
+  // so a discovery-disabled install leaves it unread like every other
+  // account-derived artifact.
+  const cache = discoveryDisabled() ? {} : readModelsCache();
   const readCachedNative = () => {
     if (!existsSync(NATIVE_CATALOG_PATH)) return undefined;
     try {
@@ -599,13 +603,49 @@ function rewriteIdentity(text, model) {
     .replace(/\bbased on GPT-5(?:\.\d+)?(?:[-\s](?:Sol|Terra|Luna))?\b/gi, `based on ${name}`);
 }
 
+function isGrokFamily(model) {
+  return [model?.slug, model?.displayName, model?.upstreamModel, model?.provider, model?.gatewayModel]
+    .some((value) => typeof value === "string" && /(?:^|[^a-z])grok(?:[^a-z]|$)/i.test(value));
+}
+
+// Codex's gpt-5.5 instruction batches reads through multi_tool_use.parallel and
+// pages files with sed. Grok's menu is read_file, grep, list_dir, and
+// replace_lines (or search_replace with a client patch hook). These are the three paragraphs that made two reads land in
+// one response.
+const GROK_WORKSPACE_INSTRUCTION_REPLACEMENTS = Object.freeze([
+  ["- When you search for text or files, you reach first for `rg` or `rg --files`; they are much faster than alternatives like `grep`. If `rg` is unavailable, you use the next best tool without fuss.\n- You parallelize tool calls whenever you can, especially file reads such as `cat`, `rg`, `sed`, `ls`, `git show`, `nl`, and `wc`. You use `multi_tool_use.parallel` for that parallelism, and only that. Do not chain shell commands with separators like `echo \"====\";`; the output becomes noisy in a way that makes the user\u2019s side of the conversation worse.",
+   "- When those tools are in the menu, read files with `read_file`, search with `grep`, and list directories with `list_dir`. Do not page through files with `sed`, `cat`, `nl`, or `head`.\n- Independent reads and searches go out together as separate tool calls in the same response. Do not wait for one read before sending the next independent read. `multi_tool_use.parallel` is not available. Do not chain shell commands with separators like `echo \"====\";`.\n- Edit an existing file with `replace_lines` when available, supplying complete old and new lines with enough surrounding context. Otherwise use `search_replace` if offered, or `apply_patch`. A patch that does not need an unseen read can be in the same response as the reads. A patch that depends on a read waits for that result, then goes in the next response."],
+  ["- Use `apply_patch` for manual code edits. Do not create or edit files with `cat` or other shell write tricks. Formatting commands and bulk mechanical rewrites do not need `apply_patch`.\n- Do not use Python to read or write files when a simple shell command or `apply_patch` is enough.",
+   "- Use `replace_lines` for manual edits of existing files when available, supplying complete old and new lines with enough surrounding context. Otherwise use `search_replace` if offered, or `apply_patch`. Do not create or edit files with `cat`, `sed`, or other shell write tricks. Formatting commands and bulk mechanical rewrites do not need a patch tool.\n- Do not use Python or the shell to read or write files when `read_file`, `grep`, `replace_lines`, `search_replace`, or `apply_patch` is available."],
+  ["- Treat ordinary local filesystem paths as files, never as MCP resource URIs. Use an available filesystem or shell tool, such as exec_command, to inspect local files.",
+   "- Treat ordinary local filesystem paths as files, never as MCP resource URIs. Inspect them with `read_file`, `grep`, or `list_dir` when those tools are in the menu. Use `run_terminal_command` or `exec_command` for processes such as git, tests, and installs, not for paging through files."],
+  ["- Treat ordinary local filesystem paths as files, never as MCP resource URIs. Inspect local files with a filesystem tool that is present in this request's menu.",
+   "- Treat ordinary local filesystem paths as files, never as MCP resource URIs. Inspect them with `read_file`, `grep`, or `list_dir` when those tools are in the menu. Use `run_terminal_command` or `exec_command` for processes such as git, tests, and installs, not for paging through files."]
+]);
+
+function rewriteGrokWorkspaceInstructions(text, model) {
+  if (!isGrokFamily(model) || typeof text !== "string" || !text) return text;
+  let next = text;
+  for (const [from, to] of GROK_WORKSPACE_INSTRUCTION_REPLACEMENTS) {
+    if (next.includes(from)) next = next.replaceAll(from, to);
+  }
+  return next;
+}
+
+function publishRoutedInstructions(text, model) {
+  return rewriteGrokWorkspaceInstructions(
+    applyInstructionOverlay(rewriteIdentity(text, model), model.instructionOverlay),
+    model,
+  );
+}
+
 function rewriteModelMessages(messages, model) {
   if (!messages || typeof messages !== "object" || Array.isArray(messages)) {
     return messages;
   }
   const next = { ...messages };
   if (typeof next.instructions_template === "string") {
-    next.instructions_template = rewriteIdentity(next.instructions_template, model);
+    next.instructions_template = publishRoutedInstructions(next.instructions_template, model);
   }
   return next;
 }
@@ -619,10 +659,10 @@ function normalizeNativeModel(model) {
       : NATIVE_PARALLEL_TOOL_CALL_COMPAT.get(String(model.slug)) ?? false;
   return {
     ...model,
-    // Recent Codex clients require this field on every catalog entry. An
-    // absent native declaration is not evidence that parallel calls work, so
-    // make the conservative answer explicit instead of leaving the catalog
-    // unparsable.
+    // Older Codex clients require this field on every catalog entry. Retain
+    // their conservative fallback for compatibility. Current clients removed
+    // this model field and choose execution concurrency per tool; this value
+    // cannot serialize shell writes (see docs/grok-request-diagnostics.md).
     supports_parallel_tool_calls: supportsParallelToolCalls,
     supports_reasoning_summaries:
       typeof model.supports_reasoning_summaries === "boolean"
@@ -711,9 +751,9 @@ export function routedModel(template, model, behaviorTemplate = template) {
     // absent declaration remains the conservative default.
     supports_search_tool: routedModelSearchAvailable(model),
     supports_image_detail_original: model.supportsImageDetailOriginal === true,
-    // A routed model must never inherit a native template's capability. Codex
-    // now requires the key, and `false` is both schema-valid and conservative
-    // until this exact provider/model route declares support.
+    // A routed model must never inherit a native template's capability.
+    // Older clients require this key; current clients ignore this legacy
+    // model field. It is not an execution lock or a file-safety guarantee.
     supports_parallel_tool_calls: model.supportsParallelToolCalls === true,
     use_responses_lite: false,
     // Codex only knows one ApplyPatchToolType variant. The native template
@@ -730,10 +770,13 @@ export function routedModel(template, model, behaviorTemplate = template) {
   // not a routed capability and must stay out even when that native entry is
   // also the conservative fallback template.
   delete next.tool_mode;
-  // ClinePass strips these unsupported request controls, so Codex must not offer them.
+  // ClinePass strips these unsupported request controls, so Codex must not
+  // offer them. Codex requires `supported_reasoning_levels` (a missing key is a
+  // serde error that drops the entry), so an empty ladder is the only
+  // schema-valid way to hide the selector; the default level is optional.
   if (model.requestProfile === "clinepass") {
     delete next.default_reasoning_level;
-    delete next.supported_reasoning_levels;
+    next.supported_reasoning_levels = [];
   }
   // A few OpenAI-compatible upstreams reject tool scheduling the native
   // template advertises. Registry entries opt out explicitly so the picker
@@ -742,19 +785,10 @@ export function routedModel(template, model, behaviorTemplate = template) {
     next.experimental_supported_tools = [...model.experimentalSupportedTools];
   }
   if (typeof next.base_instructions === "string") {
-    next.base_instructions = applyInstructionOverlay(
-      rewriteIdentity(next.base_instructions, model),
-      model.instructionOverlay,
-    );
+    next.base_instructions = publishRoutedInstructions(next.base_instructions, model);
   }
   if (next.model_messages) {
     next.model_messages = rewriteModelMessages(next.model_messages, model);
-    if (typeof next.model_messages?.instructions_template === "string") {
-      next.model_messages.instructions_template = applyInstructionOverlay(
-        next.model_messages.instructions_template,
-        model.instructionOverlay,
-      );
-    }
   }
   return next;
 }
@@ -918,6 +952,30 @@ function sortCatalogModels(models) {
   });
 }
 
+// Codex serves `model/list` in priority order, hidden entries included, and
+// the desktop model picker reads only the first page of that list (100
+// entries) before dropping the hidden ones. With a large catalog, hidden
+// routes interleaved by priority pushed selected models past entry 100, so
+// they never reached the picker although the CLI listed them. Publishing every
+// hidden entry in a band after the last visible priority keeps each selected
+// model on that first page. Visible priorities are untouched, and a hidden
+// model is never a spawn override (AGENTS.md step 5), so the spawn window
+// cannot lose anything to this renumbering.
+export function publishHiddenAfterVisible(models) {
+  const isVisible = (model) => model.visibility !== "hide";
+  const visibleMax = Math.max(
+    0,
+    ...models.filter(isVisible).map((model) => Number(model.priority)).filter(Number.isFinite),
+  );
+  const hiddenOrder = new Map(
+    sortCatalogModels(models.filter((model) => !isVisible(model)))
+      .map((model, index) => [model.slug, visibleMax + 1 + index]),
+  );
+  return models.map((model) =>
+    hiddenOrder.has(model.slug) ? { ...model, priority: hiddenOrder.get(model.slug) } : model,
+  );
+}
+
 // Native entries carry upstream's static multi_agent_version. One pinned
 // backend exception is maintained in the repository after upstream evidence;
 // local selection or a stream/tool probe must never promote any other v1
@@ -1053,12 +1111,22 @@ function publishedPickerPriorities(nativeModels, orderedRoutedModels, { routedFi
 // merged-catalog path filters through `selectedConfiguredListedModels()`; this
 // function keeps the same rule for the login-free path instead of trusting its
 // caller to pre-filter, so no future call site can publish dead slots again.
-export function buildLoginFreeCatalog(native, routedModelsList, { pickerOrder = "native-first" } = {}) {
+export function buildLoginFreeCatalog(native, routedModelsList, {
+  pickerOrder = "native-first",
+  hiddenModels = new Set(),
+  visibleModels,
+  bindings = {},
+} = {}) {
   const configured = new Set(configuredProviderIds());
   const usableModels = routedModelsList.filter(
     (model) => !model.provider || configured.has(model.provider),
   );
-  const assignments = buildNativeAliasAssignments(native.models, usableModels);
+  // Apply picker policy before allocating scarce native slots. Hiding an alias
+  // afterwards still leaves a native slug routing to an unselected paid model.
+  const aliasModels = usableModels.filter((model) =>
+    !hiddenModels.has(model.slug) && (!visibleModels || visibleModels.has(model.slug)),
+  );
+  const { assignments, bindings: reservedBindings } = buildNativeAliasAssignments(native.models, aliasModels, bindings);
   const aliasedSlugs = new Set(assignments.map(({ model }) => model.slug));
   const aliases = Object.fromEntries(
     assignments.map(({ nativeModel, model }) => [nativeModel.slug, model.slug]),
@@ -1078,7 +1146,7 @@ export function buildLoginFreeCatalog(native, routedModelsList, { pickerOrder = 
         aliasedSlugs.has(model.slug) ? { ...model, visibility: "hide" } : model,
     ),
   ];
-  return { models: sortCatalogModels(models), aliases };
+  return { models: sortCatalogModels(models), aliases, bindings: reservedBindings };
 }
 
 // A signed-in Codex catalog contains two policy domains: the account's native
@@ -1098,6 +1166,7 @@ export function publishCatalog({ refreshNative = refresh, output = true } = {}) 
   // that does not own this state directory is how the picker ends up
   // advertising models the running gateway has no route for.
   assertStateOwnership("write the Codex model catalog");
+  const previousAliases = readNativeAliasSnapshot();
   const userSlugs = new Set(readUserModels().map((model) => String(model.slug)));
   const selectedModels = selectedConfiguredListedModels();
   const loginFree = loginFreeConfigured();
@@ -1210,25 +1279,36 @@ export function publishCatalog({ refreshNative = refresh, output = true } = {}) 
   );
   const catalogModels = applyVisionBridge(routedModels, visionEngine);
   const pickerOrder = readPickerOrder();
-  const { models: merged, aliases } = loginFree
-    ? buildLoginFreeCatalog(native, catalogModels, { pickerOrder })
+  const { models: merged, aliases, bindings } = loginFree
+    ? buildLoginFreeCatalog(native, catalogModels, {
+        pickerOrder,
+        bindings: previousAliases.bindings,
+        hiddenModels: effectiveHiddenModels,
+        visibleModels: pickerState.hasExplicitVisibility ? visibleModels : undefined,
+      })
     : {
         models: buildMergedCatalog(native, routedCatalog ? catalogModels : [], {
           includeNative: openaiAuthenticated,
           pickerOrder,
         }),
         aliases: {},
+        bindings: previousAliases.bindings,
       };
+  const aliasMode = loginFree ? "login-free" : "native";
+  const aliasModeChanged = previousAliases.mode !== aliasMode;
   const snapshots = new Map(
     [MERGED_CATALOG_PATH, NATIVE_ALIAS_PATH, ANNOUNCED_MODELS_PATH]
       .map((target) => [target, fileSnapshot(target)]),
   );
   let routedAgents;
   try {
-    atomicJson(NATIVE_ALIAS_PATH, { version: 1, aliases });
+    // Adopt a router with withdrawn-alias rejection before publishing this state.
+    // Version 1 keeps active aliases readable during upgrade; old routers do not
+    // understand reservations, and a mode change does not prove client reload.
+    atomicJson(NATIVE_ALIAS_PATH, { version: 1, mode: aliasMode, aliases, bindings });
     writeAnnouncedAt(announcedAt);
     atomicJson(MERGED_CATALOG_PATH, {
-      models: merged.map((model) => {
+      models: publishHiddenAfterVisible(merged.map((model) => {
         const slug = String(model.slug);
         // In login-free mode a native-looking slot is an alias for a routed
         // model, so visibility follows the canonical routed slug that the
@@ -1247,7 +1327,7 @@ export function publishCatalog({ refreshNative = refresh, output = true } = {}) 
         return routerManaged && (hidden || !selected)
           ? { ...model, visibility: "hide" }
           : model;
-      }),
+      })),
     });
     if (process.env.MODEL_ROUTER_TEST_FAIL_AFTER_CATALOG_WRITE === "1") {
       throw new Error("Forced failure after model catalog publication.");
@@ -1293,7 +1373,11 @@ export function publishCatalog({ refreshNative = refresh, output = true } = {}) 
     if (error && typeof error === "object") error.catalogRollbackSafe = true;
     throw error;
   }
+  if (aliasModeChanged) {
+    process.stderr.write("[codex-router] Native alias routing mode changed; restart Codex to reload its picker before sending more requests.\n");
+  }
   const result = {
+    ...(aliasModeChanged ? { native_alias_mode_changed: true, client_reload_required: true } : {}),
     path: MERGED_CATALOG_PATH,
     models: merged.length,
     routed_models: routedModels.length,

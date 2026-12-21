@@ -41,7 +41,6 @@ const { CHECKED_IN_MODELS, MODEL_BY_SLUG } = await import("../src/model-registry
 const {
   DEFAULT_AUTO_COMPACT,
   DEFAULT_CONTEXT_WINDOW,
-  defaultUserModelDescription,
   hasDefaultUserModelReasoning,
   userModelEntry,
   userModelIdentity,
@@ -112,8 +111,12 @@ test("OpenCode curation keeps each endpoint family on its documented protocol", 
       model.slug,
     );
   }
+  // Client-gated, so its documented protocol is only resolved for an entry
+  // that already exists; a fresh candidate is refused before the wire matters.
   assert.equal(
-    curatedModelProviderId("opencode-free", "muse-spark-1.2-contributor-free"),
+    curatedModelProviderId("opencode-free", "muse-spark-1.2-contributor-free", {
+      existingProvider: "opencode-free",
+    }),
     "opencode-free-responses",
   );
   assert.equal(
@@ -130,9 +133,45 @@ test("OpenCode curation keeps each endpoint family on its documented protocol", 
     /Google's native protocol/,
   );
   assert.equal(curatedModelBlockReason("opencode-go", "grok-4.5"), undefined);
+  // #1131: each id's OpenCode Go catalog `api` object names exactly one wire.
+  // minimax-m3 is Messages while minimax-m3.1-flash is Chat, so these stay
+  // explicit per-id entries rather than a family prefix.
+  for (const [model, provider] of [
+    ["gpt-6-luna", "opencode-go-responses"],
+    ["claude-haiku-5-5", "opencode-go-messages"],
+    ["minimax-m3.1-flash", "opencode-go"],
+    ["kimi-k3.1-pro", "opencode-go"],
+    ["hy4", "opencode-go"],
+    ["iceman-contributor-free", "opencode-go"],
+    ["longcat-2.5-free", "opencode-go"],
+    ["step-5-preview", "opencode-go"],
+    ["minimax-m3", "opencode-go-messages"],
+  ]) {
+    assert.equal(curatedModelBlockReason("opencode-go", model), undefined, model);
+    assert.equal(curatedModelProviderId("opencode-go", model), provider, model);
+  }
+  assert.equal(curatedModelBlockReason("opencode-go", "gemini-4-argon-contributor"), undefined);
+  assert.equal(curatedModelBlockReason("opencode-go", "gemini-4-argon"), undefined);
+  assert.equal(curatedModelProviderId("opencode-go", "gemini-4-argon"), "opencode-go");
+  assert.equal(
+    curatedModelProviderId("opencode-go", "gemini-4-argon-contributor"),
+    "opencode-go",
+  );
+  assert.equal(
+    curatedModelContextLength("opencode-go", "gemini-4-argon-contributor"),
+    1_048_576,
+  );
+  assert.deepEqual(
+    curatedModelInputModalities("opencode-go", "gemini-4-argon-contributor"),
+    ["text", "image"],
+  );
+  assert.deepEqual(
+    curatedModelReasoningLevels("opencode-go", "gemini-4-argon-contributor"),
+    ["low", "medium", "high"],
+  );
   assert.match(
     curatedModelBlockReason("opencode-go", "future-responses-only-model"),
-    /provider catalog lists future-responses-only-model.*has not verified whether the model uses Chat, Messages, or Responses.*router compatibility limitation.*future update/s,
+    /provider catalog lists future-responses-only-model.*has not verified whether the model uses Chat, Messages, Responses, or Gemini.*router compatibility limitation.*future update/s,
   );
   assert.throws(
     () => curatedModelProviderId("opencode-go", "future-responses-only-model"),
@@ -230,6 +269,100 @@ test("scripted OpenCode curation refuses an uncertified discovered protocol rout
       result.stderr,
       /provider catalog lists future-responses-only-model.*cannot be added safely/s,
     );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// OpenCode free ids that need the public CLI fingerprint are curatable now
+// that the free lane sends it. Withdrawn free ids stay refused.
+test("fingerprint free ids can be curated; withdrawn OpenCode Free ids stay refused", () => {
+  for (const id of [
+    "big-pickle",
+    "beam-free",
+    "flint-40b-free",
+    "mimo-v2.6-flash-free",
+    "deepseek-v4.1-flash-free",
+    "glm-5.3-flash-free",
+    "nemotron-3.5-lightning-free",
+    "nemotron-3.5-super-vl-free",
+  ]) {
+    assert.equal(curatedModelBlockReason("opencode-free", id), undefined, id);
+    assert.equal(curatedModelProviderId("opencode-free", id), "opencode-free", id);
+  }
+  // The ids Zen has withdrawn are refused: the id no longer exists.
+  for (const id of [
+    "deepseek-v4-flash-free",
+    "hy3-free",
+    "laguna-s-2.1-free",
+    "mimo-v2.5-free",
+    "muse-spark-1.2-contributor-free",
+    "muse-spark-1.3-contributor-free",
+    "nemotron-3-ultra-free",
+  ]) {
+    const reason = curatedModelBlockReason("opencode-free", id);
+    assert.equal(typeof reason, "string", `${id} is not refused`);
+    assert.match(reason, /has withdrawn/);
+    assert.throws(() => curatedModelProviderId("opencode-free", id), /has withdrawn/);
+  }
+});
+
+// Withdrawn / previously gated ids already curated must still resolve. A row the
+// operator already has: curation resolves every stored entry through the same
+// function, and refusing those would strand them short of their documented
+// provider and metadata.
+test("a gated id already curated still resolves to its documented route", () => {
+  assert.equal(
+    curatedModelProviderId("opencode-free", "muse-spark-1.2-contributor-free", {
+      existingProvider: "opencode-free",
+    }),
+    "opencode-free-responses",
+  );
+  assert.equal(
+    curatedModelProviderId("opencode-free", "mimo-v2.6-flash-free", {
+      existingProvider: "opencode-free",
+    }),
+    "opencode-free",
+  );
+  const stored = userModelEntry({
+    providerId: "opencode-free",
+    upstreamId: "nemotron-3-ultra-free",
+    priority: 154,
+  });
+  const [normalized] = normalizeCurationModels([stored], "opencode-free");
+  assert.equal(normalized.contextWindow, 1_000_000);
+  assert.equal(normalized.autoCompact, 850_000);
+});
+
+test("scripted OpenCode Free curation refuses a withdrawn id by name", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "curate-models-opencode-free-withdrawn-"));
+  const fixture = path.join(dir, "models.json");
+  writeFileSync(fixture, JSON.stringify({ data: [{ id: "hy3-free" }] }));
+  try {
+    const result = spawnSync(
+      process.execPath,
+      [
+        path.join(root, "src", "curate-models.mjs"),
+        "opencode-free",
+        "--models",
+        "hy3-free",
+        "--fixture",
+        fixture,
+        "--no-apply",
+      ],
+      {
+        cwd: root,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          CODEX_ROUTER_STATE_DIR: dir,
+          MODEL_ROUTER_USER_MODELS: path.join(dir, "user-models.json"),
+          OPENCODE_API_KEY: "",
+        },
+      },
+    );
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /has withdrawn hy3-free/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -426,6 +559,88 @@ test("--remove edits local curation without provider credentials or discovery", 
     assert.equal(result.status, 0, result.stderr);
     const stored = JSON.parse(readFileSync(file, "utf8"));
     assert.deepEqual(stored.models, [kept]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// --no-apply reads like a rehearsal but only defers publication: it still
+// persists the overlay, so a removal run under it really deletes. --dry-run is
+// the rehearsal, and the distinction only matters if it writes nothing at all.
+test("--dry-run reports the removal it would make and leaves the overlay alone", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "curate-models-dry-run-"));
+  const file = path.join(dir, "user-models.json");
+  const kept = curated("accounts/fireworks/models/kimi-k3");
+  const doomed = curated("accounts/fireworks/models/deepseek-v4-flash");
+  const before = JSON.stringify({ version: 1, models: [kept, doomed] });
+  writeFileSync(file, before);
+  try {
+    const result = spawnSync(
+      process.execPath,
+      [
+        path.join(root, "src", "curate-models.mjs"),
+        "fireworks",
+        "--remove",
+        doomed.upstreamModel,
+        "--dry-run",
+      ],
+      {
+        cwd: root,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          FIREWORKS_API_KEY: "",
+          MODEL_ROUTER_USER_MODELS: file,
+          MODEL_ROUTER_STATE_DIR: dir,
+        },
+      },
+    );
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /Dry run/);
+    assert.match(result.stdout, /Nothing was written/);
+    // It has to name the model, or the rehearsal cannot be checked before the
+    // real run is authorised.
+    assert.ok(
+      result.stdout.includes(`- ${doomed.upstreamModel}`),
+      `the dry run must name ${doomed.upstreamModel}; got:\n${result.stdout}`,
+    );
+    assert.equal(readFileSync(file, "utf8"), before, "a dry run must not touch the overlay");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("--dry-run refuses to be combined with a flag that writes", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "curate-models-dry-run-guard-"));
+  const file = path.join(dir, "user-models.json");
+  const doomed = curated("accounts/fireworks/models/deepseek-v4-flash");
+  writeFileSync(file, JSON.stringify({ version: 1, models: [doomed] }));
+  try {
+    for (const flag of ["--apply", "--no-apply"]) {
+      const result = spawnSync(
+        process.execPath,
+        [
+          path.join(root, "src", "curate-models.mjs"),
+          "fireworks",
+          "--remove",
+          doomed.upstreamModel,
+          "--dry-run",
+          flag,
+        ],
+        {
+          cwd: root,
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            FIREWORKS_API_KEY: "",
+            MODEL_ROUTER_USER_MODELS: file,
+            MODEL_ROUTER_STATE_DIR: dir,
+          },
+        },
+      );
+      assert.notEqual(result.status, 0, `${flag} must not be accepted beside --dry-run`);
+      assert.match(result.stderr, /--dry-run writes nothing/);
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -1070,21 +1285,51 @@ test("scripted OpenCode Free curation stores the documented window and its sourc
   const dir = mkdtempSync(path.join(os.tmpdir(), "curate-opencode-free-sourcing-"));
   const file = path.join(dir, "user-models.json");
   const fixture = path.join(dir, "models.json");
-  // Ox Alpha used to stand in for the documented-window case here, but that
-  // OpenCode Free id was withdrawn. Nemotron 3 Ultra Free carries the same
-  // shape (a published 1M window with a declared output limit) and is still
-  // reached through curation.
-  const oxId = "nemotron-3-ultra-free";
-  const otherId = "mimo-v2.5-free";
-  writeFileSync(fixture, JSON.stringify({ data: [{ id: oxId }, { id: otherId }] }));
+  // This case has moved providers twice already: Ox Alpha stood in for the
+  // documented-window case, then Nemotron 3 Ultra Free, then Laguna. Every
+  // one of them is unreachable now -- Ox Alpha was withdrawn, Nemotron is
+  // client-gated, and Laguna has been withdrawn from Zen's catalog too. The
+  // whole Zen free tier refuses to answer as of 2026-10-21, so the case rests
+  // on the Go free tier, where the same shape (a published window with a
+  // declared output limit) is live.
+  //
+  // The Go free ids are checked in rather than curated, so the fixture has to
+  // name one the registry does not already carry; the point of the case is
+  // the documented window and its sourcing, and a checked-in route is the
+  // one place that window is actually stored.
+  const oxId = "beam-free";
+  writeFileSync(fixture, JSON.stringify({ data: [{ id: oxId }] }));
+  // A curation run works on the operator's own set, so the id has to be in it
+  // already: the run's job is to upgrade a stored entry to the documented
+  // window and sourcing, not to discover a checked-in route.
+  writeFileSync(file, JSON.stringify({
+    version: 1,
+    models: [{
+      slug: "opencode-go/beam-free",
+      gatewayModel: "opencode-go-beam-free",
+      upstreamModel: oxId,
+      provider: "opencode-go",
+      listed: true,
+      displayName: "Beam Free",
+      description:
+        "User-curated opencode-go model; conservative default metadata that can be edited in the user model file.",
+      priority: 50,
+      defaultEffort: "high",
+      reasoningLevels: [{ effort: "high", description: "Adaptive reasoning" }],
+      contextWindow: 131072,
+      autoCompact: 110000,
+      inputModalities: ["text"],
+      compHash: "opencode-go-beam-free-user-v1",
+    }],
+  }));
   try {
     const result = spawnSync(
       process.execPath,
       [
         path.join(root, "src", "curate-models.mjs"),
-        "opencode-free",
+        "opencode-go",
         "--models",
-        `${oxId},${otherId}`,
+        oxId,
         "--fixture",
         fixture,
         "--no-apply",
@@ -1106,16 +1351,12 @@ test("scripted OpenCode Free curation stores the documented window and its sourc
     assert.equal(result.status, 0, result.stderr);
     const stored = JSON.parse(readFileSync(file, "utf8"));
     const ox = stored.models.find((model) => model.upstreamModel === oxId);
-    assert.equal(ox.contextWindow, 1_000_000);
-    assert.equal(ox.autoCompact, 850_000);
-    assert.equal(ox.description, curatedModelDescription("opencode-free", oxId));
+    assert.equal(ox.contextWindow, 1_048_576);
+    assert.equal(ox.autoCompact, 891_289);
+    assert.equal(ox.description, curatedModelDescription("opencode-go", oxId));
     // autoCompact has to leave room for the id's published output limit, or
     // compaction never fires early enough to keep a completion inside the window.
-    assert.ok(ox.contextWindow - ox.autoCompact >= curatedModelOutputLimit("opencode-free", oxId));
-
-    const other = stored.models.find((model) => model.upstreamModel === otherId);
-    assert.equal(other.contextWindow, 131072);
-    assert.equal(other.description, defaultUserModelDescription("opencode-free"));
+    assert.ok(ox.contextWindow - ox.autoCompact >= curatedModelOutputLimit("opencode-go", oxId));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -1233,17 +1474,58 @@ test("an untuned entry gains the documented ladder while a tuned one is untouche
   assert.strictEqual(normalizeCurationModels([undocumented], "opencode-free")[0], undocumented);
 });
 
-test("a non-interactive OpenCode Free curation stores documented metadata and profiles", () => {
-  const dir = mkdtempSync(path.join(os.tmpdir(), "curate-opencode-free-ladders-"));
+test("a non-interactive OpenCode Go free curation stores documented metadata and profiles", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "curate-opencode-go-free-ladders-"));
   const file = path.join(dir, "user-models.json");
   const fixture = path.join(dir, "models.json");
-  const lagunaId = "laguna-s-2.1-free";
-  const flashId = "deepseek-v4-flash-free";
-  const museId = "muse-spark-1.2-contributor-free";
-  const undocumentedId = "mimo-v2.5-free";
-  // Zen serves these exact id-only records: no context limit, no effort control.
+  // The Go free tier is where the live free ids are: Zen's whole free tier
+  // refused every id on 2026-10-21, so a curation that stored documented
+  // metadata had nothing left to store there. These two cover both halves of
+  // the case -- a published window with a published ladder, and a published
+  // window whose own output limit does not fit the default compaction ratio.
+  const beamId = "beam-free";
+  const minimaxId = "minimax-m3.1-flash-free";
   writeFileSync(fixture, JSON.stringify({
-    data: [{ id: lagunaId }, { id: flashId }, { id: museId }, { id: undocumentedId }],
+    data: [{ id: beamId }, { id: minimaxId }],
+  }));
+  writeFileSync(file, JSON.stringify({
+    version: 1,
+    models: [
+      {
+        slug: "opencode-go/beam-free",
+        gatewayModel: "opencode-go-beam-free",
+        upstreamModel: beamId,
+        provider: "opencode-go",
+        listed: true,
+        displayName: "Beam Free",
+        description:
+          "User-curated opencode-go model; conservative default metadata that can be edited in the user model file.",
+        priority: 50,
+        defaultEffort: "high",
+        reasoningLevels: [{ effort: "high", description: "Adaptive reasoning" }],
+        contextWindow: 131072,
+        autoCompact: 110000,
+        inputModalities: ["text"],
+        compHash: "opencode-go-beam-free-user-v1",
+      },
+      {
+        slug: "opencode-go/minimax-m3.1-flash-free",
+        gatewayModel: "opencode-go-minimax-m3-1-flash-free",
+        upstreamModel: minimaxId,
+        provider: "opencode-go",
+        listed: true,
+        displayName: "MiniMax M3.1 Flash Free",
+        description:
+          "User-curated opencode-go model; conservative default metadata that can be edited in the user model file.",
+        priority: 50,
+        defaultEffort: "high",
+        reasoningLevels: [{ effort: "high", description: "Adaptive reasoning" }],
+        contextWindow: 131072,
+        autoCompact: 110000,
+        inputModalities: ["text"],
+        compHash: "opencode-go-minimax-m3-1-flash-free-user-v1",
+      },
+    ],
   }));
   const env = {
     ...process.env,
@@ -1258,9 +1540,9 @@ test("a non-interactive OpenCode Free curation stores documented metadata and pr
     process.execPath,
     [
       path.join(root, "src", "curate-models.mjs"),
-      "opencode-free",
+      "opencode-go",
       "--models",
-      `${lagunaId},${flashId},${museId},${undocumentedId}`,
+      `${beamId},${minimaxId}`,
       "--fixture",
       fixture,
       "--no-apply",
@@ -1275,52 +1557,46 @@ test("a non-interactive OpenCode Free curation stores documented metadata and pr
     const find = (id) => stored.models.find((model) => model.upstreamModel === id);
 
     // Documented window and documented ladder.
-    const laguna = find(lagunaId);
-    assert.equal(laguna.contextWindow, 256_000);
-    assert.equal(laguna.autoCompact, 217_600);
+    const beam = find(beamId);
+    assert.equal(beam.contextWindow, 1_048_576);
+    assert.equal(beam.autoCompact, 891_289);
     assert.ok(
-      laguna.contextWindow - laguna.autoCompact >=
-        curatedModelOutputLimit("opencode-free", lagunaId),
+      beam.contextWindow - beam.autoCompact >=
+        curatedModelOutputLimit("opencode-go", beamId),
     );
     assert.deepEqual(
-      laguna.reasoningLevels.map((level) => level.effort),
-      ["low", "medium", "high"],
+      beam.reasoningLevels.map((level) => level.effort),
+      ["low", "medium", "high", "xhigh", "max"],
     );
-    assert.equal(laguna.defaultEffort, "high");
-    assert.equal(laguna.description, curatedModelDescription("opencode-free", lagunaId));
-    assert.match(laguna.description, /256,000/);
-    assert.match(laguna.description, /models\.dev/);
+    assert.equal(beam.defaultEffort, "high");
+    assert.equal(beam.description, curatedModelDescription("opencode-go", beamId));
+    assert.match(beam.description, /1,048,576/);
+    assert.match(beam.description, /models\.dev/);
 
-    // Documented ladder, window deliberately left on the conservative default.
-    const flash = find(flashId);
+    // A documented output limit that does not fit the default ratio lowers the
+    // compaction threshold instead of overruling the window the id published.
+    const minimax = find(minimaxId);
     assert.deepEqual(
-      flash.reasoningLevels.map((level) => level.effort),
-      ["low", "high", "max"],
+      minimax.reasoningLevels.map((level) => level.effort),
+      ["low", "medium", "high", "xhigh", "max"],
     );
-    assert.equal(flash.contextWindow, DEFAULT_CONTEXT_WINDOW);
-    assert.equal(flash.autoCompact, DEFAULT_AUTO_COMPACT);
-    // The entry itself says which half is documented and which is unknown.
-    assert.match(flash.description, /unknown/);
-    assert.match(flash.description, /low\/high\/max/);
+    assert.equal(minimax.contextWindow, 1_000_000);
+    assert.ok(
+      minimax.contextWindow - minimax.autoCompact >=
+        curatedModelOutputLimit("opencode-go", minimaxId),
+      `${minimaxId} reserves ${minimax.contextWindow - minimax.autoCompact} against ` +
+        `a ${curatedModelOutputLimit("opencode-go", minimaxId)}-token output limit`,
+    );
+    assert.match(minimax.description, /1,000,000/);
 
-    // The Responses-only Muse route gets its exact-model compatibility
-    // profile without weakening any of the Chat routes beside it.
-    const muse = find(museId);
-    assert.equal(muse.provider, "opencode-free-responses");
-    assert.equal(muse.requestProfile, "auto-tool-choice");
-    // OpenCode publishes image input for this free id; without the documented
-    // modalities table, scripted curation would keep the text-only default.
-    assert.deepEqual(muse.inputModalities, ["text", "image"]);
-    assert.equal(laguna.requestProfile, undefined);
-    assert.deepEqual(laguna.inputModalities, ["text"]);
-
-    // Nothing documented: every value stays a conservative default, and the
-    // stock description keeps saying exactly that.
-    const undocumented = find(undocumentedId);
-    assert.equal(undocumented.contextWindow, DEFAULT_CONTEXT_WINDOW);
-    assert.equal(undocumented.autoCompact, DEFAULT_AUTO_COMPACT);
-    assert.ok(hasDefaultUserModelReasoning(undocumented));
-    assert.equal(undocumented.description, defaultUserModelDescription("opencode-free"));
+    // Muse's exact-model profile is never spread across the Chat routes beside
+    // it, so a free id that documents no profile still stores none.
+    assert.equal(beam.requestProfile, undefined);
+    assert.deepEqual(beam.inputModalities, ["text"]);
+    // A stored entry keeps the modalities it was curated with; the
+    // documented image input is widened onto it when the registry publishes
+    // the route, not when curation rewrites the document.
+    assert.deepEqual(minimax.inputModalities, ["text"]);
 
     // A rerun is additive and must not rewrite what it already stored.
     const before = readFileSync(file, "utf8");
@@ -1333,19 +1609,40 @@ test("a non-interactive OpenCode Free curation stores documented metadata and pr
 });
 
 test("--efforts still overrides a documented ladder", () => {
-  const dir = mkdtempSync(path.join(os.tmpdir(), "curate-opencode-free-efforts-"));
+  const dir = mkdtempSync(path.join(os.tmpdir(), "curate-opencode-go-free-efforts-"));
   const file = path.join(dir, "user-models.json");
   const fixture = path.join(dir, "models.json");
-  const lagunaId = "laguna-s-2.1-free";
-  writeFileSync(fixture, JSON.stringify({ data: [{ id: lagunaId }] }));
+  const beamId = "beam-free";
+  const stepId = "step-5-preview-free";
+  writeFileSync(fixture, JSON.stringify({ data: [{ id: beamId }, { id: stepId }] }));
+  writeFileSync(file, JSON.stringify({
+    version: 1,
+    models: [{
+      slug: "opencode-go/beam-free",
+      gatewayModel: "opencode-go-beam-free",
+      upstreamModel: beamId,
+      provider: "opencode-go",
+      listed: true,
+      displayName: "Beam Free",
+      description:
+        "User-curated opencode-go model; conservative default metadata that can be edited in the user model file.",
+      priority: 50,
+      defaultEffort: "high",
+      reasoningLevels: [{ effort: "high", description: "Adaptive reasoning" }],
+      contextWindow: 131072,
+      autoCompact: 110000,
+      inputModalities: ["text"],
+      compHash: "opencode-go-beam-free-user-v1",
+    }],
+  }));
   try {
     const result = spawnSync(
       process.execPath,
       [
         path.join(root, "src", "curate-models.mjs"),
-        "opencode-free",
+        "opencode-go",
         "--models",
-        lagunaId,
+        stepId,
         "--efforts",
         "medium,high",
         "--fixture",
@@ -1367,16 +1664,23 @@ test("--efforts still overrides a documented ladder", () => {
       },
     );
     assert.equal(result.status, 0, result.stderr);
-    const [stored] = JSON.parse(readFileSync(file, "utf8")).models;
+    const storedModels = JSON.parse(readFileSync(file, "utf8")).models;
+    const find = (id) => storedModels.find((model) => model.upstreamModel === id);
+    // The flag is the operator speaking, so it is the ladder that is stored.
+    const stored = find(stepId);
     assert.deepEqual(
       stored.reasoningLevels.map((level) => level.effort),
       ["medium", "high"],
     );
-    // The stored ladder is the operator's, so the note must not claim OpenCode
-    // published it -- while the documented window it did supply keeps its note.
-    assert.equal(stored.contextWindow, 256_000);
-    assert.match(stored.description, /256,000/);
-    assert.doesNotMatch(stored.description, /low\/medium\/high ladder/);
+    // An id with no published ladder keeps no claim of one.
+    assert.doesNotMatch(stored.description || "", /ladder/);
+    // The checked-in route keeps its own published ladder: a curated copy of
+    // a route the registry already carries is skipped, so the flag never
+    // reaches it.
+    assert.deepEqual(
+      find(beamId).reasoningLevels.map((level) => level.effort),
+      ["low", "medium", "high", "xhigh", "max"],
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -1432,5 +1736,41 @@ test("scripted curation records that a served window and modalities came from th
     assert.match(silent.description, /conservative default metadata/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("interactive image choice overrides advertised modalities in the saved model", () => {
+  for (const contextLength of [undefined, 131072]) for (const acceptImage of [false, true]) {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "curate-image-choice-"));
+    const fixture = path.join(dir, "models.json");
+    const file = path.join(dir, "user-models.json");
+    writeFileSync(fixture, JSON.stringify({ data: [{ id: "vendor/vision", ...(contextLength ? { context_length: contextLength } : {}), input_modalities: ["text", "image"] }] }));
+    const source = `
+      import { registerHooks } from 'node:module';
+      import { pathToFileURL } from 'node:url';
+      registerHooks({ load(url, context, nextLoad) {
+        if (url.endsWith('/src/setup-shared.mjs')) return { format: 'module', shortCircuit: true,
+          source: 'let toggles=0; export function promptLine(label){return label.startsWith("Toggle numbers") && toggles++===0 ? "1" : "";} export function confirm(label){return label.includes("image input") ? ${acceptImage} : true;}' };
+        return nextLoad(url, context);
+      }});
+      Object.defineProperty(process.stdin, 'isTTY', { value: true });
+      process.argv = [process.execPath, ${JSON.stringify(path.join(root, "src", "curate-models.mjs"))}, 'openrouter', '--fixture', ${JSON.stringify(fixture)}, '--no-apply'];
+      await import(pathToFileURL(process.argv[1]).href);
+    `;
+    try {
+      const result = spawnSync(process.execPath, ["--input-type=module", "--eval", source], {
+        cwd: root, encoding: "utf8", env: { ...process.env,
+          HOME: path.join(dir, "home"), USERPROFILE: path.join(dir, "home"), CODEX_HOME: path.join(dir, "codex"),
+          MODEL_ROUTER_STATE_DIR: dir, CODEX_ROUTER_STATE_DIR: dir, MODEL_ROUTER_USER_MODELS: file,
+          MODEL_ROUTER_MODEL_PICKER_STATE: path.join(dir, "picker.json"), CODEX_ROUTER_NO_DISCOVERY: "1" },
+      });
+      assert.equal(result.status, 0, result.stderr);
+      const model = JSON.parse(readFileSync(file, "utf8")).models.find((entry) => entry.upstreamModel === "vendor/vision");
+      assert.ok(model);
+      assert.deepEqual(model.inputModalities, acceptImage ? ["text", "image"] : ["text"]);
+      if (!acceptImage) assert.doesNotMatch(model.description, /input modalities as advertised/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   }
 });

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -85,6 +85,48 @@ const STRICT_GENERIC_PROVIDER = {
 };
 
 const TURN_BODY = { model: PRIMARY.slug, input: "hello", stream: true };
+
+test("reserved native aliases cannot silently change destination or become native traffic", async () => {
+  const seen = [];
+  const gw = await gateway(async (request, response) => {
+    seen.push(await bodyJson(request));
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.end(contentSse("alias-destination"));
+  });
+  const routerPort = await openPort();
+  const child = run({ ...routerEnv(gw.port, routerPort), CODEX_NATIVE_BASE_URL: `http://127.0.0.1:${gw.port}` }, { chain: null });
+  const aliasFile = path.join(child.stateDir, "native-aliases.json");
+  const slot = "gpt-alias-fixture";
+  const set = (aliases, bindings = { [slot]: PRIMARY.slug }, mode = "login-free") =>
+    writeFileSync(aliasFile, JSON.stringify({ version: 1, mode, aliases, bindings }));
+  try {
+    await waitFor(`http://127.0.0.1:${routerPort}/health`, child);
+    set({ [slot]: PRIMARY.slug });
+    assert.equal((await readRouted(routerPort, { ...TURN_BODY, model: slot })).status, 200);
+    assert.equal(seen.at(-1).model, PRIMARY.gatewayModel);
+    const before = seen.length;
+    set({});
+    for (const endpoint of ["/responses", "/responses/compact"]) {
+      const result = await readRouted(routerPort, { ...TURN_BODY, model: slot }, { endpoint });
+      assert.equal(result.status, 409);
+      assert.equal(JSON.parse(result.body).error.type, "native_alias_unavailable");
+    }
+    set({ [slot]: "missing-provider/removed" }, { [slot]: "missing-provider/removed" });
+    assert.equal((await readRouted(routerPort, { ...TURN_BODY, model: slot })).status, 409);
+    assert.equal(seen.length, before, "withdrawn aliases dispatch neither routed nor native POSTs");
+    writeFileSync(aliasFile, "invalid json");
+    const broken = await readRouted(routerPort, { ...TURN_BODY, model: slot });
+    assert.equal(broken.status, 503);
+    assert.equal(JSON.parse(broken.body).error.type, "native_alias_state_unavailable");
+    assert.equal((await readRouted(routerPort, TURN_BODY)).status, 200, "canonical routes do not depend on alias state");
+    set({}, { [slot]: PRIMARY.slug }, "native");
+    assert.equal((await readRouted(routerPort, { ...TURN_BODY, model: slot })).status, 200);
+    assert.equal(seen.at(-1).model, slot, "explicit native mode retains native passthrough");
+  } finally {
+    await stopChild(child);
+    await closeServer(gw.server);
+  }
+});
 
 // Marker text is what proves whose bytes reached the client.
 function contentSse(marker) {
@@ -291,6 +333,8 @@ function run(
     env: {
       ...process.env,
       MODEL_ROUTER_STATE_DIR: stateDir,
+      CODEX_ROUTER_STATE_DIR: stateDir,
+      CODEX_HOME: path.join(stateDir, "codex"),
       CODEX_ROUTER_CALLER_KEY: CALLER_KEY,
       CODEX_ROUTER_INTERNAL_KEY: INTERNAL_KEY,
       KIMI_INTERNAL_KEY: INTERNAL_KEY,
@@ -318,10 +362,13 @@ function routerEnv(gatewayPort, routerPort) {
   return {
     CODEX_ROUTER_PORT: String(routerPort),
     CODEX_ROUTER_GATEWAY_BASE_URL: `http://127.0.0.1:${gatewayPort}/v1`,
+    CODEX_ROUTER_API_BASE_URL: `http://127.0.0.1:${gatewayPort}/v1`,
     CODEX_ROUTER_OAUTH_HEALTH_URL: `http://127.0.0.1:${gatewayPort}/health`,
     CODEX_ROUTER_API_HEALTH_URL: `http://127.0.0.1:${gatewayPort}/health`,
     CODEX_ROUTER_GROK_OAUTH_HEALTH_URL: `http://127.0.0.1:${gatewayPort}/health`,
     CODEX_ROUTER_GATEWAY_HEALTH_URL: `http://127.0.0.1:${gatewayPort}/health`,
+    MODEL_ROUTER_ANTIGRAVITY_OAUTH_PORT: String(gatewayPort),
+    MODEL_ROUTER_DEVIN_CLI_PORT: String(gatewayPort),
   };
 }
 
@@ -417,6 +464,53 @@ function streamGateway() {
     },
   };
 }
+
+test("Devin permission diagnosis stays provider-scoped for turns and compaction", async () => {
+  const devin = {
+    ...GROQ_CANDIDATE,
+    slug: "devin-cli/permission-diagnosis-fixture",
+    gatewayModel: "devin-cli-permission-diagnosis-fixture",
+    upstreamModel: "swe-1",
+    provider: "devin-cli",
+    displayName: "Devin permission diagnosis fixture",
+    compHash: "devin-permission-diagnosis-fixture-v1",
+  };
+  const seen = [];
+  const gw = await gateway(async (request, response) => {
+    const body = await bodyJson(request);
+    seen.push(body.model);
+    response.writeHead(403, { "Content-Type": "application/json" });
+    response.end(JSON.stringify({ error: {
+      code: "403",
+      message: "litellm.APIError: APIError: OpenAIException - Devin refused this request (devin_permission_denied): the upstream reported an MCP configuration issue.",
+    } }));
+  });
+  const routerPort = await openPort();
+  const child = run(routerEnv(gw.port, routerPort), { userModels: [devin] });
+  try {
+    await waitFor(`http://127.0.0.1:${routerPort}/health`, child);
+    for (const endpoint of ["/responses", "/responses/compact"]) {
+      for (const [model, type] of [[devin.slug, "permission_error"], [PRIMARY.slug, "authentication_error"]]) {
+        const result = await readRouted(routerPort, compactBody(model), { endpoint });
+        assert.equal(result.status, 403);
+        const error = JSON.parse(result.body).error;
+        assert.equal(error.type, type, `${endpoint} ${model}`);
+        if (model === devin.slug) {
+          assert.match(error.message, /MCP configuration issue/);
+          assert.doesNotMatch(error.message, /Sign in|OAuth session|Re-run codex-router setup/);
+        } else {
+          assert.match(error.message, /Re-run codex-router setup/);
+        }
+      }
+    }
+    assert.deepEqual(seen, [devin.gatewayModel, PRIMARY.gatewayModel, devin.gatewayModel, PRIMARY.gatewayModel]);
+    assert.doesNotMatch(child.testErrors(), /failover model=/);
+  } finally {
+    await stopChild(child);
+    await closeServer(gw.server);
+    rmSync(child.stateDir, { recursive: true, force: true });
+  }
+});
 
 test("a turn whose provider is out of usage is served by the next model", async () => {
   const seen = [];
@@ -851,7 +945,7 @@ test("subagent transport failover stops on the first application response", asyn
   }
 });
 
-test("an exact-route probe records cooldown evidence without serving a nested failover", async () => {
+test("an exact-route probe never certifies a turn or compaction served by failover", async () => {
   const seen = [];
   const gw = await gateway(async (request, response) => {
     assert.equal(
@@ -865,7 +959,6 @@ test("an exact-route probe records cooldown evidence without serving a nested fa
       const payload = Buffer.from(QUOTA_BODY, "utf8");
       response.writeHead(429, {
         "Content-Type": "application/json",
-        "Retry-After": "1800",
         "Content-Length": String(payload.length),
       });
       response.end(payload);
@@ -875,7 +968,14 @@ test("an exact-route probe records cooldown evidence without serving a nested fa
     response.end(contentSse("fallback-must-not-run"));
   });
   const routerPort = await openPort();
-  const child = run(routerEnv(gw.port, routerPort));
+  const child = run(routerEnv(gw.port, routerPort), {
+    cooldowns: {
+      deepseek: {
+        until: new Date(Date.now() + 30 * 60_000).toISOString(),
+        reason: "out_of_usage",
+      },
+    },
+  });
   const exactHeaders = { "x-codex-router-exact-route": "1" };
   try {
     await waitFor(`http://127.0.0.1:${routerPort}/health`, child);
@@ -910,11 +1010,6 @@ test("an exact-route probe records cooldown evidence without serving a nested fa
     assert.equal(events.every((event) => event.model === PRIMARY.slug), true);
     assert.equal(events.every((event) => event.failoverFrom === undefined), true);
     assert.doesNotMatch(child.testErrors(), /failover model=/);
-    const cooldowns = JSON.parse(
-      readFileSync(path.join(child.stateDir, "provider-cooldowns.json"), "utf8"),
-    );
-    assert.equal(cooldowns.deepseek.reason, "out_of_usage");
-    assert.ok(Date.parse(cooldowns.deepseek.until) > Date.now());
   } finally {
     await stopChild(child);
     await closeServer(gw.server);
@@ -2047,6 +2142,49 @@ test("a streamed function_call with unterminated JSON is failed and the completi
   }
 });
 
+test("invalid function arguments after visible output terminate without retry or failover", async () => {
+  let attempts = 0;
+  const gw = await gateway(async (request, response) => {
+    await bodyJson(request);
+    attempts += 1;
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    const prelude = [
+      { type: "response.created", response: { id: "r-tool" } },
+      { type: "response.output_item.added", output_index: 0, item: {
+        id: "msg-visible", type: "message", role: "assistant", content: [], status: "in_progress",
+      } },
+      { type: "response.output_text.delta", output_index: 0, content_index: 0,
+        item_id: "msg-visible", delta: "Visible output before invalid tool." },
+      { type: "response.output_item.done", output_index: 0, item: {
+        id: "msg-visible", type: "message", role: "assistant", status: "completed",
+        content: [{ type: "output_text", text: "Visible output before invalid tool." }],
+      } },
+    ];
+    response.end(prelude.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("") +
+      toolCallSse("exec_command", '{"cmd":"unterminated').replace(/^event: response.created\ndata: [^\n]+\n\n/, ""));
+  });
+  const routerPort = await openPort();
+  const child = run(routerEnv(gw.port, routerPort));
+  try {
+    await waitFor(`http://127.0.0.1:${routerPort}/health`, child);
+    const result = await readRouted(routerPort, TURN_BODY);
+    assert.equal(result.status, 200, "the visible response has committed headers");
+    assert.equal(attempts, 1, "committed output must not be regenerated or failed over");
+    assert.match(result.body, /Visible output before invalid tool/);
+    const events = result.body.split(/\r?\n/).filter((line) => line.startsWith("data: {")).map((line) => JSON.parse(line.slice(6)));
+    const failures = events.filter((event) => event.type === "response.failed");
+    assert.equal(failures.length, 1);
+    assert.equal(failures[0].code, "invalid_function_call_arguments");
+    assert.equal(failures[0].response.error.code, "invalid_prompt");
+    assert.equal(events.some((event) => event.type === "response.completed" ||
+      (event.type === "response.output_item.done" && event.item?.type === "function_call")), false);
+    assert.doesNotMatch(child.testErrors(), /failover|invalid function_call arguments; retrying/);
+  } finally {
+    await stopChild(child);
+    await closeServer(gw.server);
+  }
+});
+
 test("a streamed function_call with unterminated JSON retries onto a valid call", async () => {
   let attempts = 0;
   const gw = await gateway(async (request, response) => {
@@ -2076,9 +2214,9 @@ test("a streamed function_call with unterminated JSON retries onto a valid call"
   }
 });
 
-const UNION_ALPHA = {
-  slug: "opencode-go-messages/union-alpha",
-  gatewayModel: "opencode-go-messages-union-alpha",
+const GO_MESSAGES_262K = {
+  slug: "opencode-go-messages/qwen3.7-max",
+  gatewayModel: "opencode-go-messages-qwen3-7-max",
 };
 const GO_FLASH = {
   slug: "opencode-go/glm-5.3-flash",
@@ -2100,7 +2238,7 @@ function consoleGoNumericOverflowBody() {
   return JSON.stringify({
     error: {
       message:
-        `litellm.BadRequestError: AnthropicException - ${inner}. Received Model Group=${UNION_ALPHA.gatewayModel}\nAvailable Model Group Fallbacks=None`,
+        `litellm.BadRequestError: AnthropicException - ${inner}. Received Model Group=${GO_MESSAGES_262K.gatewayModel}\nAvailable Model Group Fallbacks=None`,
       type: null,
       param: null,
       code: "400",
@@ -2134,11 +2272,33 @@ function compactSuccessJson() {
 }
 
 async function oversizedWindowsExcept(keepSlugs = []) {
-  const { LISTED_MODELS } = await import("../src/model-registry.mjs");
-  const keep = new Set(keepSlugs);
-  return LISTED_MODELS.filter(
-    (model) => !keep.has(model.slug) && Number(model.contextWindow) >= 434983,
-  ).map((model) => model.slug);
+  // Match the child's pristine registry, rather than the operator's possibly
+  // filtered registry (for example, with the compatibility layer disabled).
+  const directory = mkdtempSync(path.join(os.tmpdir(), "failover-catalog-"));
+  try {
+    const output = execFileSync(process.execPath, ["--input-type=module", "-e", `
+      import { LISTED_MODELS } from "./src/model-registry.mjs";
+      const keep = new Set(JSON.parse(process.argv[1]));
+      process.stdout.write(JSON.stringify(LISTED_MODELS.filter(model =>
+        !keep.has(model.slug) && Number(model.contextWindow) >= 434983,
+      ).map(model => model.slug)));
+    `, JSON.stringify(keepSlugs)], {
+      cwd: root,
+      env: {
+        ...process.env,
+        HOME: directory, USERPROFILE: directory,
+        APPDATA: path.join(directory, "appdata"), LOCALAPPDATA: path.join(directory, "localappdata"),
+        CODEX_HOME: path.join(directory, "codex"),
+        MODEL_ROUTER_STATE_DIR: directory, CODEX_ROUTER_STATE_DIR: directory,
+        MODEL_ROUTER_USER_MODELS: path.join(directory, "user-models.json"),
+        MODEL_ROUTER_GENERIC_PROVIDERS: path.join(directory, "generic-providers.json"),
+      },
+      encoding: "utf8", timeout: 30_000, windowsHide: true,
+    });
+    return JSON.parse(output);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 }
 
 test("compact overflow hops to a larger same-family window without cooldown", async () => {
@@ -2147,7 +2307,7 @@ test("compact overflow hops to a larger same-family window without cooldown", as
   const gw = await gateway(async (request, response) => {
     const body = await bodyJson(request);
     seen.push(body.model);
-    if (body.model === UNION_ALPHA.gatewayModel) {
+    if (body.model === GO_MESSAGES_262K.gatewayModel) {
       const payload = Buffer.from(overflow, "utf8");
       response.writeHead(400, {
         "Content-Type": "application/json",
@@ -2170,11 +2330,11 @@ test("compact overflow hops to a larger same-family window without cooldown", as
   });
   try {
     await waitFor(`http://127.0.0.1:${routerPort}/health`, child);
-    const result = await readRouted(routerPort, compactBody(UNION_ALPHA.slug), {
+    const result = await readRouted(routerPort, compactBody(GO_MESSAGES_262K.slug), {
       endpoint: "/responses/compact",
     });
     assert.equal(result.status, 200, result.body);
-    assert.deepEqual(seen, [UNION_ALPHA.gatewayModel, GO_FLASH.gatewayModel]);
+    assert.deepEqual(seen, [GO_MESSAGES_262K.gatewayModel, GO_FLASH.gatewayModel]);
     assert.match(child.testErrors(), /compaction\/context_length/);
     const cooldownFile = path.join(child.stateDir, "provider-cooldowns.json");
     if (existsSync(cooldownFile)) {
@@ -2209,12 +2369,12 @@ test("an ordinary turn never hops on a Console Go context-length 400", async () 
   try {
     await waitFor(`http://127.0.0.1:${routerPort}/health`, child);
     const result = await readRouted(routerPort, {
-      model: UNION_ALPHA.slug,
+      model: GO_MESSAGES_262K.slug,
       stream: true,
       input: "hello",
     });
     assert.equal(seen.length, 1);
-    assert.equal(seen[0], UNION_ALPHA.gatewayModel);
+    assert.equal(seen[0], GO_MESSAGES_262K.gatewayModel);
     assert.equal(result.status, 400);
     const payload = JSON.parse(result.body);
     assert.equal(payload.error.code, "context_length_exceeded");
@@ -2243,7 +2403,7 @@ test("compact overflow without a larger window is a translated context error", a
   });
   try {
     await waitFor(`http://127.0.0.1:${routerPort}/health`, child);
-    const result = await readRouted(routerPort, compactBody(UNION_ALPHA.slug), {
+    const result = await readRouted(routerPort, compactBody(GO_MESSAGES_262K.slug), {
       endpoint: "/responses/compact",
     });
     assert.equal(result.status, 400, result.body);

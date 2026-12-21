@@ -29,10 +29,12 @@ import {
   mergeNativeModel,
   nativeSubagentCertification,
   promoteNativeMultiAgent,
+  publishHiddenAfterVisible,
   routedCatalogConfigured,
   routedModel,
 } from "../src/catalog.mjs";
 import { sidecarSearchAvailable } from "../src/search-capability.mjs";
+import { userModelEntry } from "../src/user-models.mjs";
 
 const template = {
   slug: "gpt-5.5",
@@ -226,6 +228,50 @@ test("routed models rewrite GPT identity text to the external model name", () =>
   assert.equal(model.multi_agent_version, "v2");
 });
 
+test("grok family rewrites workspace reads onto its own tools", () => {
+  const workspace = "- When you search for text or files, you reach first for `rg` or `rg --files`; they are much faster than alternatives like `grep`. If `rg` is unavailable, you use the next best tool without fuss.\n- You parallelize tool calls whenever you can, especially file reads such as `cat`, `rg`, `sed`, `ls`, `git show`, `nl`, and `wc`. You use `multi_tool_use.parallel` for that parallelism, and only that. Do not chain shell commands with separators like `echo \"====\";`; the output becomes noisy in a way that makes the user\u2019s side of the conversation worse.\n- Use `apply_patch` for manual code edits. Do not create or edit files with `cat` or other shell write tricks. Formatting commands and bulk mechanical rewrites do not need `apply_patch`.\n- Do not use Python to read or write files when a simple shell command or `apply_patch` is enough.\n- Treat ordinary local filesystem paths as files, never as MCP resource URIs. Inspect local files with a filesystem tool that is present in this request's menu.";
+  const native = {
+    ...template,
+    base_instructions: `You are Codex, a coding agent based on GPT-5.\n${workspace}`,
+    model_messages: {
+      instructions_template: `You are Codex, a coding agent based on GPT-5.\n${workspace}`,
+      instructions_variables: { personality_default: "" },
+    },
+  };
+  const grok47 = {
+    ...grok,
+    slug: "grok-oauth/grok-4.7",
+    displayName: "Grok 4.7 (OAuth)",
+    instructionOverlay: "filesystem-mcp-discipline",
+  };
+  const other = {
+    ...grok47,
+    slug: "deepseek/deepseek-v4-pro",
+    displayName: "DeepSeek V4 Pro",
+    gatewayModel: "deepseek-v4-pro",
+  };
+
+  const model = routedModel(native, grok47);
+  assert.match(model.base_instructions, /based on Grok 4\.7/);
+  assert.match(model.base_instructions, /read files with `read_file`/);
+  assert.match(model.base_instructions, /separate tool calls in the same response/);
+  assert.match(model.base_instructions, /replace_lines` for manual edits/);
+  assert.match(model.base_instructions, /not for paging through files/);
+  assert.match(model.base_instructions, /`multi_tool_use\.parallel` is not available/);
+  assert.doesNotMatch(model.base_instructions, /You use `multi_tool_use\.parallel` for that parallelism/);
+  assert.doesNotMatch(model.base_instructions, /such as exec_command, to inspect/);
+  assert.doesNotMatch(model.base_instructions, /filesystem tool that is present/);
+  assert.match(model.model_messages.instructions_template, /read files with `read_file`/);
+  assert.match(model.model_messages.instructions_template, /`multi_tool_use\.parallel` is not available/);
+  assert.doesNotMatch(model.model_messages.instructions_template, /You use `multi_tool_use\.parallel` for that parallelism/);
+  assert.doesNotMatch(model.base_instructions, /GPT-5/);
+
+  const untouched = routedModel(native, other);
+  assert.match(untouched.base_instructions, /based on DeepSeek V4 Pro/);
+  assert.match(untouched.base_instructions, /multi_tool_use\.parallel/);
+  assert.doesNotMatch(untouched.base_instructions, /read files with `read_file`/);
+});
+
 test("routed models can borrow native behavior instructions without inheriting capabilities", () => {
   const behaviorTemplate = {
     ...template,
@@ -325,10 +371,11 @@ test("routed models advertise reasoning summaries only when the registry opts in
   assert.equal(summarized.default_reasoning_summary, "auto");
 });
 
-test("ClinePass routed models omit the unsupported reasoning-effort selector", () => {
+test("ClinePass routed models hide the reasoning-effort selector with a schema-valid empty ladder", () => {
   const clinepass = routedModel(template, { ...grok, requestProfile: "clinepass" });
   assert.equal("default_reasoning_level" in clinepass, false);
-  assert.equal("supported_reasoning_levels" in clinepass, false);
+  // Codex's ModelInfo requires this key; omitting it makes the entry unparseable.
+  assert.deepEqual(clinepass.supported_reasoning_levels, []);
 
   const normal = routedModel(template, grok);
   assert.equal(normal.default_reasoning_level, "high");
@@ -757,6 +804,44 @@ test("login-free catalog keeps overflow models visible under their own slugs", (
   assert.equal(bySlug.get("grok-oauth/grok-4.5").visibility, "hide");
 });
 
+test("login-free aliases skip hidden routes before assigning native slots", () => {
+  const paid = { ...grok, slug: "openrouter/claude-fable-5.1" };
+  const selected = { ...grok, slug: "openrouter/selected:free", displayName: "Selected free model" };
+  const { models, aliases } = buildLoginFreeCatalog(
+    { models: [template] },
+    [paid, selected],
+    { hiddenModels: new Set([paid.slug]) },
+  );
+
+  assert.deepEqual(aliases, { "gpt-5.5": selected.slug });
+  assert.equal(models.find((model) => model.slug === "gpt-5.5").display_name, selected.displayName);
+  assert.ok(models.some((model) => model.slug === paid.slug), "retain canonical routes for the picker overlay");
+});
+
+test("login-free aliases honour explicit selections, including an empty selection", () => {
+  const paid = { ...grok, slug: "openrouter/claude-fable-5.1" };
+  const selected = { ...grok, slug: "openrouter/selected:free" };
+  const native = { models: [template] };
+  const routes = [paid, selected];
+
+  assert.deepEqual(
+    buildLoginFreeCatalog(native, routes, { visibleModels: new Set([selected.slug]) }).aliases,
+    { "gpt-5.5": selected.slug },
+  );
+  assert.deepEqual(
+    buildLoginFreeCatalog(native, routes, { visibleModels: new Set() }).aliases,
+    {},
+  );
+  assert.deepEqual(
+    buildLoginFreeCatalog(native, routes, {
+      visibleModels: new Set([selected.slug]),
+      hiddenModels: new Set([selected.slug]),
+    }).aliases,
+    {},
+    "a hidden decision wins over a conflicting positive selection",
+  );
+});
+
 function withCredentialEnvironment(kimiHome, run) {
   const previousKimi = process.env.KIMI_CODE_HOME;
   const previousGrok = process.env.GROK_AUTH_PATH;
@@ -939,19 +1024,19 @@ test("fingerprint drift from new native model triggers automatic recapture", () 
   const oldFingerprint = createHash("sha256")
     .update(JSON.stringify([oldNative]))
     .digest("hex");
-
+  
   const oldCaptured = {
     captured_with: "codex-cli 0.146.1",
     native_source_fingerprint: oldFingerprint,
     models: [oldNative],
   };
-
+  
   // Old fingerprint matches - cache is reusable
   assert.equal(
     nativeCatalogIsReusable(oldCaptured, "codex-cli 0.146.1", oldFingerprint),
     true,
   );
-
+  
   // Simulate a NEW arbitrary native model appearing in models_cache.json
   // (This could be gpt-7, o5, any future native - not hardcoded)
   const newNative = {
@@ -962,13 +1047,13 @@ test("fingerprint drift from new native model triggers automatic recapture", () 
   const newFingerprint = createHash("sha256")
     .update(JSON.stringify([oldNative, newNative]))
     .digest("hex");
-
+  
   // New fingerprint differs - triggers recapture
   assert.equal(
     nativeCatalogIsReusable(oldCaptured, "codex-cli 0.146.1", newFingerprint),
     false,
   );
-
+  
   // Verify fingerprints are actually different
   assert.notEqual(oldFingerprint, newFingerprint);
 });
@@ -981,7 +1066,7 @@ test("new arbitrary native model appears in merged catalog after drift", () => {
     visibility: "list",
     priority: 100,
   };
-
+  
   // NEW arbitrary native model (could be gpt-7, o5, etc. - not hardcoded)
   const newNative = {
     slug: "gpt-7-quantum",  // Arbitrary future native
@@ -989,25 +1074,25 @@ test("new arbitrary native model appears in merged catalog after drift", () => {
     visibility: "list",
     priority: 50,
   };
-
+  
   // Routed model for comparison
   const routedModel = {
     ...grok,
     visibility: "list",
   };
-
+  
   // Merge with both natives present
   const merged = buildMergedCatalog(
     { models: [existingNative, newNative] },
     [routedModel],
   );
-
+  
   // Verify BOTH natives appear in merged output
   const slugs = merged.map((model) => model.slug);
   assert.ok(slugs.includes("gpt-5.6-sol"), "existing native preserved");
   assert.ok(slugs.includes("gpt-7-quantum"), "new arbitrary native appears");
   assert.ok(slugs.includes(grok.slug), "routed model also present");
-
+  
   // Verify natives come first
   assert.equal(merged[0].slug, "gpt-7-quantum", "higher-priority native first");
   assert.equal(merged[1].slug, "gpt-5.6-sol", "lower-priority native second");
@@ -1126,6 +1211,67 @@ test("an account catalog can be authoritative about model availability", () => {
     { includeBundledOnly: false },
   );
   assert.deepEqual(merged.models, [{ slug: "gpt-free", visibility: "list" }]);
+});
+
+// #1098: the bundled catalog ships every model the build can address, so
+// appending its bundled-only entries offered a Free account models its plan
+// cannot call. Capture has to defer to the account catalog whenever there is
+// one, and fall back to the bundled list only when there is not.
+test("native capture treats a valid account catalog as authoritative", () => {
+  const source = readFileSync(new URL("../src/catalog.mjs", import.meta.url), "utf8");
+  assert.match(
+    source,
+    /mergeNativeCatalogs\(account, fallback, \{\s*includeBundledOnly: !validNativeCatalog\(account\),\s*\}\)/,
+  );
+});
+
+test("a plan without bundled-only models keeps only its entitled entries", () => {
+  // Shaped like the reported Free account: the tenant lists one usable model,
+  // while the binary ships a full published catalog beside it.
+  const merged = mergeNativeCatalogs(
+    {
+      models: [
+        {
+          slug: "gpt-6-luna",
+          visibility: "list",
+          model_messages: { instructions_template: "account instructions" },
+        },
+      ],
+    },
+    {
+      models: [
+        { slug: "gpt-6-luna", visibility: "list", base_instructions: "bundled" },
+        { slug: "gpt-6.1-sol", visibility: "list" },
+        { slug: "gpt-6.1-terra", visibility: "list" },
+      ],
+    },
+    { includeBundledOnly: false },
+  );
+  assert.deepEqual(
+    merged.models.map((model) => model.slug),
+    ["gpt-6-luna"],
+  );
+  // The shared slug still receives the bundled schema data it was merged for.
+  assert.equal(merged.models[0].base_instructions, "bundled");
+});
+
+test("capture without an account catalog still uses the whole bundled list", () => {
+  // `validNativeCatalog(undefined)` is false, so capture passes
+  // `includeBundledOnly: true` on this path; the bundled list is the capture.
+  const merged = mergeNativeCatalogs(
+    undefined,
+    {
+      models: [
+        { slug: "gpt-6-luna", visibility: "list" },
+        { slug: "gpt-6.1-sol", visibility: "list" },
+      ],
+    },
+    { includeBundledOnly: true },
+  );
+  assert.deepEqual(
+    merged.models.map((model) => model.slug),
+    ["gpt-6-luna", "gpt-6.1-sol"],
+  );
 });
 
 test("native catalog merge never loses non-empty bundled metadata", () => {
@@ -1493,13 +1639,13 @@ test("efficient routed execution silently substitutes routine missing tools", ()
 // picker after an update (issue #338).
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
-function writeCatalogCodexStub(directory) {
+function writeCatalogCodexStub(directory, nativeModels = [
+  { slug: "gpt-5.6-sol", display_name: "GPT-5.6 Sol", visibility: "list", priority: 10 },
+]) {
   const windows = process.platform === "win32";
   const target = path.join(directory, windows ? "codex-picker.cmd" : "codex-picker");
   const models = JSON.stringify({
-    models: [
-      { slug: "gpt-5.6-sol", display_name: "GPT-5.6 Sol", visibility: "list", priority: 10 },
-    ],
+    models: nativeModels,
   });
   writeFileSync(
     target,
@@ -1594,6 +1740,67 @@ test(
   },
 );
 
+test("catalog publication assigns login-free slots only to selected routes and preserves signed-in natives", { timeout: 60_000 }, () => {
+  const codexHome = mkdtempSync(path.join(os.tmpdir(), "codex-router-selected-alias-"));
+  const stateDir = path.join(codexHome, "router-state");
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  const config = 'model = "gpt-5.6-sol"\n';
+  const selectedSlug = "openrouter/selected:free";
+  const paidSlug = "openrouter/claude-fable-5.1";
+  const put = (name, value) => writeFileSync(
+    path.join(stateDir, name), `${JSON.stringify(value)}\n`, { mode: 0o600 },
+  );
+  writeFileSync(path.join(codexHome, "config.toml"), config, { mode: 0o600 });
+  writeFileSync(path.join(stateDir, "openrouter-api-key.secret"), "test-key\n", { mode: 0o600 });
+  put("enabled-providers.json", { version: 1, providers: ["openrouter"] });
+  put("user-models.json", { version: 1, models: [userModelEntry({
+    providerId: "openrouter",
+    upstreamId: "selected:free",
+    priority: 100,
+    metadata: { displayName: "Selected free model", isFree: true },
+  })] });
+  put("model-picker.json", {
+    version: 1, hidden: [paidSlug], visible: [selectedSlug], seeded: [paidSlug, selectedSlug],
+  });
+
+  try {
+    const env = {
+      ...process.env,
+      CODEX_BIN: writeCatalogCodexStub(codexHome),
+      CODEX_HOME: codexHome,
+      CODEX_ROUTER_STATE_DIR: stateDir,
+      MODEL_ROUTER_STATE_DIR: stateDir,
+      MODEL_ROUTER_TARGET: "codex",
+    };
+    const publish = (loginFree) => {
+      const result = spawnSync(process.execPath, [path.join(repoRoot, "src", "catalog.mjs"), "--refresh-native"], {
+        cwd: repoRoot, encoding: "utf8", env: { ...env, MODEL_ROUTER_LOGIN_FREE: loginFree },
+      });
+      assert.equal(result.status, 0, result.stderr);
+      return JSON.parse(readFileSync(path.join(stateDir, "merged-models.json"), "utf8")).models;
+    };
+    const aliased = publish("1");
+    assert.deepEqual(
+      JSON.parse(readFileSync(path.join(stateDir, "native-aliases.json"), "utf8")).aliases,
+      { "gpt-5.6-sol": selectedSlug },
+    );
+    assert.equal(aliased.find((model) => model.slug === "gpt-5.6-sol").display_name, "Selected free model");
+    assert.equal(aliased.find((model) => model.slug === "gpt-5.6-sol").visibility, "list");
+    assert.equal(aliased.find((model) => model.slug === paidSlug).visibility, "hide");
+
+    const signedIn = publish("0");
+    assert.deepEqual(
+      JSON.parse(readFileSync(path.join(stateDir, "native-aliases.json"), "utf8")).aliases,
+      {},
+    );
+    assert.equal(signedIn.find((model) => model.slug === "gpt-5.6-sol").display_name, "GPT-5.6 Sol");
+    assert.equal(signedIn.find((model) => model.slug === "gpt-5.6-sol").visibility, "list");
+    assert.equal(readFileSync(path.join(codexHome, "config.toml"), "utf8"), config);
+  } finally {
+    rmSync(codexHome, { recursive: true, force: true });
+  }
+});
+
 test("routed-first publishes every routed model ahead of the natives and shifts the natives by that count", () => {
   const native = {
     models: [
@@ -1632,4 +1839,138 @@ test("routed-first publishes every routed model ahead of the natives and shifts 
   // the native priority there; the option must still reach the merged tail.
   const loginFree = buildLoginFreeCatalog(native, routed, { pickerOrder: "routed-first" });
   assert.ok(Array.isArray(loginFree.models));
+});
+
+test("hidden entries publish after every visible model so the desktop picker's first page holds the selection", () => {
+  // The desktop picker reads one 100-entry page of `model/list`, which Codex
+  // serves in priority order with hidden entries included.
+  const hiddenRoutes = Array.from({ length: 120 }, (_, index) => ({
+    slug: `commandcode/hidden-${String(index).padStart(3, "0")}`,
+    priority: 20 + index,
+    visibility: "hide",
+  }));
+  const models = [
+    { slug: "gpt-5.5", priority: 10, visibility: "list" },
+    { slug: "codex-auto-review", priority: 3, visibility: "hide" },
+    ...hiddenRoutes,
+    { slug: "stepfun-api/step-5-preview", priority: 200, visibility: "list" },
+    { slug: "opencode-go/mimo-v2.6-pro", priority: 90, visibility: "list" },
+  ];
+
+  const published = publishHiddenAfterVisible(models);
+  const firstPage = [...published]
+    .sort((left, right) => left.priority - right.priority)
+    .slice(0, 100)
+    .map((model) => model.slug);
+
+  for (const slug of ["gpt-5.5", "stepfun-api/step-5-preview", "opencode-go/mimo-v2.6-pro"]) {
+    assert.ok(firstPage.includes(slug), `${slug} must be on the first page`);
+  }
+  // Visible priorities are published unchanged.
+  assert.deepEqual(
+    published.filter((model) => model.visibility === "list").map((model) => [model.slug, model.priority]),
+    [
+      ["gpt-5.5", 10],
+      ["stepfun-api/step-5-preview", 200],
+      ["opencode-go/mimo-v2.6-pro", 90],
+    ],
+  );
+  // Every hidden entry is still published, after the highest visible priority.
+  const hidden = published.filter((model) => model.visibility === "hide");
+  assert.equal(hidden.length, 121);
+  assert.ok(hidden.every((model) => model.priority > 200));
+  assert.equal(new Set(hidden.map((model) => model.priority)).size, hidden.length);
+});
+
+test("alias bindings survive repeated real catalog publications and mode changes", { timeout: 120000 }, async () => {
+  const home = mkdtempSync(path.join(os.tmpdir(), "catalog-persistent-alias-"));
+  const state = path.join(home, "state");
+  mkdirSync(state, { recursive: true });
+  const put = (name, value) => writeFileSync(path.join(state, name), JSON.stringify(value));
+  const slugs = ["openrouter/slot-a", "openrouter/slot-b", "openrouter/slot-c", "openrouter/slot-d"];
+  const native = ["gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"].map((slug, index) => ({
+    slug, display_name: slug, visibility: "list", priority: 10 + index,
+  }));
+  const aliasPath = path.join(state, "native-aliases.json");
+  const catalogPath = path.join(state, "merged-models.json");
+  writeFileSync(path.join(home, "config.toml"), 'model = "gpt-5.6-sol"\n');
+  writeFileSync(path.join(state, "openrouter-api-key.secret"), "SYNTHETIC_ALIAS_KEY");
+  const provider = JSON.parse(readFileSync(path.join(repoRoot, "config", "openrouter", "openrouter.json"), "utf8")).providers.find((entry) => entry.id === "openrouter");
+  put("registry.json", { version: 1, providers: [provider], models: [] });
+  put("enabled-providers.json", { version: 1, providers: ["openrouter"] });
+  // Existing v1 assignments seed the permanent binding history.
+  put("native-aliases.json", { version: 1, aliases: { [native[1].slug]: slugs[1] } });
+  const env = { ...process.env, HOME: path.join(home, "cli-home"), USERPROFILE: path.join(home, "cli-home"),
+    CODEX_HOME: home, CODEX_BIN: writeCatalogCodexStub(home, native), CODEX_ROUTER_SOURCE_ROOT: repoRoot,
+    CODEX_ROUTER_STATE_DIR: state, MODEL_ROUTER_STATE_DIR: state, MODEL_ROUTER_TARGET: "codex",
+    MODEL_ROUTER_REGISTRY: path.join(state, "registry.json"),
+    MODEL_ROUTER_API_KEY_POOL_PATH: path.join(state, "pools.json"),
+    MODEL_ROUTER_PROVIDER_CREDENTIAL_STORE: path.join(state, "credentials.json"),
+    MODEL_ROUTER_USER_MODELS: path.join(state, "user-models.json"),
+    MODEL_ROUTER_GENERIC_PROVIDERS: path.join(state, "generic-providers.json"),
+    MODEL_ROUTER_MODEL_PICKER_STATE: path.join(state, "model-picker.json"), CODEX_ROUTER_NO_DISCOVERY: "0",
+    OPENROUTER_API_KEY: "SYNTHETIC_ALIAS_KEY" };
+  const select = (present, visible, priorities = {}) => {
+    put("user-models.json", { version: 1, models: present.map((slug, index) => userModelEntry({
+      providerId: "openrouter", upstreamId: slug.slice("openrouter/".length), priority: priorities[slug] ?? 100 + index,
+      metadata: { displayName: slug },
+    })) });
+    put("model-picker.json", { version: 1, hidden: slugs.filter((slug) => !visible.includes(slug)), visible, seeded: slugs });
+  };
+  const run = (loginFree = "1") => spawnSync(process.execPath, [path.join(repoRoot, "src", "catalog.mjs"), "--refresh-native"], {
+    cwd: repoRoot, encoding: "utf8", env: { ...env, MODEL_ROUTER_LOGIN_FREE: loginFree },
+  });
+  const publish = (loginFree) => {
+    const result = run(loginFree);
+    assert.equal(result.status, 0, result.stderr);
+    return { state: JSON.parse(readFileSync(aliasPath, "utf8")), result: JSON.parse(result.stdout), stderr: result.stderr };
+  };
+  const { readNativeAliasSnapshot, resolveNativeAliasRoute } = await import("../src/native-alias.mjs");
+  try {
+    select(slugs.slice(0, 2), slugs.slice(0, 2));
+    const first = publish().state;
+    assert.equal(first.version, 1);
+    assert.deepEqual(first.bindings, { [native[1].slug]: slugs[1], [native[0].slug]: slugs[0] });
+    assert.deepEqual(first.aliases, { [native[0].slug]: slugs[0], [native[1].slug]: slugs[1] });
+    select(slugs.slice(0, 2), slugs.slice(0, 2), { [slugs[0]]: 999, [slugs[1]]: 1 });
+    writeCatalogCodexStub(home, native.map((slot, index) => ({ ...slot, priority: 100 - index })));
+    const reordered = publish().state;
+    assert.deepEqual(reordered.aliases, first.aliases, "priority changes cannot rename either destination");
+    select(slugs.slice(0, 3), [slugs[1], slugs[2]]);
+    const hidden = publish().state;
+    assert.deepEqual(hidden.aliases, { [native[1].slug]: slugs[1], [native[2].slug]: slugs[2] });
+    assert.equal(hidden.bindings[native[0].slug], slugs[0]);
+    assert.equal(resolveNativeAliasRoute(native[0].slug, hidden, () => ({})).kind, "withdrawn");
+    select([slugs[0], slugs[2], slugs[3]], [slugs[2], slugs[3]]);
+    const removed = publish().state;
+    assert.deepEqual(removed.aliases, { [native[2].slug]: slugs[2] });
+    assert.equal(removed.bindings[native[1].slug], slugs[1]);
+    assert.ok(!Object.values(removed.aliases).includes(slugs[3]), "new models cannot borrow withdrawn slots");
+    select(slugs, slugs.slice(0, 3));
+    const restored = publish().state;
+    assert.deepEqual(restored.aliases, { [native[0].slug]: slugs[0], [native[1].slug]: slugs[1], [native[2].slug]: slugs[2] });
+    assert.equal(resolveNativeAliasRoute(native[2].slug, restored, () => undefined).kind, "withdrawn", "active metadata cannot authorize an unloaded route");
+    const nativeMode = publish("0");
+    assert.equal(nativeMode.state.mode, "native");
+    assert.deepEqual(nativeMode.state.aliases, {});
+    assert.deepEqual(nativeMode.state.bindings, restored.bindings);
+    assert.equal(resolveNativeAliasRoute(native[0].slug, nativeMode.state, () => assert.fail("native passthrough must not resolve a historical external target")).kind, "native");
+    assert.equal(nativeMode.result.client_reload_required, true);
+    assert.match(nativeMode.stderr, /restart Codex/);
+    const returned = publish("1");
+    assert.deepEqual(returned.state.aliases, restored.aliases);
+    assert.equal(returned.result.client_reload_required, true);
+    const beforeAlias = readFileSync(aliasPath);
+    const beforeCatalog = readFileSync(catalogPath);
+    writeFileSync(aliasPath, "not json");
+    const refused = run();
+    assert.notEqual(refused.status, 0);
+    assert.match(refused.stderr, /alias state is unreadable/);
+    assert.equal(readFileSync(aliasPath, "utf8"), "not json");
+    assert.deepEqual(readFileSync(catalogPath), beforeCatalog);
+    writeFileSync(aliasPath, beforeAlias);
+    assert.deepEqual(readNativeAliasSnapshot(aliasPath), returned.state);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 });

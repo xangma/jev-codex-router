@@ -18,7 +18,6 @@ repo_dir=$(CDPATH='' cd -P -- "$(dirname -- "$self")/.." && pwd -P)
 prepare_only=false
 migrate_known=false
 adopt_native_catalog=false
-take_over_managed_router=false
 force_deps=false
 target=${MODEL_ROUTER_TARGET:-codex}
 
@@ -32,9 +31,8 @@ for argument in "$@"; do
     --prepare-only) prepare_only=true ;;
     --migrate-known) migrate_known=true ;;
     --adopt-native-catalog) adopt_native_catalog=true ;;
-    --take-over-managed-router) take_over_managed_router=true ;;
     --force-deps) force_deps=true ;;
-    *) echo "Usage: $0 [--prepare-only] [--migrate-known] [--adopt-native-catalog] [--take-over-managed-router] [--force-deps]" >&2; exit 2 ;;
+    *) echo "Usage: $0 [--prepare-only] [--migrate-known] [--adopt-native-catalog] [--force-deps]" >&2; exit 2 ;;
   esac
 done
 
@@ -58,16 +56,8 @@ if [ "$prepare_only" = true ] && [ "$adopt_native_catalog" = true ]; then
   echo "--adopt-native-catalog cannot be used with --prepare-only." >&2
   exit 2
 fi
-if [ "$prepare_only" = true ] && [ "$take_over_managed_router" = true ]; then
-  echo "--take-over-managed-router cannot be used with --prepare-only." >&2
-  exit 2
-fi
 if [ "$migrate_known" = true ] && [ "$adopt_native_catalog" = true ]; then
   echo "--adopt-native-catalog cannot be combined with --migrate-known." >&2
-  exit 2
-fi
-if [ "$take_over_managed_router" = true ] && { [ "$migrate_known" = true ] || [ "$adopt_native_catalog" = true ]; }; then
-  echo "--take-over-managed-router cannot be combined with another migration mode." >&2
   exit 2
 fi
 # The native catalog is the ChatGPT-plan model list Codex ships and adopts.
@@ -130,6 +120,25 @@ for tool in node npm; do
     fi
   done
 done
+
+# npm always ships beside node, so when node is found but npm is not, look for
+# npm beside the resolved node binary. This handles symlinked node in a PATH
+# prefix with the real npm in a directory not in the candidate list (#1195).
+if command -v node >/dev/null 2>&1 && ! command -v npm >/dev/null 2>&1; then
+  node_bin=$(command -v node)
+  # Resolve symlinks to find the real node binary
+  while [ -L "$node_bin" ]; do
+    link=$(readlink "$node_bin")
+    case $link in
+      /*) node_bin=$link ;;
+      *) node_bin=$(dirname -- "$node_bin")/$link ;;
+    esac
+  done
+  node_dir=$(dirname -- "$node_bin")
+  if [ -x "$node_dir/npm" ]; then
+    prepend_path "$node_dir"
+  fi
+fi
 for tool in node npm; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "$tool is required but was not found on PATH." >&2
@@ -156,10 +165,6 @@ if [ "$migrate_known" = true ]; then
 else
   if [ "$adopt_native_catalog" = true ]; then
     node src/legacy-migration.mjs assert-clear --adopt-native-catalog >/dev/null
-  elif [ "$take_over_managed_router" = true ]; then
-    node src/legacy-migration.mjs assert-clear --take-over-managed-router >/dev/null
-    MODEL_ROUTER_CONFIRMED_TAKEOVER=1
-    export MODEL_ROUTER_CONFIRMED_TAKEOVER
   else
     node src/legacy-migration.mjs assert-clear >/dev/null
   fi
@@ -220,6 +225,11 @@ ensure_uv_venv() {
   fi
 }
 
+compatibility_required=$(node src/compatibility-layer-state.mjs required)
+case "$compatibility_required" in required|unused) ;; *) echo "Could not read compatibility policy." >&2; exit 1 ;; esac
+if [ "$compatibility_required" = unused ]; then
+  echo "Compatibility layer disabled; skipping Python dependencies and probes (including forced repair)."
+else
 case "$(install_step python-deps)" in
   managed) echo "Homebrew manages LiteLLM; skipping Python dependency installation." ;;
   skip) echo "LiteLLM already matches the pinned versions; skipping the Python install." ;;
@@ -260,6 +270,7 @@ case "$(install_step python-deps)" in
     fi
     ;;
 esac
+fi
 
 node src/secret.mjs ensure
 config_enabled=false
@@ -425,8 +436,6 @@ fi
 config_enabled=true
 if [ "$adopt_native_catalog" = true ]; then
   node "$config_manager" "$config_enable_command" --adopt-native-catalog
-elif [ "$take_over_managed_router" = true ]; then
-  node "$config_manager" "$config_enable_command" --take-over-managed-router
 else
   node "$config_manager" "$config_enable_command"
 fi
@@ -520,8 +529,10 @@ trap - EXIT HUP INT TERM
 # The skill pack teaches custom routed models how to use the app's native
 # tools. Best effort: a skill install failure must never roll the router back.
 # It targets Codex's own user-skill directory, so a harness install skips it.
-if [ "$target" = codex ] && [ "${CODEX_ROUTER_INSTALL_SKILLS:-1}" != 0 ]; then
-  node src/skills-install.mjs install
+if [ "$target" = codex ]; then
+  if ! node src/skills-install.mjs install; then
+    echo "Managed Codex skills could not be refreshed; the router is installed." >&2
+  fi
 fi
 
 if [ "$target" = dsh ]; then

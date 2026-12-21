@@ -15,9 +15,6 @@ correctly, so the installer adds a small skill pack to `~/.codex/skills/`:
 - `codex-in-app-browser` — driving the in-app browser through
   `mcp__node_repl__js`.
 - `codex-computer-use` — driving local apps through the `@oai/sky` runtime.
-- `jev-browser-choice` — routing the next in-app-browser click through Jev:
-  the accessibility dump goes to the model, one validated element index comes
-  back, and the page never enters context.
 
 The skills live in `skills/` in this repository. `bin/install` copies them
 to `~/.codex/skills/` (each directory is marked `.codex-router-managed`);
@@ -58,8 +55,8 @@ node scripts/verify-skill-injection.mjs --latest --expect routed
 ```
 
 It accepts only a standalone app-injected developer block with a turn ID, then
-correlates a same-turn tool call referencing the skill path with its output and
-checks same-turn `create_thread` arguments. With `--expect native`, that
+correlates a same-turn tool call referencing the skill path with its output.
+Thread creation is not required. With `--expect native`, that
 completed pack-path call is an error. Because arbitrary exec code is opaque,
 the rollout proves a completed path-referencing call, not that the command read
 specific bytes. Browser and computer-use execution remains live-only.

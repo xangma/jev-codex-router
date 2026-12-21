@@ -61,15 +61,12 @@ test("returns undefined for empty finder output", () => {
   assert.equal(preferSpawnablePath(["", "   "], "darwin"), undefined);
 });
 
-test("prefers the updated macOS app CLI over legacy and standalone installs", () => {
-  const candidates = codexCandidatePaths({ platform: "darwin" });
-  for (const app of ["ChatGPT", "Codex"]) {
-    const root = `/Applications/${app}.app/Contents/Resources`;
-    const bundled = `${root}/codex-cli/CodexCLI.app/Contents/MacOS/codex`;
-    assert.ok(candidates.includes(bundled));
-    assert.ok(candidates.indexOf(bundled) < candidates.indexOf(`${root}/codex`));
-    assert.ok(candidates.indexOf(bundled) < candidates.indexOf("/opt/homebrew/bin/codex"));
-  }
+test("macOS prefers the user's standalone Codex CLI over app-bundled copies", () => {
+  const home = "/Users/example";
+  const candidates = codexCandidatePaths({ platform: "darwin", home });
+  const standalone = path.join(home, ".local", "bin", "codex");
+  assert.ok(candidates.indexOf(standalone) < candidates.indexOf("/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"));
+  assert.ok(candidates.indexOf(standalone) < candidates.indexOf("/Applications/Codex.app/Contents/Resources/codex"));
 });
 
 test("prefers the Linux desktop app's bundled CLI over a standalone CLI", () => {

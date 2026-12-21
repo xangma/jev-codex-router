@@ -12,6 +12,55 @@ import {
   tokenUsageFromPayload,
 } from "../src/response-usage.mjs";
 
+test("cumulative billing is separated from client context across JSON and SSE", async () => {
+  const usage = {
+    input_tokens: 572089, output_tokens: 4820, total_tokens: 576909,
+    input_tokens_details: { cached_tokens: 500000, other: 7 },
+    billed_input_tokens: 800000,
+  };
+  const response = { usage, provider_specific_fields: { grok_context_input_tokens: 58000 } };
+  for (const contentType of ["application/json", "text/event-stream", ""]) {
+    const isJson = contentType === "application/json";
+    const payload = isJson ? response : { type: "response.completed", response };
+    const source = isJson ? JSON.stringify(payload) : `data: ${JSON.stringify(payload)}\r\n\r\ndata: [DONE]\r\n\r\n`;
+    const transform = new ResponseUsageTransform(contentType, { cumulativeInputUsage: true });
+    const body = await passThrough(transform, [source.slice(0, 17), source.slice(17)]);
+    const delivered = isJson ? JSON.parse(body) : JSON.parse(body.split("\r\n")[0].slice(6)).response;
+    assert.equal(delivered.usage.input_tokens, 58000);
+    assert.equal(delivered.usage.total_tokens, 62820);
+    assert.equal(delivered.usage.input_tokens_details, undefined, "unknown current-context cache omits the optional breakdown, not a required member");
+    assert.equal(transform.tokenUsage().inputTokens, 572089);
+    assert.equal(transform.tokenUsage().cachedInputTokens, 500000);
+    assert.equal(transform.tokenUsage().billedInputTokens, 800000);
+    assert.equal(transform.substitutedInputTokens(), 58000);
+    // The same metadata on any other provider must not alter its usage.
+    const ordinary = new ResponseUsageTransform(contentType);
+    assert.equal(await passThrough(ordinary, [source]), source);
+  }
+});
+
+test("cumulative input requires trusted numeric context metadata and numeric usage", async () => {
+  for (const estimate of [undefined, null, "58000", -1, 0, 1.5]) {
+    const payload = { usage: { input_tokens: 572089, output_tokens: 2 }, provider_specific_fields: { grok_context_input_tokens: estimate } };
+    const source = JSON.stringify(payload);
+    const transform = new ResponseUsageTransform("application/json", { cumulativeInputUsage: true, estimatedInputTokens: 2000 });
+    assert.equal(await passThrough(transform, [source]), source, "pre-translation fallback must not override the provider request");
+  }
+  for (const input of [undefined, null, "572089", -1]) {
+    const payload = { usage: { input_tokens: input, output_tokens: 2 }, provider_specific_fields: { grok_context_input_tokens: 58000 } };
+    const source = JSON.stringify(payload);
+    const transform = new ResponseUsageTransform("application/json", { cumulativeInputUsage: true });
+    assert.equal(await passThrough(transform, [source]), source);
+  }
+});
+
+test("small cumulative requests still have a context estimate", () => {
+  const request = JSON.stringify({ input: [{ role: "user", content: "hello" }] });
+  assert.equal(estimateInputTokens(request), undefined);
+  const estimate = estimateInputTokens(request, { minimumTokens: 0 });
+  assert.ok(estimate > 0 && estimate < 1000);
+});
+
 test("DeepSeek image bytes do not fill the prompt-token estimate", () => {
   const body = JSON.stringify({
     input: [{ role: "user", content: [
@@ -322,6 +371,58 @@ test("adds up the usage of two attempts at one turn", () => {
   assert.deepEqual(mergeTokenUsage(undefined, only), only);
   assert.deepEqual(mergeTokenUsage(only, undefined), only);
   assert.equal(mergeTokenUsage(undefined, undefined), undefined);
+});
+
+test("billed counts are added up like every other measurement", () => {
+  // A provider that meters spend separately from the prompt it reports is the
+  // one this matters for. Dropping the billed halves left the pair reported at
+  // one attempt's cost, and provider-usage.mjs reads `billedInputTokens ??
+  // inputTokens`, so the turns that cost twice were the ones counted low.
+  assert.deepEqual(
+    mergeTokenUsage(
+      { inputTokens: 50_000, outputTokens: 100, totalTokens: 50_100, billedInputTokens: 150_000, billedOutputTokens: 135 },
+      { inputTokens: 51_000, outputTokens: 100, totalTokens: 51_100, billedInputTokens: 151_000, billedOutputTokens: 135 },
+    ),
+    {
+      inputTokens: 101_000,
+      outputTokens: 200,
+      totalTokens: 101_200,
+      billedInputTokens: 301_000,
+      billedOutputTokens: 270,
+    },
+  );
+  // A billed component overrides its own attempt; the other attempt still
+  // contributes its reported usage instead of becoming free.
+  assert.deepEqual(
+    mergeTokenUsage(
+      { inputTokens: 10, outputTokens: 1, totalTokens: 11 },
+      { inputTokens: 10, outputTokens: 1, totalTokens: 11, billedInputTokens: 25 },
+    ),
+    { inputTokens: 20, outputTokens: 2, totalTokens: 22, billedInputTokens: 35 },
+  );
+  // Reported by neither, the key stays absent rather than becoming a zero:
+  // `billedInputTokens ?? inputTokens` has to fall through to the reported one.
+  const plain = mergeTokenUsage(
+    { inputTokens: 10, outputTokens: 1, totalTokens: 11 },
+    { inputTokens: 10, outputTokens: 1, totalTokens: 11 },
+  );
+  assert.equal("billedInputTokens" in plain, false);
+  assert.equal("billedOutputTokens" in plain, false);
+  // A measured zero overrides only its own attempt.
+  assert.equal(
+    mergeTokenUsage(
+      { inputTokens: 1, outputTokens: 1, totalTokens: 2, billedOutputTokens: 0 },
+      { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+    ).billedOutputTokens,
+    1,
+  );
+  assert.equal(
+    mergeTokenUsage(
+      { inputTokens: 1, outputTokens: 1, totalTokens: 2, billedOutputTokens: 0 },
+      { inputTokens: 1, outputTokens: 1, totalTokens: 2, billedOutputTokens: 0 },
+    ).billedOutputTokens,
+    0,
+  );
 });
 
 test("captures final SSE usage without changing streamed bytes", async () => {
@@ -703,6 +804,41 @@ test("observes a terminal SSE error without rewriting the stream", async () => {
   assert.equal(await passThrough(transform, body), body.join(""));
   assert.equal(transform.terminalErrorObserved(), true);
   assert.equal(transform.completedResponseObserved(), false);
+});
+
+test("generation outcome follows terminal semantics independently of HTTP", async () => {
+  for (const [event, expected] of [
+    [{ type: "response.failed", response: { status: "failed", usage: { input_tokens: 50, output_tokens: 2 } } }, "failed"],
+    [{ type: "response.incomplete", response: { status: "incomplete" } }, "incomplete"],
+    [{ type: "response.completed", response: { status: "failed" } }, "failed"],
+    [{ type: "response.completed", response: { status: "incomplete" } }, "incomplete"],
+    [{ type: "response.completed", response: { status: "cancelled" } }, "canceled"],
+    [{ type: "response.completed", response: { status: "completed" } }, "completed"],
+  ]) {
+    const body = `data: ${JSON.stringify(event)}\n\n`;
+    const transform = new ResponseUsageTransform("text/event-stream");
+    assert.equal(await passThrough(transform, [body]), body);
+    assert.equal(transform.generationOutcome(), expected);
+    assert.equal(transform.completedResponseObserved(), expected === "completed");
+    if (event.response?.usage) assert.equal(transform.tokenUsage().inputTokens, 50);
+  }
+});
+
+test("an EOF with output but no terminal is indeterminate; a later completion cannot erase failure", async () => {
+  const missingTerminal = new ResponseUsageTransform("text/event-stream");
+  await passThrough(missingTerminal, ['data: {"type":"response.output_text.delta","delta":"partial"}\n\n']);
+  assert.equal(missingTerminal.generationOutcome(), "indeterminate");
+  const failed = new ResponseUsageTransform("");
+  await passThrough(failed, ['data: {"type":"response.failed"}\n\n', 'data: {"type":"response.completed","response":{"status":"completed"}}\n\n']);
+  assert.equal(failed.generationOutcome(), "failed");
+  assert.equal(failed.completedResponseObserved(), false);
+});
+
+test("nonstreaming Responses terminal semantics are observed without rewriting", async () => {
+  const body = JSON.stringify({ object: "response", status: "incomplete", output: [], usage: { input_tokens: 4, output_tokens: 0 } });
+  const transform = new ResponseUsageTransform("application/json");
+  assert.equal(await passThrough(transform, [body]), body);
+  assert.equal(transform.generationOutcome(), "incomplete");
 });
 
 test("bytes the router is not rewriting survive rewrite mode exactly", async () => {

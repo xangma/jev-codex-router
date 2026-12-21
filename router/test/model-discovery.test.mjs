@@ -9,15 +9,23 @@ import { fileURLToPath } from "node:url";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 // Discovery compares fixtures with the checked-in registry. Keep a developer's
-// locally curated models out of both this process and the child processes below
-// before model-registry.mjs resolves the overlay path at import time.
+// locally curated models and compatibility-layer policy out of this process
+// and its children before model-registry.mjs resolves state at import time.
 const stateRoot = mkdtempSync(path.join(os.tmpdir(), "codex-router-model-discovery-test-"));
-const originalUserModels = process.env.MODEL_ROUTER_USER_MODELS;
-process.env.MODEL_ROUTER_USER_MODELS = path.join(stateRoot, "user-models.json");
+const fixtureEnvironment = {
+  MODEL_ROUTER_USER_MODELS: path.join(stateRoot, "user-models.json"),
+  MODEL_ROUTER_STATE_DIR: stateRoot,
+  CODEX_ROUTER_STATE_DIR: stateRoot,
+};
+const originalEnvironment = Object.fromEntries(Object.keys(fixtureEnvironment)
+  .map(name => [name, process.env[name]]));
+Object.assign(process.env, fixtureEnvironment);
 after(() => {
   rmSync(stateRoot, { recursive: true, force: true });
-  if (originalUserModels === undefined) delete process.env.MODEL_ROUTER_USER_MODELS;
-  else process.env.MODEL_ROUTER_USER_MODELS = originalUserModels;
+  for (const [name, value] of Object.entries(originalEnvironment)) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
 });
 
 const { MODELS, PROVIDERS } = await import("../src/model-registry.mjs");
@@ -80,8 +88,44 @@ test("OpenCode Go discovery blocks live ids whose protocol route is not certifie
     assert.ok(result.registered.includes("glm-5"));
     assert.match(
       result.blocked["future-responses-only-model"],
-      /provider catalog lists future-responses-only-model.*has not verified whether the model uses Chat, Messages, or Responses.*router compatibility limitation.*future update/s,
+      /provider catalog lists future-responses-only-model.*has not verified whether the model uses Chat, Messages, Responses, or Gemini.*router compatibility limitation.*future update/s,
     );
+  } finally {
+    rmSync(testRoot, { recursive: true, force: true });
+  }
+});
+
+// A control surface offers `addable` and shows `blocked` with its reason.
+// Fingerprint free ids are addable; withdrawn free ids stay blocked.
+test("OpenCode Free discovery offers fingerprint free ids and withholds withdrawn ones", () => {
+  const testRoot = mkdtempSync(path.join(os.tmpdir(), "codex-router-opencode-free-discovery-"));
+  const fixture = path.join(testRoot, "models.json");
+  writeFileSync(
+    fixture,
+    JSON.stringify({ data: [
+      { id: "deepseek-v4-flash-free" },
+      { id: "mimo-v2.6-flash-free" },
+      { id: "big-pickle" },
+      { id: "nemotron-3.5-super-vl-free" },
+      { id: "glm-5.1" },
+    ] }),
+  );
+  try {
+    const output = execFileSync(
+      process.execPath,
+      ["src/model-discovery.mjs", "opencode-free", "--fixture", fixture, "--json"],
+      { cwd: root, encoding: "utf8", env: { ...process.env, OPENCODE_API_KEY: "" } },
+    );
+    const result = JSON.parse(output);
+    // The paid id never reaches the comparison: anonymousModelAllowed drops it.
+    assert.equal(result.discovered.includes("glm-5.1"), false);
+    // Fingerprint free ids are addable; only withdrawn ones stay blocked.
+    assert.deepEqual(
+      result.addable.sort(),
+      ["big-pickle", "mimo-v2.6-flash-free", "nemotron-3.5-super-vl-free"],
+    );
+    assert.deepEqual(Object.keys(result.blocked).sort(), ["deepseek-v4-flash-free"]);
+    assert.match(result.blocked["deepseek-v4-flash-free"], /has withdrawn/);
   } finally {
     rmSync(testRoot, { recursive: true, force: true });
   }
@@ -267,7 +311,7 @@ test("the current OpenCode catalogs remain fully fetchable without preselecting 
     "kimi-k2.7-code", "kimi-k3", "longcat-2.0", "mimo-v2-omni", "mimo-v2-pro", "mimo-v2.5",
     "mimo-v2.5-pro", "minimax-m2.5", "minimax-m2.7", "minimax-m3",
     "muse-spark-1.2-contributor", "muse-spark-1.3-contributor", "omen-alpha", "qwen3.5-plus", "qwen3.6-plus",
-    "qwen3.7-max", "qwen3.7-plus", "qwen3.8-flash", "qwen3.8-max", "union-alpha",
+    "qwen3.7-max", "qwen3.7-plus", "qwen3.8-flash", "qwen3.8-max",
   ];
   assert.deepEqual(
     modelIds({ data: goLive.map((id) => ({ id })) }, PROVIDERS.get("opencode-go")),
@@ -277,11 +321,14 @@ test("the current OpenCode catalogs remain fully fetchable without preselecting 
 
 test("the checked-in OpenCode Go set matches the official current-model table", () => {
   const documented = [
+    "beam-free",
     "deepseek-v4-flash", "deepseek-v4-flash-vision-exp", "deepseek-v4-pro", "deepseek-v4.1-flash", "glm-5", "glm-5.1", "glm-5.2", "glm-5.3", "glm-5.3-flash",
-    "gpt-5.6-luna", "grok-4.5", "grok-4.6", "hy3", "hy4-preview", "kimi-k2.5", "kimi-k2.6", "kimi-k2.7-code", "kimi-k3", "longcat-2.0",
-    "mimo-v2.5", "mimo-v2.5-pro", "minimax-m2.5", "minimax-m2.7", "minimax-m3",
+    "gpt-5.6-luna", "grok-4.5", "grok-4.6", "grok-4.7", "hy3", "hy4-preview", "kimi-k2.5", "kimi-k2.6", "kimi-k2.7-code", "kimi-k3", "longcat-2.0",
+    "longcat-2.5-preview-free",
+    "mimo-v2.5", "mimo-v2.5-pro", "mimo-v2.6-flash", "mimo-v2.6-pro", "minimax-m2.5", "minimax-m2.7", "minimax-m3",
+    "minimax-m3.1-flash-free",
     "muse-spark-1.2-contributor", "muse-spark-1.3-contributor", "qwen3.5-plus", "qwen3.6-plus", "qwen3.7-max",
-    "qwen3.7-plus", "qwen3.8-flash", "qwen3.8-max", "union-alpha",
+    "qwen3.7-plus", "qwen3.8-flash", "qwen3.8-max",
   ].sort();
   const registered = MODELS
     .filter(({ provider }) => ["opencode-go", "opencode-go-messages", "opencode-go-responses"].includes(provider))

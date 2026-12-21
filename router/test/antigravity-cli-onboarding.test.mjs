@@ -34,12 +34,18 @@ function isolatedEnvironment(testRoot, extra = {}) {
 }
 
 function runNode(args, env, { cwd = root } = {}) {
-  return spawnSync(process.execPath, args, {
+  const result = spawnSync(process.execPath, args, {
     cwd,
     env,
     encoding: "utf8",
-    timeout: 10_000,
+    // Cold Node/module and PowerShell ACL startup on shared Windows runners
+    // can exceed ten seconds before the CLI reaches its local consent gate.
+    // Keep a finite fixture bound; production/request deadlines are unchanged.
+    timeout: process.platform === "win32" ? 30_000 : 10_000,
+    windowsHide: true,
   });
+  assert.ifError(result.error);
+  return result;
 }
 
 function isolatedCheckout(testRoot) {
@@ -198,7 +204,9 @@ test("the Antigravity probe refuses misspelled consent and provisioning flags", 
 });
 
 test("installation docs publish the operator-client login and explicit probe", () => {
-  for (const file of ["README.md", path.join("docs", "INSTALL.md")]) {
+  const readme = readFileSync(path.join(root, "README.md"), "utf8");
+  assert.match(readme, /\(docs\/PROVIDERS\.md\)/);
+  for (const file of [path.join("docs", "PROVIDERS.md"), path.join("docs", "INSTALL.md")]) {
     const contents = readFileSync(path.join(root, file), "utf8");
     assert.match(contents, /Google OAuth \*\*Desktop app\*\*/);
     assert.match(contents, /\.\/bin\/model-router codex providers login antigravity-oauth/);
@@ -232,11 +240,11 @@ test("desktop onboarding keeps the Antigravity probe explicit on every platform"
   assert.match(ipc, /\["probe-provider", id, "--live", "--yes"\]/);
   assert.match(ipc, /return updateProviderSelection\(id, true\)/);
   assert.match(ipc, /ROUTER_BROWSER_OAUTH_TIMEOUT_MS/);
-  assert.match(page, /setup\.action === "probe" \? "Run live test"/);
+  assert.match(page, /setup\.action === "probe" \? t\("models\.connection\.runLiveTest"\)/);
   assert.match(page, /setup\.disconnectable/);
   assert.match(tray, /case "probe": return routerLocalized\("Test & Enable"\)/);
   assert.match(tray, /setup\?\.disconnectable == true/);
-  assert.match(startup, /const antigravityStartup = antigravityOAuthStartupState\(\)/);
+  assert.match(startup, /const antigravityStartup = COMPATIBILITY_LAYER.enabled \? antigravityOAuthStartupState\(\) : \{\}/);
   assert.match(startup, /attemptAntigravityProbePromotionAfterReadiness/);
   assert.match(startup, /\.\.\.\(antigravityForwarder/);
   const providers = readFileSync(path.join(root, "src", "providers.mjs"), "utf8");

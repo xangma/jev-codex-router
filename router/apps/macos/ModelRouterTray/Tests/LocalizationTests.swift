@@ -40,19 +40,24 @@ struct LocalizationTests {
     #expect(reloaded == .chinese)
   }
 
-  @Test("an untranslated string falls back to English rather than rendering empty")
-  func fallsBackToEnglish() {
+  @Test(
+    "untranslated strings and formats fall back to English",
+    arguments: [TrayLanguage.chinese, .traditionalChinese, .arabic, .hindi, .japanese, .korean]
+  )
+  func fallsBackToEnglish(language: TrayLanguage) {
     let original = RouterLanguage.selection
     defer { RouterLanguage.setSelection(original) }
-    RouterLanguage.setSelection(.chinese)
+    RouterLanguage.setSelection(language)
     #expect(routerLocalized("no translation exists for this") == "no translation exists for this")
+    #expect(routerFormat("untranslated count: %d", 2) == "untranslated count: 2")
   }
 
   @Test("each option is labelled in the language it selects")
   func labelsAreSelfDescribing() {
     // Somebody who cannot read the current language still has to find the way out.
     #expect(TrayLanguage.english.label == "English")
-    #expect(TrayLanguage.chinese.label == "中文")
+    #expect(TrayLanguage.chinese.label == "简体中文")
+    #expect(TrayLanguage.traditionalChinese.label == "繁體中文")
     #expect(TrayLanguage.arabic.label == "العربية")
     #expect(TrayLanguage.hindi.label == "हिन्दी")
     #expect(TrayLanguage.japanese.label == "日本語")
@@ -75,7 +80,7 @@ struct LocalizationTests {
 
   @Test(
     "each explicit language renders from its own table",
-    arguments: [TrayLanguage.arabic, .hindi, .japanese, .korean]
+    arguments: [TrayLanguage.traditionalChinese, .arabic, .hindi, .japanese, .korean]
   )
   func explicitLanguageUsesItsTable(language: TrayLanguage) {
     let original = RouterLanguage.selection
@@ -86,10 +91,11 @@ struct LocalizationTests {
     #expect(translated == RouterLanguage.resolution.table?["Idle"])
   }
 
-  @Test("every language translates exactly the key set Chinese does")
-  func keyParityAcrossLanguages() {
+  @Test("partial language tables contain only known source keys")
+  func translationKeysAreKnown() {
     let reference = Set(RouterChineseText.values.keys)
     let tables: [(String, [String: String])] = [
+      ("Traditional Chinese", RouterTraditionalChineseText.values),
       ("Arabic", RouterArabicText.values),
       ("Hindi", RouterHindiText.values),
       ("Japanese", RouterJapaneseText.values),
@@ -98,15 +104,15 @@ struct LocalizationTests {
     for (name, table) in tables {
       let keys = Set(table.keys)
       #expect(
-        keys == reference,
-        "\(name): missing \(reference.subtracting(keys).sorted()), extra \(keys.subtracting(reference).sorted())"
+        keys.isSubset(of: reference),
+        "\(name): unknown source keys \(keys.subtracting(reference).sorted())"
       )
     }
   }
 
   @Test(
     "session-sharing consent and status are translated in every explicit locale",
-    arguments: [TrayLanguage.chinese, .arabic, .hindi, .japanese, .korean]
+    arguments: [TrayLanguage.chinese, .traditionalChinese, .arabic, .hindi, .japanese, .korean]
   )
   func sessionSharingConsentIsLocalized(language: TrayLanguage) {
     let original = RouterLanguage.selection
@@ -129,7 +135,7 @@ struct LocalizationTests {
 
   @Test(
     "daily-usage fallback provenance is translated in every explicit locale",
-    arguments: [TrayLanguage.chinese, .arabic, .hindi, .japanese, .korean]
+    arguments: [TrayLanguage.chinese, .traditionalChinese, .arabic, .hindi, .japanese, .korean]
   )
   func dailyUsageFallbackIsLocalized(language: TrayLanguage) {
     let original = RouterLanguage.selection
@@ -161,6 +167,7 @@ struct LocalizationTests {
     "every translation keeps the specifiers its English source declares",
     arguments: [
       RouterChineseText.values,
+      RouterTraditionalChineseText.values,
       RouterArabicText.values,
       RouterHindiText.values,
       RouterJapaneseText.values,

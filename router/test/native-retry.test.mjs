@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -9,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { zstdDecompressSync } from "node:zlib";
 
 import { callerBaseUrl } from "../src/caller-auth.mjs";
+import { connectTimeoutMs } from "../src/fetch-transport.mjs";
 import { fetchWithRetry } from "../src/upstream-retry.mjs";
 import { openPort } from "./port-pool.mjs";
 
@@ -16,8 +18,8 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const INTERNAL_KEY = "test-internal-service-key-with-sufficient-length";
 const CALLER_KEY = "test-router-caller-capability-with-sufficient-length";
 
-// The body ChatGPT's edge actually returns. "before headers" is the property
-// that makes the request replayable: no response bytes ever existed.
+// A real edge error body. "Before headers" describes missing response bytes,
+// not proof that the origin has not executed the generation POST.
 const EDGE_503_BODY =
   "upstream connect error or disconnect/reset before headers. " +
   "reset reason: remote connection failure";
@@ -74,8 +76,17 @@ function run(env) {
   return child;
 }
 
+// A spawned router needs a moment to publish its catalog before it answers
+// /models. Five seconds was enough on an idle machine and not on a loaded one:
+// four of these waits timed out on a loaded host on 2026-09-21 while unrelated
+// heavy work ran, which failed the auto-update gate and blocked activation of
+// the very fix the test guards. The wait is bounded, polls at 50ms, and still
+// fails immediately when the child exits, so a longer deadline costs an idle
+// machine nothing.
+const SPAWNED_ROUTER_WAIT_MS = 30_000;
+
 async function waitFor(url, child) {
-  const deadline = Date.now() + 5_000;
+  const deadline = Date.now() + SPAWNED_ROUTER_WAIT_MS;
   while (Date.now() < deadline) {
     if (child.exitCode !== null) {
       throw new Error(`Child exited early (${child.exitCode}): ${child.testErrors()}`);
@@ -132,12 +143,17 @@ function largeNativeTurn() {
   };
 }
 
-function startRouter({ nativePort, routerPort, stateDir, backoffMs = 20, retries }) {
+function startRouter({ nativePort, routerPort, stateDir, backoffMs = 20, retries, deliveryPolicy }) {
   return run({
     CODEX_ROUTER_PORT: String(routerPort),
     CODEX_NATIVE_BASE_URL: `http://127.0.0.1:${nativePort}/backend-api/codex`,
     CODEX_ROUTER_GATEWAY_BASE_URL: `http://127.0.0.1:${nativePort}/v1`,
     MODEL_ROUTER_STATE_DIR: stateDir,
+    CODEX_ROUTER_STATE_DIR: stateDir,
+    CODEX_HOME: path.join(stateDir, "codex"),
+    MODEL_ROUTER_USER_MODELS: path.join(stateDir, "user-models.json"),
+    CODEX_ROUTER_NO_DISCOVERY: "0",
+    CODEX_ROUTER_NATIVE_RETRY_POLICY: deliveryPolicy ?? "at-most-once",
     CODEX_ROUTER_NATIVE_RETRY_BACKOFF_MS: String(backoffMs),
     ...(retries === undefined ? {} : { CODEX_ROUTER_NATIVE_RETRIES: String(retries) }),
   });
@@ -147,78 +163,36 @@ function stateDirectory() {
   return mkdtempSync(path.join(os.tmpdir(), "native-retry-state-"));
 }
 
-// The reported failure: ChatGPT's edge answers a native turn with a 503 whose
-// body says the connection reset *before headers*. Nothing was relayed, so the
-// router can send it again and the caller never learns it happened.
-test("a native 503 before headers is retried and the caller sees only the success", async () => {
-  const attempts = [];
+test("native turns bound screenshot history before reaching the backend", async () => {
+  let forwarded;
   const native = await mockServer(async (request, response) => {
-    attempts.push(await readBody(request));
-    if (attempts.length === 1) {
-      response.writeHead(503, { "Content-Type": "text/plain" });
-      response.end(EDGE_503_BODY);
-      return;
-    }
-    const payload = Buffer.from(JSON.stringify({ id: "resp-retried", output: [] }), "utf8");
-    response.writeHead(200, {
-      "Content-Type": "application/json",
-      "Content-Length": String(payload.length),
-    });
-    response.end(payload);
+    forwarded = JSON.parse((await readBody(request)).text);
+    response.writeHead(200, { "Content-Type": "application/json" });
+    response.end(JSON.stringify({ object: "response", status: "completed", output: [] }));
   });
   const stateDir = stateDirectory();
   const routerPort = await openPort();
   const router = startRouter({ nativePort: native.port, routerPort, stateDir });
-
   try {
     await waitFor(`${routerBase(routerPort)}/models`, router);
-    const turn = largeNativeTurn();
+    const image = (index) => ({
+      type: "input_image", image_url: `data:image/jpeg;base64,${"A".repeat(580_000)}${index}`,
+    });
+    const input = Array.from({ length: 5 }, (_, index) => ({
+      type: "function_call_output", call_id: `capture-${index}`,
+      output: [image(index)],
+    }));
     const result = await fetch(`${routerBase(routerPort)}/responses`, {
       method: "POST",
       headers: { Authorization: "Bearer caller", "Content-Type": "application/json" },
-      body: JSON.stringify(turn),
+      body: JSON.stringify({ model: "gpt-5.6-sol", input, stream: true }),
     });
-
-    const relayed = await result.text();
-    assert.equal(result.status, 200, relayed);
-    assert.equal(JSON.parse(relayed).id, "resp-retried");
-    assert.equal(attempts.length, 2, "the 503 was relayed instead of retried");
-
-    // Idempotency: the replayed request is the same bytes under the same
-    // encoding, and it still decodes.
-    assert.equal(attempts[0].encoding, "zstd");
-    assert.equal(attempts[1].encoding, "zstd");
-    assert.deepEqual(
-      JSON.parse(attempts[1].text).input[0].content[0].text,
-      turn.input[0].content[0].text,
-    );
-    assert.ok(
-      attempts[0].raw.equals(attempts[1].raw),
-      "the retry did not replay the first attempt's bytes",
-    );
-
-    // A silent retry would let a flaky upstream read as a healthy one.
-    await waitUntil(
-      () => /native upstream retry /.test(router.testErrors()),
-      `no retry was logged: ${router.testErrors()}`,
-    );
-    assert.match(
-      router.testErrors(),
-      /\[codex-router\] native upstream retry 1\/2 status=503 model=gpt-5\.6-sol path=\/v1\/responses delayMs=\d+/,
-    );
-    // The logged path is the authenticated route the router already resolved,
-    // never the caller capability in the URL it was dialed with.
-    assert.equal(router.testErrors().includes(CALLER_KEY), false);
-
-    await waitUntil(
-      () => usageEvents(stateDir).length > 0,
-      "no usage event was recorded",
-    );
-    const event = usageEvents(stateDir).at(-1);
-    assert.equal(event.status, 200);
-    assert.equal(event.provider, "openai");
-    // Distinguishable from a first-attempt success, which records no field.
-    assert.equal(event.retries, 1);
+    assert.equal(result.status, 200);
+    await result.arrayBuffer();
+    assert.equal(forwarded.input.flatMap((item) => item.output || []).filter((part) => part.type === "input_image").length, 3);
+    assert.match(forwarded.input[0].output[0].text, /image omitted by Codex Router/);
+    assert.match(forwarded.input[1].output[0].text, /image omitted by Codex Router/);
+    assert.equal(forwarded.input.at(-1).output[0].image_url, image(4).image_url);
   } finally {
     await stopChild(router);
     await closeServer(native.server);
@@ -226,9 +200,209 @@ test("a native 503 before headers is retried and the caller sees only the succes
   }
 });
 
-// The bound has to be a bound. Once it is spent the upstream's own answer
-// reaches the caller untouched, exactly as it does today.
-test("a native 503 that outlives the retry bound is relayed unchanged", async () => {
+test("native image 400 retries with fewer older screenshots", async () => {
+  const attempts = [];
+  const native = await mockServer(async (request, response) => {
+    const payload = JSON.parse((await readBody(request)).text);
+    const images = payload.input.flatMap((item) => item.output || [])
+      .filter((part) => part.type === "input_image");
+    attempts.push(images);
+    if (images.length > 2) {
+      response.writeHead(400, { "Content-Type": "application/json" });
+      response.end('{"detail":"Bad Request"}');
+    } else {
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ object: "response", status: "completed", output: [] }));
+    }
+  });
+  const stateDir = stateDirectory();
+  const routerPort = await openPort();
+  const router = startRouter({ nativePort: native.port, routerPort, stateDir });
+  try {
+    await waitFor(`${routerBase(routerPort)}/models`, router);
+    const input = Array.from({ length: 5 }, (_, index) => ({
+      type: "function_call_output", call_id: `capture-${index}`,
+      output: [{ type: "input_image", image_url: `data:image/jpeg;base64,${"A".repeat(400)}${index}` }],
+    }));
+    const result = await fetch(`${routerBase(routerPort)}/responses`, {
+      method: "POST",
+      headers: { Authorization: "Bearer caller", "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "gpt-5.6-sol", input, stream: true }),
+    });
+    assert.equal(result.status, 200);
+    await result.arrayBuffer();
+    assert.equal(attempts.length, 2);
+    assert.equal(attempts[0].length, 5);
+    assert.ok(attempts[1].length <= 2);
+    assert.equal(attempts[1].at(-1).image_url, input.at(-1).output[0].image_url);
+  } finally {
+    await stopChild(router);
+    await closeServer(native.server);
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("default POST policy never replays after the origin consumed and executed the request", async () => {
+  let executions = 0;
+  const native = await mockServer(async (request, response) => {
+    await readBody(request);
+    executions += 1;
+    if (executions === 1) { request.socket.destroy(); return; }
+    response.writeHead(200, { "Content-Type": "application/json" });
+    response.end(JSON.stringify({ object: "response", status: "completed", output: [] }));
+  });
+  const stateDir = stateDirectory();
+  const routerPort = await openPort();
+  const router = startRouter({ nativePort: native.port, routerPort, stateDir });
+  try {
+    await waitFor(`${routerBase(routerPort)}/models`, router);
+    const result = await fetch(`${routerBase(routerPort)}/responses`, {
+      method: "POST",
+      headers: { Authorization: "Bearer synthetic-native-caller", "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "gpt-6.1-sol", stream: true, input: "local synthetic generation" }),
+    });
+    assert.equal(result.status, 502, await result.text());
+    assert.equal(executions, 1, "origin work must not be duplicated by this router request");
+    await waitUntil(() => usageEvents(stateDir).length > 0, "no failed-attempt ledger");
+    const event = usageEvents(stateDir).at(-1);
+
+    assert.equal(event.deliveryPolicy, "at-most-once");
+    assert.equal(event.upstreamAttempts.length, 1);
+    assert.equal(event.upstreamAttempts[0].deliveryState, "possibly_sent");
+    assert.equal(event.upstreamAttempts[0].retryScheduled, false);
+    assert.equal(router.testErrors().includes("native upstream retry "), false);
+  } finally {
+    await stopChild(router);
+    native.server.closeAllConnections();
+    await closeServer(native.server);
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("a terminal native socket failure still records every submitted availability retry", async () => {
+  let executions = 0;
+  const native = await mockServer(async (request) => {
+    await readBody(request);
+    executions += 1;
+    request.socket.destroy();
+  });
+  const stateDir = stateDirectory();
+  const routerPort = await openPort();
+  const router = startRouter({ nativePort: native.port, routerPort, stateDir, deliveryPolicy: "availability", retries: 1 });
+  try {
+    await waitFor(`${routerBase(routerPort)}/models`, router);
+    const result = await fetch(`${routerBase(routerPort)}/responses`, {
+      method: "POST",
+      headers: { Authorization: "Bearer synthetic-native-caller", "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "gpt-6.1-sol", stream: true, input: "local synthetic failed replay" }),
+      signal: AbortSignal.timeout(5_000),
+    });
+    assert.equal(result.status, 502, await result.text());
+    assert.equal(executions, 2, "the opt-in policy must exercise an actual submitted retry before terminal failure");
+    await waitUntil(() => usageEvents(stateDir).length > 0, "no terminal retry ledger");
+    const event = usageEvents(stateDir).at(-1);
+
+    assert.equal(event.deliveryPolicy, "availability");
+    assert.equal(event.retries, 1, "throwing after the final POST must not erase the submitted retry count");
+    assert.deepEqual(event.upstreamAttempts.map((attempt) => attempt.deliveryState), ["possibly_sent", "possibly_sent"]);
+    assert.deepEqual(event.upstreamAttempts.map((attempt) => attempt.retryScheduled), [true, false]);
+  } finally {
+    await stopChild(router);
+    native.server.closeAllConnections();
+    await closeServer(native.server);
+    const resolved = path.resolve(stateDir);
+    assert.ok(resolved.startsWith(`${path.resolve(os.tmpdir())}${path.sep}`) &&
+      path.basename(resolved).startsWith("native-retry-state-"), "cleanup must stay inside its owned temporary fixture");
+    rmSync(resolved, { recursive: true, force: true });
+  }
+});
+
+test("a native generation redirect cannot certify a previously consumed POST as unsent", { timeout: 20_000 }, async (t) => {
+  for (const redirectStatus of [307, 308]) {
+    await t.test(`HTTP ${redirectStatus} followed by a refused connect`, async () => {
+      let executions = 0;
+      const requests = [];
+      const refusedPort = await openPort();
+      const native = await mockServer(async (request, response) => {
+        const body = await readBody(request);
+        if (requests.length < 8) requests.push({ method: request.method, path: request.url,
+          bytes: body.raw.length, bodyHash: createHash("sha256").update(body.raw).digest("hex") });
+        executions += 1;
+        response.writeHead(redirectStatus, { Location: `http://127.0.0.1:${refusedPort}/responses` });
+        response.end();
+      });
+      const stateDir = stateDirectory();
+      const routerPort = await openPort();
+      const router = startRouter({ nativePort: native.port, routerPort, stateDir, retries: 1 });
+      try {
+        await waitFor(`${routerBase(routerPort)}/models`, router);
+        const result = await fetch(`${routerBase(routerPort)}/responses`, {
+          method: "POST",
+          headers: { Authorization: "Bearer synthetic-native-caller", "Content-Type": "application/json" },
+          body: JSON.stringify({ model: "gpt-6.1-sol", stream: true, input: "local synthetic generation redirect" }),
+          redirect: "manual",
+          signal: AbortSignal.timeout(5_000),
+        });
+        assert.ok(result.status >= 400, `a generation redirect must be refused locally: ${result.status}`);
+        await result.text();
+        assert.equal(executions, 1, "failure at a redirected target must not replay a consumed generation POST");
+        await waitUntil(() => usageEvents(stateDir).length > 0, "no rejected-redirect ledger");
+        const event = usageEvents(stateDir).at(-1);
+
+        assert.equal(event.deliveryPolicy, "at-most-once");
+        assert.equal(event.upstreamAttempts.length, 1);
+        assert.notEqual(event.upstreamAttempts[0].deliveryState, "not_sent", "the first origin already consumed the complete POST");
+        assert.equal(event.upstreamAttempts[0].retryScheduled, false);
+      } catch (error) {
+        const detail = `Redirect fixture diagnostic: ${JSON.stringify({ redirectStatus, nativePort: native.port,
+          routerPort, refusedPort, executions, requests, router: router.testErrors() })}`;
+        error.message += `\n${detail}`;
+        if (typeof error.stack === "string") error.stack += `\n${detail}`;
+        throw error;
+      } finally {
+        await stopChild(router);
+        native.server.closeAllConnections();
+        await closeServer(native.server);
+        const resolved = path.resolve(stateDir);
+        assert.ok(resolved.startsWith(`${path.resolve(os.tmpdir())}${path.sep}`) &&
+          path.basename(resolved).startsWith("native-retry-state-"), "cleanup must stay inside its owned temporary fixture");
+        rmSync(resolved, { recursive: true, force: true });
+      }
+    });
+  }
+});
+
+test("POST retries require pre-send evidence unless availability was explicitly selected", async () => {
+  for (const [code, syscall, expectedCalls] of [
+    ["ENOTFOUND", undefined, 2], ["UND_ERR_CONNECT_TIMEOUT", undefined, 2],
+    ["ENOBUFS", "connect", 2], ["ENOBUFS", undefined, 1],
+    ["ECONNRESET", undefined, 1], ["UND_ERR_HEADERS_TIMEOUT", undefined, 1],
+  ]) {
+    let calls = 0;
+    const error = Object.assign(new Error("synthetic transport failure"), { code, syscall });
+    try {
+      await fetchWithRetry("http://synthetic.invalid", { method: "POST", body: "synthetic" }, {
+        deliveryPolicy: "at-most-once", retries: 1, backoffMs: 0,
+        fetchImpl: async () => { if (++calls === 1) throw error; return new Response("ok"); },
+      });
+    } catch (actual) { assert.equal(actual, error); }
+    assert.equal(calls, expectedCalls, `${code}/${syscall}`);
+  }
+  for (const policy of ["at-most-once", "availability"]) {
+    const attempts = [];
+    await fetchWithRetry("http://synthetic.invalid", { method: "POST" }, {
+      deliveryPolicy: policy, retries: 1, backoffMs: 0, onAttempt: (e) => attempts.push(e),
+      fetchImpl: async () => new Response("synthetic edge failure", { status: 503 }),
+    });
+    assert.equal(attempts.length, 1);
+    assert.equal(attempts[0].deliveryState, "response_started");
+    assert.equal(attempts[0].retryScheduled, false);
+  }
+});
+
+// Availability permits ambiguous transport retries, while an HTTP response
+// remains the original result in both policies.
+test("availability mode relays a native HTTP failure with its original readable body", async () => {
   const attempts = [];
   const native = await mockServer(async (request, response) => {
     attempts.push(await readBody(request));
@@ -237,29 +411,20 @@ test("a native 503 that outlives the retry bound is relayed unchanged", async ()
   });
   const stateDir = stateDirectory();
   const routerPort = await openPort();
-  const router = startRouter({ nativePort: native.port, routerPort, stateDir });
-
+  const router = startRouter({ nativePort: native.port, routerPort, stateDir, deliveryPolicy: "availability" });
   try {
     await waitFor(`${routerBase(routerPort)}/models`, router);
     const result = await fetch(`${routerBase(routerPort)}/responses`, {
-      method: "POST",
-      headers: { Authorization: "Bearer caller", "Content-Type": "application/json" },
-      body: JSON.stringify({ model: "gpt-5.6-sol", input: "native turn" }),
+      method: "POST", headers: { Authorization: "Bearer caller", "Content-Type": "application/json" },
+      body: JSON.stringify(largeNativeTurn()),
     });
-
     assert.equal(result.status, 503);
     assert.equal(await result.text(), EDGE_503_BODY);
     assert.equal(result.headers.get("x-edge"), "envoy");
-    // One first attempt plus the two the bound allows, and no more.
-    assert.equal(attempts.length, 3);
-
-    await waitUntil(
-      () => usageEvents(stateDir).length > 0,
-      "no usage event was recorded",
-    );
-    const event = usageEvents(stateDir).at(-1);
-    assert.equal(event.status, 503);
-    assert.equal(event.retries, 2);
+    assert.equal(attempts.length, 1);
+    assert.doesNotMatch(router.testErrors(), /native upstream retry /);
+    await waitUntil(() => usageEvents(stateDir).length > 0, "no usage event was recorded");
+    assert.equal(usageEvents(stateDir).at(-1).retries, undefined);
   } finally {
     await stopChild(router);
     await closeServer(native.server);
@@ -303,7 +468,7 @@ test("an upstream failure after headers is never retried", async () => {
     // The decisive assertion: the caller received the partial stream exactly
     // once. A retry here would have duplicated it.
     assert.equal(body.match(/event: response\.created/g)?.length, 1, body);
-    assert.match(body, /event: error/);
+    assert.match(body, /event: response.failed/);
   } finally {
     await stopChild(router);
     await closeServer(native.server);
@@ -379,8 +544,7 @@ test("a caller that disconnects mid-backoff stops the retries", async () => {
     for await (const _chunk of request) {
       // Drain.
     }
-    response.writeHead(503, { "Content-Type": "text/plain" });
-    response.end(EDGE_503_BODY);
+    request.socket.destroy();
     sawFirst();
   });
   const stateDir = stateDirectory();
@@ -391,6 +555,7 @@ test("a caller that disconnects mid-backoff stops the retries", async () => {
     routerPort,
     stateDir,
     backoffMs: 1_500,
+    deliveryPolicy: "availability",
   });
 
   try {
@@ -469,10 +634,80 @@ test("a connect failure is retried and an abort never is", async () => {
   assert.equal(abortCalls, 1);
 });
 
+// The 2026-09-21 regression, as a test. A connect attempt now costs the
+// configured bound (3s by default), not undici's 10s default, so the loop can
+// afford to retry the failures its own retryable set names. Before the bound
+// existed the first attempt alone outran the budget, which is why 454 connect
+// timeouts across two machines produced zero connect retries and 502s.
+test("a bounded connect timeout is affordable for every retry", async () => {
+  const connectTimeout = () => {
+    const error = new TypeError("fetch failed");
+    error.cause = Object.assign(new Error("Connect Timeout Error"), {
+      code: "UND_ERR_CONNECT_TIMEOUT",
+    });
+    return error;
+  };
+  let calls = 0;
+  let clock = 0;
+  const result = await fetchWithRetry(
+    "http://upstream.invalid/responses",
+    {},
+    {
+      // Defaults on purpose: this is the production bound and backoff, so the
+      // test fails if either default stops fitting the other.
+      now: () => clock,
+      sleepImpl: async (delayMs) => {
+        clock += delayMs;
+      },
+      fetchImpl: async () => {
+        calls += 1;
+        clock += connectTimeoutMs();
+        if (calls < 3) throw connectTimeout();
+        return new Response("ok", { status: 200 });
+      },
+    },
+  );
+  assert.equal(calls, 3);
+  assert.equal(result.retries, 2);
+  assert.equal(result.response.status, 200);
+});
+
+// The same loop must still relay a connect failure it cannot afford: ten
+// seconds per attempt is the undici default this incident was made of, and
+// replaying it three times would turn one slow failure into a hang.
+test("a connect timeout that outlives the budget is relayed", async () => {
+  const connectTimeout = () => {
+    const error = new TypeError("fetch failed");
+    error.cause = Object.assign(new Error("Connect Timeout Error"), {
+      code: "UND_ERR_CONNECT_TIMEOUT",
+    });
+    return error;
+  };
+  let calls = 0;
+  let clock = 0;
+  await assert.rejects(
+    fetchWithRetry(
+      "http://upstream.invalid/responses",
+      {},
+      {
+        backoffMs: 0,
+        now: () => clock,
+        fetchImpl: async () => {
+          calls += 1;
+          clock += 10_000;
+          throw connectTimeout();
+        },
+      },
+    ),
+    (error) => error?.cause?.code === "UND_ERR_CONNECT_TIMEOUT",
+  );
+  assert.equal(calls, 1);
+});
+
 // #171: a Windows machine under loopback churn failed native connects with
 // codes outside the original set while the same origin answered other
-// requests in the same window. Each of these fails before a connection
-// exists, so a retry can never re-execute work.
+// requests in the same window. Safe GET retries preserve this recovery;
+// generation POST additionally requires evidence of a pre-connect failure.
 test("pre-connection failures added after #171 are retried", async () => {
   for (const code of ["ENOTFOUND", "EADDRNOTAVAIL", "ENOBUFS"]) {
     let calls = 0;
@@ -700,5 +935,69 @@ test("a native client close before a terminal response still meters zero", async
     await stopChild(router);
     await closeServer(native.server);
     rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+
+test("a routed terminal stays successful when the WebSocket edge closes its completed HTTP turn", async (t) => {
+  for (const repair of [false, true]) {
+    await t.test(repair ? "after one empty repair" : "first attempt", async () => {
+      let attempts = 0;
+      const text = { id: "msg-routed-terminal", type: "message", role: "assistant", content: [{ type: "output_text", text: "completed result" }] };
+      const gateway = await mockServer(async (request, response) => {
+        if (request.method === "GET") return response.writeHead(200, { "Content-Type": "application/json" }).end('{"ok":true}');
+        await readBody(request);
+        attempts += 1;
+        response.writeHead(200, { "Content-Type": "text/event-stream" });
+        if (repair && attempts === 1) {
+          response.end(`event: response.completed\ndata: ${JSON.stringify({ type: "response.completed", response: {
+            id: "resp-empty-before-terminal", status: "completed", output: [], usage: { input_tokens: 17, output_tokens: 2 },
+          } })}\n\n`);
+          return;
+        }
+        for (const event of [
+          { type: "response.created", response: { id: "resp-routed-terminal" } },
+          { type: "response.output_item.added", output_index: 0, item: { ...text, content: [] } },
+          { type: "response.content_part.added", output_index: 0, item_id: text.id, content_index: 0, part: { type: "output_text", text: "" } },
+          { type: "response.output_text.delta", output_index: 0, item_id: text.id, content_index: 0, delta: "completed result" },
+          { type: "response.output_text.done", output_index: 0, item_id: text.id, content_index: 0, text: "completed result" },
+          { type: "response.content_part.done", output_index: 0, item_id: text.id, content_index: 0, part: text.content[0] },
+          { type: "response.output_item.done", output_index: 0, item: text },
+          { type: "response.completed", response: { id: "resp-routed-terminal", status: "completed", output: [text], usage: { input_tokens: 40, output_tokens: 4 } } },
+        ]) response.write(`data: ${JSON.stringify(event)}\n\n`);
+      });
+      const stateDir = stateDirectory();
+      writeFileSync(path.join(stateDir, "zai-api-key.secret"), "synthetic-zai-key\n", { mode: 0o600 });
+      const port = await openPort();
+      const base = `http://127.0.0.1:${gateway.port}`;
+      const router = run({
+        CODEX_ROUTER_PORT: String(port), MODEL_ROUTER_STATE_DIR: stateDir, CODEX_ROUTER_STATE_DIR: stateDir,
+        CODEX_HOME: path.join(stateDir, "codex"), CODEX_ROUTER_NO_DISCOVERY: "0",
+        CODEX_ROUTER_GATEWAY_BASE_URL: `${base}/v1`, CODEX_ROUTER_API_BASE_URL: `${base}/v1`,
+        CODEX_ROUTER_OAUTH_HEALTH_URL: `${base}/health`, CODEX_ROUTER_API_HEALTH_URL: `${base}/health`,
+        CODEX_ROUTER_GATEWAY_HEALTH_URL: `${base}/health`, CODEX_ROUTER_GROK_OAUTH_HEALTH_URL: `${base}/health`,
+      });
+      try {
+        await waitFor(`${routerBase(port)}/models`, router);
+        const received = await cancelNativeTurnAfterMarker(port,
+          { model: "zai-api/glm-5.3", input: "synthetic task", stream: true }, '"type":"response.completed"');
+        assert.match(received, /completed result/);
+        await waitUntil(() => usageEvents(stateDir).length > 0, "no routed usage row");
+        const event = usageEvents(stateDir).at(-1);
+        assert.equal(event.status, 200);
+        assert.equal(event.generationOutcome, "completed");
+        assert.equal(event.provider, "zai-api");
+        assert.equal(event.model, "zai-api/glm-5.3");
+        assert.equal(event.inputTokens, repair ? 57 : 40);
+        assert.equal(event.outputTokens, repair ? 6 : 4);
+        assert.equal(attempts, repair ? 2 : 1);
+        assert.equal(usageEvents(stateDir).length, 1, "the completed turn is recorded only once");
+        assert.equal(event.emptyCompletionRetried, repair ? true : undefined);
+      } finally {
+        await stopChild(router);
+        await closeServer(gateway.server);
+        rmSync(stateDir, { recursive: true, force: true });
+      }
+    });
   }
 });

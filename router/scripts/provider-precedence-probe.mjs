@@ -44,7 +44,7 @@ if (!CODEX_BIN) {
   process.exit(1);
 }
 const EXTERNAL_MODEL = "clinepass/kimi-k3";
-const NATIVE_MODEL = process.env.CODEX_ROUTER_NATIVE_PROBE_MODEL || "gpt-6-sol";
+const NATIVE_MODEL = process.env.CODEX_ROUTER_NATIVE_PROBE_MODEL || "gpt-5.6-sol";
 const EXTERNAL_MARKER = `ROUTER_CANONICAL_${Date.now()}`;
 const NATIVE_MARKER = `ROUTER_NATIVE_${Date.now()}`;
 const temporaryState = mkdtempSync(path.join(os.tmpdir(), "codex-router-precedence-"));

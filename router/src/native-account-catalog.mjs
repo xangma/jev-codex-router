@@ -3,11 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 
 import { Agent, EnvHttpProxyAgent, fetch as undiciFetch } from "undici";
 
-import {
-  nativeAccountCatalogHeaders,
-  nativeSessionAccessAllowed,
-  nativeSessionSharingEnabled,
-} from "./codex-native-session.mjs";
+import { nativeAccountCatalogHeaders } from "./codex-native-session.mjs";
 import { codexVersion } from "./codex-binary.mjs";
 import { secretEqual } from "./caller-auth.mjs";
 import { withCatalogPublicationLock } from "./catalog-publication-lock.mjs";
@@ -46,13 +42,14 @@ function safeEtag(value) {
 }
 
 function sameAccountSession(before, after) {
-  if (!after?.authorization) return false;
+  if (!before?.authorization || !after?.authorization
+    || !secretEqual(before.authorization, after.authorization)) return false;
   const beforeAccount = before?.["chatgpt-account-id"];
   const afterAccount = after?.["chatgpt-account-id"];
   if (beforeAccount || afterAccount) {
     return Boolean(beforeAccount && beforeAccount === afterAccount);
   }
-  return secretEqual(before.authorization, after.authorization);
+  return true;
 }
 
 export function readModelsCache(cachePath = MODELS_CACHE_PATH) {
@@ -253,6 +250,7 @@ async function refreshNativeAccountCatalogUnlocked({
     const responseEtag = safeEtag(response.headers.get("etag"));
     if (
       safeCurrent
+      && current.catalog.client_version === clientVersion
       && fingerprint === current.fingerprint
       && (!responseEtag || responseEtag === etag)
     ) {
@@ -283,18 +281,16 @@ async function refreshNativeAccountCatalogUnlocked({
 
 export async function refreshNativeAccountCatalog({
   discoveryOff = discoveryDisabled,
-  sharingEnabled = nativeSessionSharingEnabled,
   lock = withCatalogPublicationLock,
   lockOptions,
   ...options
 } = {}) {
   // This guard precedes the lock, cache read, auth read, Codex spawn, and
-  // network request. Only explicit native consent opens Codex account data
-  // while all other credential discovery remains disabled.
-  const allowed = () => nativeSessionAccessAllowed({ discoveryOff, sharingEnabled });
-  if (!allowed()) return { status: "disabled" };
+  // network request. --no-discovery promises that all account-derived
+  // artifacts stay untouched, including models_cache.json.
+  if (discoveryOff()) return { status: "disabled" };
   return lock(
-    () => !allowed()
+    () => discoveryOff()
       ? { status: "disabled" }
       : refreshNativeAccountCatalogUnlocked(options),
     lockOptions,

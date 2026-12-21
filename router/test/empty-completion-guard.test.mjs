@@ -8,7 +8,40 @@ import {
   EmptyCompletionGuard,
   EmptyCompletionPreludeLimitError,
   EmptyCompletionTerminalGuard,
+  preludeBudgetMs,
 } from "../src/empty-completion-guard.mjs";
+
+// The pre-content budget has to cover the prefill, and the prefill scales with
+// the prompt: a 577k-token request legitimately spends 70-130s before the first
+// content byte (measured 2026-09-21), and a flat budget read that as an empty
+// completion and answered the client with an explicit 502.
+test("the pre-content budget scales with the request size", () => {
+  const base = 30_000;
+  assert.equal(preludeBudgetMs({ baseMs: base, requestBytes: 0 }), base);
+
+  // ~1k tokens of request bytes buys one increment.
+  assert.equal(preludeBudgetMs({ baseMs: base, requestBytes: 4_000 }), base + 150);
+
+  const huge = preludeBudgetMs({ baseMs: base, requestBytes: 4 * 577_000 });
+  assert.equal(huge, base + 577 * 150);
+  assert.ok(huge > 100_000, "a 577k-token prefill needs minutes, not the flat budget");
+
+  // The allowance only grows, and the ceiling holds unless the operator's base
+  // is already above it.
+  assert.equal(
+    preludeBudgetMs({ baseMs: base, requestBytes: 4 * 10_000_000, maxMs: 600_000 }),
+    600_000,
+  );
+  assert.equal(
+    preludeBudgetMs({ baseMs: 700_000, requestBytes: 4 * 10_000_000, maxMs: 600_000 }),
+    700_000,
+  );
+
+  // A missing or nonsense size must never shrink the budget.
+  assert.equal(preludeBudgetMs({ baseMs: base }), base);
+  assert.equal(preludeBudgetMs({ baseMs: base, requestBytes: -5 }), base);
+  assert.equal(preludeBudgetMs({ baseMs: base, requestBytes: Number.NaN }), base);
+});
 
 async function runGuard(
   input,
@@ -917,4 +950,74 @@ test("a terminal event whose data fails to parse is indeterminate, not empty", a
   assert.equal(guard.isEmpty(), false);
   assert.equal(guard.hasContent(), false);
   assert.equal(Buffer.concat(chunks).toString("utf8"), input);
+});
+
+
+for (const phase of ["added", "done", "completed-only"]) {
+  test(`client tool discovery is actionable at ${phase} and keeps its terminal`, async () => {
+    const item = { type: "tool_search_call", id: "ts_1", call_id: "call_search", execution: "client",
+      arguments: { query: "app projects" }, status: "completed" };
+    const events = [
+      ...(phase === "completed-only" ? [] : [{ type: `response.output_item.${phase}`, output_index: 0, item }]),
+      { type: "response.completed", response: { id: "r_search", status: "completed", output: [item] } },
+    ];
+    const body = events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join("");
+    const guard = new EmptyCompletionGuard("text/event-stream");
+    const chunks = [];
+    await pipeline(Readable.from(Array.from(body, char => Buffer.from(char))), guard,
+      new EmptyCompletionTerminalGuard(guard, "text/event-stream"),
+      new Writable({ write(chunk, _encoding, callback) { chunks.push(Buffer.from(chunk)); callback(); } }));
+    assert.equal(guard.isEmpty(), false);
+    assert.equal(guard.hasContent(), true);
+    assert.equal(Buffer.concat(chunks).toString("utf8"), body);
+  });
+}
+
+test("a search result alone is not an assistant action", async () => {
+  const input = `event: response.completed\ndata: ${JSON.stringify({ type: "response.completed",
+    response: { status: "completed", output: [{ type: "tool_search_output", call_id: "call_search", tools: [] }] },
+  })}\n\n`;
+  assert.equal((await runGuard(input)).empty, true);
+});
+
+// Every verdict uses the same effective event name. Fragmented data-only and
+// generic message frames must not bypass the downstream terminal hold.
+for (const prefix of ["", "event: message\n", "event: response.completed\n"]) {
+  test(`empty completion semantics are independent of the SSE event field (${prefix || "data-only"})`, async () => {
+    for (const reasoning of [false, true]) {
+      const prelude = reasoning
+        ? 'data: {"type":"response.reasoning_text.delta","delta":"thinking"}\n\n'
+        : 'data: {"type":"response.created","response":{"id":"empty"}}\n\n';
+      const terminal = prefix + 'data: {"type":"response.completed","response":{"output":[]}}';
+      for (const ending of ["", "\n\n", "\r\n\r\n"]) {
+        const input = Buffer.from(prelude + terminal + ending);
+        const guard = new EmptyCompletionGuard("text/event-stream");
+        const chunks = [];
+        await pipeline(
+          Readable.from(Array.from({ length: Math.ceil(input.length / 3) }, (_, i) => input.subarray(i * 3, i * 3 + 3))),
+          guard,
+          new EmptyCompletionTerminalGuard(guard, "text/event-stream"),
+          new Writable({ write(chunk, _encoding, done) { chunks.push(Buffer.from(chunk)); done(); } }),
+        );
+        assert.equal(guard.isEmpty(), true);
+        assert.equal(guard.suppressedPrologue(), !reasoning);
+        assert.equal(Buffer.concat(chunks).toString(), reasoning ? prelude : "");
+      }
+    }
+  });
+}
+
+test("generic message frames preserve content, explicit failures and malformed uncertainty", async () => {
+  for (const data of [
+    '{"type":"response.completed","response":{"output":[{"type":"message","content":[{"type":"output_text","text":"answer"}]}]}}',
+    '{"type":"response.failed","response":{"status":"failed"}}',
+    '{"type":"response.incomplete","response":{"status":"incomplete"}}',
+    '{"type":"response.completed",broken}',
+  ]) {
+    const input = `event: message\ndata: ${data}\n\n`;
+    const result = await runGuard(input, { chunkSize: 3 });
+    assert.equal(result.empty, false);
+    assert.equal(result.suppressed, false);
+    assert.equal(result.body, input);
+  }
 });

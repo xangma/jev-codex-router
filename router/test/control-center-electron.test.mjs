@@ -55,14 +55,67 @@ import {
   NAVIGATION_SOURCE_ARGUMENT,
 } from "../apps/control-center/electron/navigation.mjs";
 
-import { LANGUAGE_OPTIONS } from "../apps/control-center/src/i18n.ts";
+import { LANGUAGE_OPTIONS, messageCatalogs } from "../apps/control-center/src/i18n.ts";
 
-test("ChatGPT browser login reports a terminal retry after child close without auth", async () => {
+test("harness detection does not launch version commands for installed clients", async () => {
+  const source = await readFile(new URL("../apps/control-center/electron/ipc.mjs", import.meta.url), "utf8");
+  const start = source.indexOf("export function getHarnessSnapshot()");
+  const end = source.indexOf("\nfunction shellQuote(", start);
+  assert.ok(start >= 0 && end > start);
+  let versionCommands = 0;
+  const snapshot = vm.runInNewContext(
+    `${source.slice(start, end).replace(/^export /, "")}\ngetHarnessSnapshot();`,
+    {
+      path: path.posix,
+      os: { homedir: () => "/fixture" },
+      process: { env: {}, platform: "darwin" },
+      executablePath: (name) => `/fixture/bin/${name}`,
+      executableVersion: () => { versionCommands += 1; return "1.0"; },
+      openclawDesktopPath: () => undefined,
+      cursorDesktopPath: () => undefined,
+      codexDesktopPath: () => undefined,
+      routerStateDirectory: () => "/fixture/state",
+      readBounded: () => "",
+      readJsonObject: () => undefined,
+      existsSync: () => false,
+      terminalAvailable: () => true,
+      OPENCLAW_DOCS: "", CODEX_DOCS: "", DSH_DOCS: "",
+      CLAUDE_CODE_DOCS: "", GEMINI_CLI_DOCS: "", CURSOR_DOCS: "",
+      ROUTED_HARNESS_ROWS: Array.from({ length: 5 }, (_, index) => ({
+        id: `client-${index}`, executables: [`client-${index}`], marker: "marker",
+      })),
+    },
+  );
+  assert.equal(snapshot.harnesses.length, 11);
+  assert.ok(snapshot.harnesses.every((harness) => harness.cliInstalled));
+  assert.equal(versionCommands, 0);
+});
+
+test("desktop executable lookup preserves dispatcher names and the core Codex choice", async () => {
+  const source = await readFile(new URL("../apps/control-center/electron/ipc.mjs", import.meta.url), "utf8");
+  const start = source.indexOf("function executablePath(name)");
+  const end = source.indexOf("\nfunction codexDesktopPath", start);
+  assert.ok(start >= 0 && end > start);
+  const resolve = vm.runInNewContext(`${source.slice(start, end)}\nexecutablePath`, {
+    path: path.posix, process: { platform: "linux", env: { PATH: "/fixture/bin" } },
+    os: { homedir: () => "/fixture/home" }, fsConstants: { X_OK: 1 },
+    accessSync() {}, statSync: () => ({ isFile: () => true }),
+    realpathSync: () => "/fixture/volta-shim",
+    findCodexBinary: () => "/fixture/desktop-bundle/codex",
+  });
+  assert.equal(resolve("node"), "/fixture/bin/node");
+  assert.equal(resolve("codex"), "/fixture/desktop-bundle/codex");
+  const packaged = "file:///app/Resources/app.asar/electron/ipc.mjs";
+  assert.equal(new URL("../../router-src/codex-binary.mjs", packaged).pathname,
+    "/app/Resources/router-src/codex-binary.mjs");
+});
+
+test("ChatGPT browser login reports a terminal retry after child close without auth", { timeout: 10_000 }, async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "router-browser-login-"));
   const windows = process.platform === "win32";
   const executable = path.join(directory, windows ? "codex-test.cmd" : "codex-test");
   const openedUrls = [];
-  let exited = false;
+  const finished = Promise.withResolvers();
   const accountId = "acct_example_123456";
   const attempts = new Map([[accountId, { status: "pending", deadlineAt: Date.now() + 60_000 }]]);
   try {
@@ -77,14 +130,13 @@ test("ChatGPT browser login reports a terminal retry after child close without a
       environment: { PATH: windows ? process.env.PATH || "" : "/usr/bin:/bin:/usr/sbin:/sbin" },
       openExternal: async (url) => { openedUrls.push(url); },
       onExit: (outcome) => {
-        exited = true;
         attempts.set(accountId, { ...attempts.get(accountId), ...outcome, status: "finished" });
+        finished.resolve();
       },
     });
     assert.deepEqual(result, { opened: true, surface: "browser" });
     assert.deepEqual(openedUrls, ["https://auth.openai.com/oauth/authorize?state=test"]);
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    assert.equal(exited, true);
+    await finished.promise;
     const projected = projectChatGPTSubscriptionLoginAttempts({
       accounts: { [accountId]: { subscription: { usable: false } } },
     }, attempts);
@@ -95,6 +147,79 @@ test("ChatGPT browser login reports a terminal retry after child close without a
     });
   } finally {
     await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("failed ChatGPT handoff releases the queue while its writer finalizes once", { timeout: 2_000 }, async () => {
+  const source = await readFile(new URL("../apps/control-center/electron/ipc.mjs", import.meta.url), "utf8");
+  const start = source.indexOf("export function registerIpcHandlers(");
+  assert.ok(start >= 0);
+  for (const scenario of ["handoff-failure", "success", "finalize-failure", "before-spawn"]) {
+    const handlers = new Map();
+    let finalized = 0;
+    let cleared = 0;
+    let releaseFinalization;
+    const finalization = new Promise((resolve) => { releaseFinalization = resolve; });
+    const noop = () => {};
+    const register = vm.runInNewContext(
+      `${source.slice(start).replace(/^export /, "")}\nregisterIpcHandlers;`,
+      {
+        process: { pid: 1234, env: {} }, path: path.win32, Buffer, Error, URL,
+        os: { homedir: () => "C:/fixture" }, randomUUID: () => "operation",
+        cleanText: String, stringValue: String, CHATGPT_ACCOUNT_ID: /^acct_fixture$/,
+        CHATGPT_LOGIN_COMPLETION_TIMEOUT_MS: 600_000, CATALOG_MUTATION_TIMEOUT_MS: 1_320_000,
+        assertMutationCompatibility: noop, executablePath: () => "C:/fixture/codex.exe",
+        discoverSourceRoot: () => "C:/fixture/router",
+        createChatGPTLoginLease: () => ({ token: "fixture" }),
+        attachChatGPTLoginLease: (_id, lease) => lease,
+        chatGPTLoginAuthChanged: () => false,
+        clearChatGPTLoginLease: () => { cleared += 1; },
+        runJson: async (args) => {
+          if (args[1] === "status") return { accounts: { acct_fixture: { state: "active", subscription: { usable: false } } } };
+          if (args[1] === "home") return { home: "C:/fixture/pool/acct_fixture" };
+          assert.equal(args[1], "login-finalize");
+          finalized += 1;
+          await finalization;
+          if (scenario === "finalize-failure") throw new Error("finalizer failed");
+          return { loginFinalizationPending: false };
+        },
+        openBrowserCommand: (_executable, _args, _cwd, options) => {
+          if (scenario === "before-spawn") throw new Error("before-spawn");
+          options.onSpawn({ pid: 2345 });
+          queueMicrotask(() => options.onExit({ code: scenario === "success" ? 0 : 1 }));
+          return scenario === "handoff-failure" ? Promise.reject(new Error("handoff-failure")) : Promise.resolve({ opened: true });
+        },
+        readInstalledControlHealth: noop, cursorConnectorInstallSpec: noop,
+        runCursorConnectorCommand: noop, discoverInstalledCursorTunnelHostname: noop,
+        readRunningCursorProcesses: noop, runControlJson: noop, getHarnessSnapshot: noop,
+        cursorDesktopPath: noop, openclawDesktopPath: noop,
+        projectChatGPTSubscriptionLoginAttempts,
+      },
+    );
+    const lifecycle = register({
+      ipcMain: { handle: (name, callback) => handlers.set(name, callback) },
+      BrowserWindow: { getAllWindows: () => [] }, shell: { openExternal: async () => {} },
+    });
+    const login = handlers.get("router-control:loginChatGptSubscriptionAccount")({}, { accountId: "acct_fixture" });
+    if (scenario === "success" || scenario === "finalize-failure") assert.equal((await login).opened, true);
+    else await assert.rejects(login, new RegExp(scenario));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(finalized, scenario === "before-spawn" ? 0 : 1);
+    assert.equal(cleared, scenario === "before-spawn" ? 1 : 0);
+    assert.equal(lifecycle.hasActiveMutations(), scenario !== "before-spawn");
+    let drained = false;
+    const idle = lifecycle.whenMutationsIdle().then(() => { drained = true; });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(drained, scenario === "before-spawn");
+    releaseFinalization();
+    await idle;
+    assert.equal(lifecycle.hasActiveMutations(), false);
+    if (scenario === "finalize-failure") {
+      const pool = await handlers.get("router-control:getChatGptAccountPool")({});
+      assert.equal(pool.loginAttempts.acct_fixture.status, "failed");
+      assert.equal(pool.loginAttempts.acct_fixture.error, "finalizer failed");
+    }
+    await handlers.get("router-control:openExternal")({}, { url: "https://example.com" });
   }
 });
 
@@ -186,13 +311,7 @@ test("browser opener settlement survives the Codex child exiting first", async (
         },
       });
       await openerCalled;
-      await Promise.race([
-        childExited,
-        new Promise((_, reject) => setTimeout(
-          () => reject(new Error("Codex child exit notification remained pending")),
-          700,
-        )),
-      ]);
+      await childExited;
       settleOpener();
       const bounded = Promise.race([
         opened,
@@ -272,7 +391,7 @@ test("a rejected browser handoff terminates the detached Codex login", async () 
   }
 });
 
-test("Control Center navigation accepts only one fixed widget destination", () => {
+test("Control Center navigation accepts only one fixed destination", () => {
   assert.deepEqual(controlCenterDestination(["electron", ".", NAVIGATION_ARGUMENT, "usage"]), {
     destination: "usage",
     sourceId: undefined,
@@ -287,7 +406,12 @@ test("Control Center navigation accepts only one fixed widget destination", () =
     ]),
     { destination: "usage", sourceId: "deepseek" },
   );
-  assert.equal(controlCenterDestination(["electron", ".", NAVIGATION_ARGUMENT, "settings"]), undefined);
+  // The tray's Settings item; its widget-facing URL parser still refuses it.
+  assert.deepEqual(controlCenterDestination(["electron", ".", NAVIGATION_ARGUMENT, "settings"]), {
+    destination: "settings",
+    sourceId: undefined,
+  });
+  assert.equal(controlCenterDestination(["electron", ".", NAVIGATION_ARGUMENT, "models"]), undefined);
   assert.equal(controlCenterDestination(["electron", ".", NAVIGATION_ARGUMENT]), undefined);
   assert.equal(controlCenterDestination([
     "electron", ".", NAVIGATION_ARGUMENT, "usage", NAVIGATION_SOURCE_ARGUMENT, "deep_seek",
@@ -304,11 +428,15 @@ test("Control Center navigation URLs are exact and source bounded", () => {
   assert.deepEqual(controlCenterNavigationURL(
     "codex-router://control-center/usage",
   ), { destination: "usage", sourceId: undefined });
+  assert.deepEqual(controlCenterNavigationURL(
+    "codex-router://control-center/settings",
+  ), { destination: "settings", sourceId: undefined });
   for (const value of [
     "https://control-center/usage",
     "codex-router://other/usage",
     "codex-router://control-center//usage",
-    "codex-router://control-center/settings",
+    "codex-router://control-center/models",
+    "codex-router://control-center/settings/",
     "codex-router://control-center/usage?source=deep_seek",
     "codex-router://control-center/usage?source=openai&source=deepseek",
     "codex-router://control-center/usage?next=settings",
@@ -643,22 +771,54 @@ test("Linux tray-only mode trusts only a positively registered StatusNotifier ho
 
 // The fixture records its descendant as soon as it is spawned, but the whole
 // command can be terminated before that write lands on a busy machine. Wait
-// briefly and say what happened: reading the file directly reported a bare
+// for a complete positive PID and say what happened: file existence can race
+// the write, and treating an empty file as ready passes NaN to process.kill.
+// Reading the file directly also reported a bare
 // ENOENT that read as a missing temp directory rather than a descendant that
 // never started.
 async function readPidFile(pidFile, timeoutMs = 10_000) {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
-    try { return await readFile(pidFile, "utf8"); }
+    try {
+      const value = (await readFile(pidFile, "utf8")).trim();
+      if (/^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value))) return value;
+    }
     catch (error) {
       if (error?.code !== "ENOENT") throw error;
-      if (Date.now() >= deadline) {
-        assert.fail(`the command fixture never recorded a descendant pid in ${pidFile}`);
-      }
-      await new Promise((resolve) => setTimeout(resolve, 25));
     }
+    if (Date.now() >= deadline) {
+      assert.fail(`the command fixture never recorded a valid descendant pid in ${pidFile}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
   }
 }
+
+test("command fixture PID readiness waits past an empty or malformed publication", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "command-pid-publication-"));
+  const pidFile = path.join(root, "descendant.pid");
+  try {
+    for (const initial of ["", "NaN", "123suffix", "0"]) {
+      await writeFile(pidFile, initial);
+      const reading = readPidFile(pidFile);
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      await writeFile(pidFile, String(process.pid));
+      assert.equal(await reading, String(process.pid));
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("command fixture PID readiness rejects a file that never becomes valid", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "command-pid-deadline-"));
+  const pidFile = path.join(root, "descendant.pid");
+  try {
+    await writeFile(pidFile, "");
+    await assert.rejects(readPidFile(pidFile, 50), /never recorded a valid descendant pid/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 async function waitForProcessExit(pid, timeoutMs = 4_000) {
   const deadline = Date.now() + timeoutMs;
@@ -681,21 +841,24 @@ async function makeProcessTreeControlRoot() {
     path.join(root, "src", "control.mjs"),
     [
       'import { spawn } from "node:child_process";',
-      'import { writeFileSync } from "node:fs";',
+      'import { renameSync, writeFileSync } from "node:fs";',
       'const [pidFile, mode] = process.argv.slice(2);',
       'const marker = `${pidFile}.survived`;',
       'const worker = `const { writeFileSync } = require("node:fs"); process.on("SIGTERM", () => {}); process.on("SIGINT", () => {}); setTimeout(() => writeFileSync(${JSON.stringify(marker)}, "unsafe"), 900); process.send?.("ready"); process.disconnect?.(); setInterval(() => {}, 1000)`;',
       // Hold the command's stdout/stderr pipes open after its leader exits, so
       // the runner has to act on `exit` rather than waiting forever for `close`.
       'const descendant = spawn(process.execPath, ["-e", worker], { stdio: ["ignore", "inherit", "inherit", "ipc"] });',
+      // Publish a complete value atomically; the owner may signal immediately
+      // after observing readiness and must never see a partial decimal PID.
+      'const recordPid = () => { writeFileSync(`${pidFile}.pending`, String(descendant.pid)); renameSync(`${pidFile}.pending`, pidFile); };',
       // The timeout mode is killed on a deadline, so record the descendant as
       // soon as it has a pid. Waiting for its IPC "ready" first put a second
       // Node startup inside that deadline, and a loaded runner spent it: the
       // tree was terminated correctly and the test then read no pid file at
       // all. The other modes still report after the handshake.
-      'if (mode === "timeout") writeFileSync(pidFile, String(descendant.pid));',
+      'if (mode === "timeout") recordPid();',
       'descendant.once("message", () => {',
-      '  if (mode !== "timeout") writeFileSync(pidFile, String(descendant.pid));',
+      '  if (mode !== "timeout") recordPid();',
       '  if (mode === "success") process.exit(0);',
       '  if (mode === "failure") process.exit(7);',
       '  if (mode === "overflow") process.stdout.write("x".repeat(4096));',
@@ -1129,6 +1292,16 @@ test("electron boundary does not enable node integration or shell argv", async (
   assert.match(main, /setApplicationMenu\(null\)/);
   assert.match(main, /icon:\s*appIconPath\(\)/);
   assert.match(main, /app\.dock\?\.setIcon\(appIconPath\(\)\)/);
+  // The macOS status item is a monochrome template glyph, not the app tile (#829).
+  assert.match(main, /function trayIconImage\(\)[\s\S]{0,200}process\.platform !== "darwin"[\s\S]{0,400}"trayTemplate\.png"[\s\S]{0,300}setTemplateImage\(true\)/);
+  assert.match(main, /function createTray\(\)[\s\S]{0,200}const image = trayIconImage\(\)/);
+  assert.doesNotMatch(main, /new Tray\(nativeImage\.createFromPath\(appIconPath\(\)\)\)/);
+  for (const [asset, size] of [["trayTemplate.png", 18], ["trayTemplate@2x.png", 36]]) {
+    const png = await readFile(new URL(`../apps/control-center/assets/${asset}`, import.meta.url));
+    assert.equal(png.readUInt32BE(16), size, `${asset} width`);
+    assert.equal(png.readUInt32BE(20), size, `${asset} height`);
+    assert.equal(png[25], 6, `${asset} keeps its alpha channel`);
+  }
   assert.match(main, /function showDockForVisibleWindow\(\)[\s\S]*app\.dock\.setIcon\(appIconPath\(\)\)[\s\S]*app\.dock\.show\(\)/);
   assert.match(main, /function hideDockForHiddenWindow\(\)[\s\S]*app\.dock\.hide\(\)/);
   assert.match(main, /function revealWindow\(\)[\s\S]{0,700}showDockForVisibleWindow\(\)[\s\S]{0,120}mainWindow\.show\(\)/);
@@ -1157,7 +1330,11 @@ test("electron boundary does not enable node integration or shell argv", async (
   assert.match(main, /else openRequests\.requestOpen\(\)/);
   assert.match(main, /new Tray\(/);
   assert.match(main, /createdTray\.on\("click", showWindow\)/);
-  assert.match(main, /Open Control Center/);
+  const { interfaceMenuTemplates } = await import("../apps/control-center/electron/interface-menu.mjs");
+  const openControlCenter = () => {};
+  const menu = interfaceMenuTemplates("en", { showWindow: openControlCenter, quit() {} });
+  assert.equal(menu.tray[0].label, "Open Control Center");
+  assert.equal(menu.tray[0].click, openControlCenter);
   assert.match(main, /CODEX_ROUTER_EMBEDDED_CONTROL_CENTER/);
   assert.match(main, /image\.isEmpty\(\)[\s\S]*tray icon could not be loaded/);
   assert.match(main, /const trayAvailable = trayIsAvailable\(\)/);
@@ -1188,6 +1365,8 @@ test("electron boundary does not enable node integration or shell argv", async (
   assert.doesNotMatch(main, /script-src[^;]*'unsafe-inline'/);
   const builder = await readFile(new URL("../apps/control-center/electron-builder.yml", import.meta.url), "utf8");
   assert.match(builder, /extraResources:[\s\S]*icon\.png/);
+  assert.match(builder, /from: assets\/trayTemplate\.png\s+to: trayTemplate\.png/);
+  assert.match(builder, /from: assets\/trayTemplate@2x\.png\s+to: trayTemplate@2x\.png/);
   assert.match(builder, /from:\s*\.\.\/\.\.\/src\/spawnable-command\.mjs[\s\S]*to:\s*src\/spawnable-command\.mjs/);
   assert.match(builder, /from:\s*\.\.\/\.\.\/src\/chatgpt-login-lease\.mjs[\s\S]*to:\s*src\/chatgpt-login-lease\.mjs/);
   assert.match(builder, /from:\s*\.\.\/\.\.\/src\/path-security\.mjs[\s\S]*to:\s*src\/path-security\.mjs/);
@@ -1221,8 +1400,16 @@ test("electron boundary does not enable node integration or shell argv", async (
   assert.doesNotMatch(renderer, /drag-region|no-drag/);
   assert.match(styles, /-webkit-app-region:\s*drag/);
   assert.match(styles, /-webkit-app-region:\s*no-drag/);
-  for (const label of ["Close window", "Minimize window", "Maximize or restore window"]) {
-    assert.match(renderer, new RegExp(`aria-label=\\"${label}\\"`));
+  // The window buttons name themselves through the shared dictionary, so the
+  // assertion follows the copy into the key rather than into the call site.
+  const chromeDictionary = await readUiCopy();
+  for (const [key, label] of [
+    ["app.window.close", "Close window"],
+    ["app.window.minimize", "Minimize window"],
+    ["app.window.maximize", "Maximize or restore window"],
+  ]) {
+    assert.ok(renderer.includes(`aria-label={t("${key}")}`), `${key} must label its window control`);
+    assert.ok(chromeDictionary.includes(`"${key}": "${label}"`), `${key} must keep its English copy`);
   }
   const runner = await readFile(new URL("../apps/control-center/electron/command-runner.mjs", import.meta.url), "utf8");
   assert.match(runner, /shell:\s*false/);
@@ -1306,6 +1493,7 @@ test("preload exposes only the named control operations", async () => {
     "setProviderEnabled",
     "discoverProviderModels",
     "addProviderModels",
+    "removeLocalModels",
     "connectProvider",
     "saveProviderCredential",
     "setSubagentEffort",
@@ -1367,6 +1555,7 @@ test("preload constructs exact positional IPC payloads", async () => {
     ["connectProvider", ["provider"], { providerId: "provider" }],
     ["saveProviderCredential", ["provider", "credential"], { providerId: "provider", credential: "credential" }],
     ["removeProviderCredential", ["provider"], { providerId: "provider" }],
+    ["removeLocalModels", [["provider/model-a"]], { slugs: ["provider/model-a"] }],
     ["setSubagentMode", ["proven"], { mode: "proven" }],
     ["setSubagentModel", ["model", true], { slug: "model", enabled: true }],
     ["setSubagentEffort", ["model", "xhigh"], { slug: "model", effort: "xhigh" }],
@@ -1430,11 +1619,11 @@ test("the control center health rows match the tray's on absent and Grok depende
   // about, so an id missing from `degraded` is Ready rather than Unknown.
   assert.match(source, /routerOk\?: boolean/);
   assert.match(source, /if \(!offline && routerOk === true\) \{[\s\S]*?state: "ready"/);
-  assert.match(source, /dependencyRow\("gateway", "Gateway", health\?\.gateway, degraded, routerOk\)/);
+  assert.match(source, /dependencyRow\("gateway", t\("serviceHealth\.gateway"\), health\?\.gateway, degraded, t, routerOk\)/);
 
   // The Grok OAuth forwarder is a fifth local port with its own probe, and
   // both surfaces enumerate forwarders explicitly, so it has to be listed.
-  assert.match(source, /\["grokOauth", "Grok OAuth forwarder"\]/);
+  assert.match(source, /\["grokOauth", "serviceHealth\.forwarder\.grokOauth"\]/);
   const types = await readFile(new URL("../apps/control-center/src/types.ts", import.meta.url), "utf8");
   assert.match(types, /grokOauth\?: RouterServiceHealth;/);
 });
@@ -1461,22 +1650,31 @@ test("control center sidebar keeps the requested product order", async () => {
   assert.match(serviceHealth, /\{onRepair && attention \?/);
 
   const usage = await readFile(new URL("../apps/control-center/src/pages/UsagePage.tsx", import.meta.url), "utf8");
-  assert.match(usage, /ChatGPT · measured by this router/);
-  assert.match(usage, /ChatGPT account · reported by OpenAI/);
-  assert.match(usage, /excludes account usage/);
-  assert.match(usage, /This router total is the sum of every measured provider row/);
-  assert.match(usage, /Account-reported · excluded from router total/);
+  // The source labels are keys now; the copy they must still carry is asserted
+  // against the dictionary so a renamed key cannot quietly change the wording.
+  const usageDictionary = await readUiCopy();
+  for (const [key, copy] of [
+    ["usage.source.chatgptMeasured", "ChatGPT · measured by this router"],
+    ["usage.source.chatgptReported", "ChatGPT account · reported by OpenAI"],
+    ["usage.source.aggregateDetail", "excludes account usage reported by providers"],
+    ["usage.ledger.title", "This router total is the sum of every measured provider row."],
+    ["usage.sources.accountGroup", "Account-reported · excluded from router total"],
+  ]) {
+    assert.ok(usage.includes(`t("${key}")`), `${key} must be rendered through the translator`);
+    assert.ok(usageDictionary.includes(`"${key}":`), `${key} must exist in the dictionary`);
+    assert.ok(usageDictionary.includes(copy), `${key} must keep its copy: ${copy}`);
+  }
   assert.match(usage, /regularInputTokens/);
   assert.match(usage, /cachedInputTokens/);
   assert.match(usage, /outputTokens/);
-  assert.match(usage, /All retained/);
+  assert.ok(usage.includes('t("usage.scope.allRetained")'));
   assert.match(usage, /scopeLabel/);
   assert.match(usage, /is-regular/);
   assert.match(usage, /is-cached/);
   assert.match(usage, /is-output/);
   assert.match(usage, /ChartTooltip/);
   assert.match(usage, /aria-label=\{label\}/);
-  assert.match(usage, /Regular input|regular input/);
+  assert.match(usage, /t\("usage\.summary\.regularInput"\)/);
   const usageStyles = await readFile(new URL("../apps/control-center/src/pages/usage-status.css", import.meta.url), "utf8");
   assert.match(usageStyles, /--token-regular/);
   assert.match(usageStyles, /--token-cached/);
@@ -1490,7 +1688,7 @@ test("control center sidebar keeps the requested product order", async () => {
   assert.match(dashboard, /db-trend-stack/);
   assert.match(dashboard, /TrafficTooltip/);
   assert.match(dashboard, /tabIndex=\{0\}/);
-  assert.match(dashboard, /Token activity/);
+  assert.match(dashboard, /t\("dashboard\.activity\.title"\)/);
   assert.match(dashboard, /TOKEN_ACTIVITY_WEEKS = 53/);
   assert.match(dashboard, /providerUsage\?\.retained\?\.providers/);
   assert.match(dashboard, /\["daily", "weekly", "cumulative"\]/);
@@ -1527,9 +1725,9 @@ test("settings keeps model choice out and exposes durable app preferences", asyn
   assert.match(settings, /setVisionBridgeEnabled\(/);
   assert.match(settings, /setVisionBridgeEngine\(/);
   assert.match(settings, /setVisionBridgeEffort\(/);
-  assert.match(settings, /ChatGPT accounts/);
+  assert.ok(settings.includes('t("settings.accounts.title")'));
   assert.match(settings, /subscription-account-row/);
-  assert.match(settings, /No saved ChatGPT accounts/);
+  assert.ok(settings.includes('t("settings.accounts.emptyTitle")'));
   assert.match(settings, /addChatGptSubscriptionAccount\(/);
   assert.match(settings, /loginChatGptSubscriptionAccount\(/);
   assert.match(settings, /removeChatGptSubscriptionAccount\(/);
@@ -1544,7 +1742,7 @@ test("settings keeps model choice out and exposes durable app preferences", asyn
   assert.match(settings, /settings\.maintenance\.confirm\.body/);
   assert.doesNotMatch(settings, /controlService\("(?:stop|restart)"\)/);
 
-  const i18n = await readFile(new URL("../apps/control-center/src/i18n.ts", import.meta.url), "utf8");
+  const i18n = await readUiCopy();
   assert.match(i18n, /settings\.language\.title/);
   assert.match(i18n, /settings\.context\.enable\.title/);
   assert.match(i18n, /settings\.vision\.title/);
@@ -1558,8 +1756,7 @@ test("settings keeps model choice out and exposes durable app preferences", asyn
     "settings.maintenance.confirm.title",
     "settings.maintenance.confirm.body",
   ]) {
-    const occurrences = i18n.split(`"${key}"`).length - 1;
-    assert.equal(occurrences, LANGUAGE_OPTIONS.length, `${key} must be translated in every locale`);
+    for (const { id } of LANGUAGE_OPTIONS) assert.ok(Object.hasOwn(messageCatalogs[id], key), `${key} must be translated in ${id}`);
   }
   // Sharing is an authorization to spend the user's subscription, so its
   // confirmation and live state cannot silently fall back to English.
@@ -1581,15 +1778,13 @@ test("settings keeps model choice out and exposes durable app preferences", asyn
     "settings.chatgptSession.action.enable",
     "settings.chatgptSession.action.disable",
   ]) {
-    const occurrences = i18n.split(`"${key}"`).length - 1;
-    assert.equal(occurrences, LANGUAGE_OPTIONS.length, `${key} must be translated in every locale`);
+    for (const { id } of LANGUAGE_OPTIONS) assert.ok(Object.hasOwn(messageCatalogs[id], key), `${key} must be translated in ${id}`);
   }
   for (const key of [
     "settings.desktop.unavailable.title",
     "settings.desktop.unavailable.body",
   ]) {
-    const occurrences = i18n.split(`"${key}"`).length - 1;
-    assert.equal(occurrences, LANGUAGE_OPTIONS.length, `${key} must be translated in every locale`);
+    for (const { id } of LANGUAGE_OPTIONS) assert.ok(Object.hasOwn(messageCatalogs[id], key), `${key} must be translated in ${id}`);
     assert.ok(settings.includes(`t("${key}")`), `${key} must be rendered through the translator`);
   }
   assert.doesNotMatch(settings, /["`]Sharing (?:enabled|disabled|status unavailable)/);
@@ -1608,9 +1803,9 @@ test("the model directory combines provider setup with de-duplicated model-famil
   assert.match(models, /saveProviderCredential/);
   assert.match(models, /setProviderEnabled/);
   assert.match(models, /setPickerModel/);
-  assert.match(models, /"Show all router models", \(\) => api\.setPickerModels\(true\)/);
-  assert.match(models, /<span>Turn all on<\/span>/);
-  assert.match(models, /<span>Turn all off<\/span>/);
+  assert.match(models, /t\("models\.action\.showAll"\), \(\) => api\.setPickerModels\(true\)/);
+  assert.match(models, /<span>\{t\("models\.turnAllOn"\)\}<\/span>/);
+  assert.match(models, /<span>\{t\("models\.turnAllOff"\)\}<\/span>/);
   assert.match(models, /invalidateCatalogs\(\);[\s\S]{0,180}try \{[\s\S]*finally \{\s*invalidateCatalogs\(\)/);
   assert.match(models, /const generation = beginCatalogRequest/);
   assert.match(models, /catalogRequestIsCurrent\(catalogRequestGenerations\.current, sourceId, generation\)/);
@@ -1621,8 +1816,16 @@ test("the model directory combines provider setup with de-duplicated model-famil
   assert.match(models, /className="panel-section pm-connections"/);
   assert.match(models, /className="pm-chip"/);
   assert.match(models, /className="pm-connection-menu"/);
-  assert.match(models, /\{connected\.length\} of \{directory\.length\} connected/);
-  assert.match(models, /Connect provider/);
+  // Custom endpoints are reached through the Custom chip rather than sitting
+  // beside it, so the summary counts the chips on the strip, not every
+  // provider in the directory. A provider whose credential command is still
+  // publishing is placed among the connected chips, because that is where the
+  // operator will look for it, but it has not been proven connected and so is
+  // counted separately from where it sits.
+  assert.match(models, /const connectedCount = chips\.filter\(isConnected\)\.length/);
+  assert.match(models, /t\("models\.connectionsCount", \{ connected: connectedCount, total: chips\.length \}\)/);
+  assert.match(models, /const onStrip = \(entry: ProviderDirectoryEntry\) => isConnected\(entry\) \|\| Boolean\(pendingOf\(entry\)\)/);
+  assert.match(models, /t\("models\.connectProvider"\)/);
   assert.doesNotMatch(models, /className="pm-provider-row"|className="pm-provider-summary"/);
   assert.doesNotMatch(models, /<StatStrip/);
   assert.match(providerModelsCss, /\.pm-connections\s*\{/);
@@ -1636,13 +1839,16 @@ test("the model directory combines provider setup with de-duplicated model-famil
   assert.match(models, /const readyRows = visibleRows\.filter\(\(row\) => row\.usable\.length\)/);
   assert.match(models, /const blockedRows = visibleRows\.filter\(\(row\) => !row\.usable\.length\)/);
   // Only the one split a switch cannot change keeps a heading.
-  assert.match(models, /<span>Needs a provider<\/span>/);
+  assert.match(models, /<span>\{t\("models\.needsProvider"\)\}<\/span>/);
   assert.match(models, /className="pm-group-heading"/);
   assert.match(providerModelsCss, /\.pm-group-heading\s*\{/);
 
-  // The switch states its own value, and the disclosure sits at the far left
-  // so it cannot read as part of that switch.
-  assert.match(models, /className="pm-family-state" aria-hidden>\{on \? "On" : "Off"\}/);
+  // Families expose their summary to readers; mutations stay on individual
+  // routes, including the shortcut for a family containing only one route.
+  assert.match(models, /className="pm-family-state">\{on \? t\("models\.status\.on"\) : t\("models\.status\.off"\)\}/);
+  assert.doesNotMatch(models, /updateFamilyPicker|onFamilyPicker/);
+  assert.match(models, /\{!multiRoute \? \([\s\S]{0,600}onChange=\{\(visible\) => onRoutePicker\(family\.routes\[0\], visible\)\}/);
+  assert.match(models, /onPickerChange=\{\(checked\) => onRoutePicker\(model, checked\)\}/);
   assert.match(models, /<ChevronDown className="pm-accordion-chevron"[\s\S]{0,80}<BrandLogo/);
   assert.match(providerModelsCss, /\.pm-family-open \{[^}]*grid-template-columns: 14px 38px/s);
 
@@ -1653,7 +1859,7 @@ test("the model directory combines provider setup with de-duplicated model-famil
   // The count describes the visible list, not the whole catalogue.
   assert.match(models, /modelSearch \|\| statusFilter !== "all"[\s\S]{0,120}visibleRows\.length/);
   assert.match(models, /\{crowded \? \(/);
-  assert.match(models, /aria-label="More model actions"/);
+  assert.match(models, /aria-label=\{t\("models\.moreActions"\)\}/);
 
   // The provider chip follows the same judgement, counted in providers rather
   // than rows, and composes with the search and status filters instead of
@@ -1661,7 +1867,7 @@ test("the model directory combines provider setup with de-duplicated model-famil
   assert.match(models, /const CROWDED_PROVIDERS = 3/);
   assert.match(models, /const providerCrowded = filterProviders\.length > CROWDED_PROVIDERS/);
   assert.match(models, /\{providerCrowded \? \([\s\S]{0,400}className="pm-filter-trigger"/);
-  assert.match(models, /aria-label="Filter models by provider"/);
+  assert.match(models, /aria-label=\{t\("models\.filterByProviderAria"\)\}/);
   assert.match(models, /role="menuitemradio"\s*aria-checked=\{activeProviderFilter === entry\.id\}/);
   assert.match(models, /activeProviderFilter !== "all" && !family\.routes\.some\(\(model\) => model\.provider === activeProviderFilter\)/);
   assert.match(models, /modelSearch \|\| statusFilter !== "all" \|\| activeProviderFilter !== "all"[\s\S]{0,120}visibleRows\.length/);
@@ -1671,7 +1877,7 @@ test("the model directory combines provider setup with de-duplicated model-famil
 
   // Nothing to connect means nothing to browse, so the page asks for that
   // first instead of showing an empty list behind a disabled button.
-  assert.match(models, /title="Connect a provider to get started"/);
+  assert.match(models, /title=\{t\("models\.connectToGetStarted"\)\}/);
 
   // A single-route model already showed its identity in the row above, so the
   // panel carries only what the summary left out.
@@ -1680,14 +1886,14 @@ test("the model directory combines provider setup with de-duplicated model-famil
   // menu doubled every row's height and repeated "Thinking" down the list.
   assert.match(models, /function SubagentToggle\(/);
   assert.match(models, /function SubagentEffort\(/);
-  assert.match(models, /<span>Thinking<\/span>/);
+  assert.match(models, /<span>\{t\("models\.route\.thinking"\)\}<\/span>/);
   assert.match(providerModelsCss, /grid-template-columns: minmax\(0, 1fr\) 78px 92px 70px 74px 104px/);
   // The effort control uses this page's own menu: a native select's popup is
   // shifted by the macOS checkmark gutter, which reads as misaligned in a table.
   assert.match(providerModelsCss, /\.pm-effort-menu \{/);
   assert.match(models, /className="pm-effort-trigger"/);
   assert.doesNotMatch(models, /<select[\s\S]{0,200}subagent thinking effort/);
-  assert.match(models, /<dt>Model id<\/dt>/);
+  assert.match(models, /<dt>\{t\("models\.details\.modelId"\)\}<\/dt>/);
   assert.match(providerModelsCss, /\.pm-model-details\s*\{/);
   assert.match(models, /<dd className="pm-model-details-controls">/);
   assert.match(
@@ -1700,7 +1906,7 @@ test("the model directory combines provider setup with de-duplicated model-famil
   // stand in meanwhile, or the click reads as having done nothing at all.
   assert.match(models, /setPendingModels\(\(current\) => addPendingCatalogModels\(current, entry\.id, selected\)\)/);
   assert.match(models, /<PendingModelRows slugs=\{pendingSlugs\} \/>/);
-  assert.match(models, /<small>Adding…<\/small>/);
+  assert.match(models, /<small>\{t\("models\.pending\.adding"\)\}<\/small>/);
   // Cleared in a finally: a placeholder surviving a failed add would claim the
   // model arrived.
   assert.match(models, /\} finally \{[\s\S]{0,400}setPendingModels\(/);
@@ -1738,13 +1944,13 @@ test("the model directory combines provider setup with de-duplicated model-famil
   // once, rather than a catalog browser hidden inside each provider.
   assert.match(models, /function AddModelsDialog\(/);
   assert.match(models, /loadedCatalogModels\(directory, catalogStates\)/);
-  assert.match(models, /Search every connected provider/);
+  assert.match(models, /placeholder=\{t\("models\.add\.search"\)\}/);
   assert.match(models, /const CATALOG_ADD_BATCH_LIMIT = 200/);
   assert.match(models, /selected\.length >= CATALOG_ADD_BATCH_LIMIT/);
   assert.match(models, /const blocked = !model\.registered && !model\.addable/);
-  assert.match(models, /Not yet supported/);
+  assert.match(models, /t\("models\.add\.notSupported"\)/);
   assert.match(models, /pm-catalog-block-reason/);
-  assert.match(models, /Show 120 more/);
+  assert.match(models, /t\("models\.add\.showMore"\)/);
   assert.doesNotMatch(models, /Browse model catalog|Load connected catalogs/);
   // Opening the picker reads stored lists; only an explicit reload re-asks.
   assert.match(models, /const loadConnectedCatalogs = async/);
@@ -1752,8 +1958,8 @@ test("the model directory combines provider setup with de-duplicated model-famil
   assert.match(models, /discoverProviderModels\(sourceId, \{ refresh \}\)/);
   assert.match(models, /onReload=\{\(\) => void loadConnectedCatalogs\(\{ refresh: true \}\)\}/);
   // A stored list can be a day old, so the dialog says when it was read.
-  assert.match(models, /read \$\{formatDateTime\(lastRead\)\}/);
-  assert.match(models, /Lists are stored locally/);
+  assert.match(models, /t\("models\.add\.read", \{ time: formatDateTime\(lastRead, t\) \}\)/);
+  assert.match(models, /t\("models\.add\.hint", \{ limit: CATALOG_ADD_BATCH_LIMIT \}\)/);
   assert.match(providerModelsCss, /\.pm-add-models\s*\{/);
   assert.match(providerModelsCss, /\.dialog-panel:has\(\.pm-add-models\)/);
   assert.match(providerModelsCss, /\.pm-filter-menu-wrap\s*\{/);
@@ -1938,7 +2144,7 @@ test("harness and context IPC remain fixed and session-scoped", async () => {
       < chatgptLogin.indexOf("const opened = await openedPromise"),
     "every attached credential writer must own finalization before browser handoff settles",
   );
-  assert.match(chatgptLogin, /if \(loginFinalization\) \{[\s\S]*?await loginFinalization/);
+  assert.doesNotMatch(chatgptLogin, /await loginFinalization/);
   const chatgptRemove = source.match(/handleAction\("removeChatGptSubscriptionAccount"[\s\S]*?\n  \}\);/)?.[0];
   assert.ok(chatgptRemove, "ChatGPT subscription removal handler should be readable");
   assert.match(chatgptRemove, /"chatgpt-account-pool", "status"/);
@@ -2021,14 +2227,18 @@ test("Harness page renders fixed client rows backed by the shared session index"
   assert.match(harness, /api\.connectCursor\(cursorHostname\.trim\(\) \|\| undefined\)/);
   assert.match(harness, /api\.disconnectCursor\(\)/);
   assert.match(harness, /api\.disconnectHarness\(harness\.id\)/);
-  assert.match(harness, /Route \$\{harness\.displayName\} through Codex Router/);
-  assert.match(harness, /Custom API keys/);
-  assert.match(harness, /Use an existing Cloudflare hostname/);
+  // The row copy moved into the dictionary; the keys are what the page owns.
+  assert.match(harness, /t\("harness\.routeToggle", \{ name: harness\.displayName \}\)/);
+  const harnessDictionary = await readUiCopy();
+  assert.ok(harnessDictionary.includes('"harness.routeToggle": "Route {name} through Codex Router"'));
+  assert.ok(harnessDictionary.includes("Custom API keys"));
+  assert.ok(harnessDictionary.includes('"harness.cursor.existingHostname": "Use an existing Cloudflare hostname"'));
   assert.match(harness, /lhc-harness-toolbar/);
   assert.match(harness, /lhc-harness-hint-tooltip/);
   assert.doesNotMatch(harness, /CircleHelp/);
-  assert.match(harness, /Turn Route on to install the connector/);
-  assert.match(harness, /Cursor setup progress/);
+  assert.match(harness, /t\("harness\.cursor\.helpInstall"\)/);
+  assert.ok(harnessDictionary.includes("Turn Route on to install the connector"));
+  assert.match(harness, /t\("harness\.cursor\.progressAria"\)/);
   assert.match(styles, /\.lhc-harness-toolbar/);
   assert.match(styles, /\.lhc-harness-hint-tooltip/);
   assert.match(styles, /\.lhc-harness-hint:hover/);
@@ -2143,6 +2353,23 @@ test("provider writes republish all installed targets and roll selection back on
   assert.match(add, /\[id, "--models", unique\.join\(","\), "--refresh", "--apply"\]/);
   assert.match(add, /CATALOG_MUTATION_TIMEOUT_MS/);
 
+  // Adding accepts any catalog provider, so removal has to reach the same set
+  // or a curated model can be published and never taken back. The overlay
+  // supplies the upstream id, because an ordinary provider's public slug does
+  // not encode it the way a custom endpoint's does.
+  const removeLocal = source.match(/handleAction\("removeLocalModels"[\s\S]*?\n  \}\);/)?.[0];
+  assert.ok(removeLocal, "local-model removal handler should be readable");
+  assert.match(removeLocal, /readUserModels/);
+  assert.match(removeLocal, /curationPrimaryProviderId/);
+  assert.match(removeLocal, /\[primary, "--remove", \[\.\.\.new Set\(upstream\)\]\.join\(","\), "--apply"\]/);
+  assert.match(removeLocal, /CATALOG_MUTATION_TIMEOUT_MS/);
+  // The overlay is the whole authority: without this a checked-in route could
+  // be "removed" and simply reappear on the next publication.
+  assert.match(removeLocal, /is not a locally curated model/);
+  // --remove takes a comma-separated list, so an id carrying one would name
+  // models the operator never selected.
+  assert.match(removeLocal, /upstream\.includes\(","\)/);
+
   // Replacing a credential can mean a different account with a different
   // entitlement, so neither save nor removal may leave the old list behind.
   const control = await readFile(new URL("../src/control.mjs", import.meta.url), "utf8");
@@ -2209,17 +2436,33 @@ test("tray mutations detach before the GUI releases its mutation drain", async (
   );
 });
 
+test("one bounded language IPC updates both tray and native application menus", async () => {
+  const main = await readFile(new URL("../apps/control-center/electron/main.mjs", import.meta.url), "utf8");
+  const preload = await readFile(new URL("../apps/control-center/electron/preload.cjs", import.meta.url), "utf8");
+  const app = await readFile(new URL("../apps/control-center/src/App.tsx", import.meta.url), "utf8");
+  assert.match(main, /ipcMain\.on\("router-control:interface-language"/);
+  assert.match(main, /if \(!trustedRendererSender\(event\) \|\| !isInterfaceLanguage\(language\)\) return/);
+  assert.match(main, /interfaceLanguage = language;\s+updateInterfaceMenus\(\)/);
+  assert.match(main, /Menu\.setApplicationMenu\(Menu\.buildFromTemplate\(templates\.application\)\)/);
+  assert.match(main, /tray\.setContextMenu\(Menu\.buildFromTemplate\(templates\.tray\)\)/);
+  assert.match(preload, /setInterfaceLanguage: \(language\) => ipcRenderer\.send\("router-control:interface-language", language\)/);
+  assert.match(app, /api\?\.setInterfaceLanguage\?\.\(language\)/);
+  assert.doesNotMatch(main + preload + app, /setTrayLabels/);
+});
+
 test("detached tray acceptance is labeled started, never completed", async () => {
   const source = (await readFile(new URL("../apps/control-center/src/App.tsx", import.meta.url), "utf8"))
     .replaceAll("\r\n", "\n");
-  const action = source.slice(source.indexOf("const runAction"), source.indexOf("const t = useCallback"));
+  const action = source.slice(source.indexOf("const runAction"), source.indexOf("const navItems"));
   assert.match(action, /accepted[^\n]+=== true/);
-  assert.match(action, /`\$\{label\} started\.`/);
+  // The label is interpolated through the dictionary now, so the "started, not
+  // completed" guarantee is asserted against the key it renders.
+  assert.match(action, /t\("app\.toast\.actionStarted", \{ action: label \}\)/);
   const acceptedStart = action.indexOf("if (\n        actionResult?.accepted === true");
   assert.notEqual(acceptedStart, -1, "runAction should keep a dedicated detached-acceptance branch");
   const accepted = action.slice(acceptedStart, action.indexOf("return;", acceptedStart));
   assert.doesNotMatch(accepted, /status: "completed"/);
-  assert.match(source, /<Badge tone="neutral">Started<\/Badge>/);
+  assert.match(source, /<Badge tone="neutral">\{t\("app\.toast\.started"\)\}<\/Badge>/);
 });
 
 test("local model mutations cover service readiness and validate consent flags", async () => {
@@ -2244,11 +2487,18 @@ test("one-click MLX setup stays on fixed IPC commands and polls background stage
   assert.match(page, /title="Qwen 3\.8 27B · MLX"/);
   assert.match(page, /api\.installLocalMlx\(\)/);
   assert.match(page, /api\.cancelLocalMlx\(\)/);
-  assert.match(page, /about 15 GB/);
-  assert.match(page, /runtime installation, model download, and local proxy publication/);
+  // The consent copy lives in the dictionary; the page must render its keys.
+  const mlxDictionary = await readUiCopy();
+  for (const [key, copy] of [
+    ["local.mlx.oneClick", "about 15 GB"],
+    ["local.mlx.consent", "runtime installation, model download, and local proxy publication"],
+    ["local.mlx.guardrailsTitle", "Reduced guardrails; local access only"],
+  ]) {
+    assert.ok(page.includes(`t("${key}")`), `${key} must be rendered through the translator`);
+    assert.ok(mlxDictionary.includes(copy), `${key} must keep its copy: ${copy}`);
+  }
   assert.match(page, /mlxPublished && mlx\?\.runtime\?\.served === true/);
   assert.match(page, /mlx\?\.host\?\.supported !== false/);
-  assert.match(page, /Reduced guardrails; local access only/);
   assert.match(page, /progressMode === "indeterminate"/);
   assert.match(page, /ollamaMutationActive/);
   assert.doesNotMatch(page, /token.*(?:input|textarea)|(?:input|textarea).*token/i);
@@ -2352,12 +2602,7 @@ for (const ownerSignal of ["SIGINT", "SIGTERM"]) {
       );
       let descendantPid;
       try {
-        const deadline = Date.now() + 3_000;
-        while (!existsSync(pidFile) && Date.now() < deadline) {
-          await new Promise((resolve) => setTimeout(resolve, 20));
-        }
-        assert.equal(existsSync(pidFile), true);
-        descendantPid = Number.parseInt(await readFile(pidFile, "utf8"), 10);
+        descendantPid = Number(await readPidFile(pidFile));
         owner.kill(ownerSignal);
         const [code, signal] = await once(owner, "exit");
         assert.equal(signal, null);
@@ -2577,4 +2822,147 @@ test("router children inherit the proxy opt-in this install recorded", async () 
   assert.doesNotMatch(runner, /childEnvironment\.HTTPS?_PROXY = /);
   // It applies only to the install that recorded it.
   assert.match(runner, /recordedInstall\?\.sourceRoot === sourceRoot\s*&&\s*recordedInstall\.proxyOptIn/);
+});
+
+async function readUiCopy() {
+  return (await Promise.all(["en.ts", "zh-CN.ts", "zh-TW.ts", "overlays.ts"].map((file) => readFile(new URL(`../apps/control-center/src/locales/${file}`, import.meta.url), "utf8")))).join("\n");
+}
+
+test("a custom endpoint URL is validated before it can reach the router CLI", async () => {
+  const { customEndpointBaseUrl } = await import("../apps/control-center/electron/ipc.mjs");
+  assert.equal(customEndpointBaseUrl("https://api.example.com/v1"), "https://api.example.com/v1");
+  // A trailing slash would make the router's own `${baseUrl}/models` a double slash.
+  assert.equal(customEndpointBaseUrl("https://api.example.com/v1/"), "https://api.example.com/v1");
+  assert.equal(customEndpointBaseUrl("http://127.0.0.1:1234/v1"), "http://127.0.0.1:1234/v1");
+  // A key belongs in the credential field, where it crosses on standard input.
+  // In a URL it would land in the descriptor, the catalog cache, and every log.
+  assert.throws(() => customEndpointBaseUrl("https://user:secret@api.example.com/v1"), /key in the key field/);
+  assert.throws(() => customEndpointBaseUrl("https://api.example.com/v1?key=abc"), /query or fragment/);
+  assert.throws(() => customEndpointBaseUrl("https://api.example.com/v1#frag"), /query or fragment/);
+  assert.throws(() => customEndpointBaseUrl("ftp://api.example.com/v1"), /http or https/);
+  assert.throws(() => customEndpointBaseUrl("file:///etc/passwd"), /http or https/);
+  assert.throws(() => customEndpointBaseUrl("not a url"), /invalid/i);
+  assert.throws(() => customEndpointBaseUrl(""), /required|invalid/i);
+});
+
+test("private and loopback endpoint addresses are recognised before --allow-private is passed", async () => {
+  const { loopbackOrPrivateHost } = await import("../apps/control-center/electron/ipc.mjs");
+  for (const host of [
+    "localhost", "app.localhost", "printer.local", "127.0.0.1", "127.4.5.6", "::1",
+    "10.1.2.3", "192.168.1.10", "172.16.0.1", "172.31.255.254",
+    "169.254.169.254", "100.64.0.1", "fd00::1", "fe80::1", "0.0.0.0",
+  ]) {
+    assert.equal(loopbackOrPrivateHost(host), true, `${host} should be private`);
+  }
+  for (const host of [
+    "api.example.com", "8.8.8.8", "172.32.0.1", "172.15.0.1", "100.128.0.1",
+    "11.0.0.1", "193.168.1.10", "2606:4700::1111",
+  ]) {
+    assert.equal(loopbackOrPrivateHost(host), false, `${host} should be public`);
+  }
+});
+
+test("a custom endpoint id is derived from the name and never reuses a taken one", async () => {
+  const { customEndpointId } = await import("../apps/control-center/electron/ipc.mjs");
+  // The id prefixes every model slug this endpoint publishes, so a collision
+  // would silently attach one endpoint's models to another's namespace.
+  assert.equal(customEndpointId("My Provider", new Set()), "my-provider");
+  assert.equal(customEndpointId("My Provider", new Set(["my-provider"])), "my-provider-2");
+  assert.equal(
+    customEndpointId("My Provider", new Set(["my-provider", "my-provider-2"])),
+    "my-provider-3",
+  );
+  assert.equal(customEndpointId("  Spaced   Out  ", new Set()), "spaced-out");
+  // Accented letters keep their base letter; one like "ø", which is its own
+  // letter rather than a decomposable accent, reads as a separator instead.
+  assert.equal(customEndpointId("Ünïcodé Ltd.", new Set()), "unicode-ltd");
+  assert.equal(customEndpointId("Ø Corp", new Set()), "corp");
+  // An id has to start with a letter or digit for the registry's own id rule.
+  assert.equal(customEndpointId("...", new Set()), "custom-endpoint");
+  assert.equal(customEndpointId("!!!weird!!!", new Set()), "weird");
+  assert.match(customEndpointId("x".repeat(200), new Set()), /^x{1,40}$/);
+});
+
+test("custom endpoint mutations refuse renderer input before spawning a router command", async () => {
+  // Validate input using this checkout: a separate installed router may be
+  // an older version, whose protocol guard would mask these assertions.
+  const previousSourceRoot = process.env.CODEX_ROUTER_SOURCE_ROOT;
+  process.env.CODEX_ROUTER_SOURCE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  try {
+    const handlers = new Map();
+    const { registerIpcHandlers } = await import("../apps/control-center/electron/ipc.mjs");
+    registerIpcHandlers({
+      ipcMain: { handle: (name, handler) => handlers.set(name, handler) },
+      BrowserWindow: { getAllWindows: () => [] },
+      shell: {},
+      senderGuard: () => true,
+    });
+    const add = handlers.get("router-control:addCustomEndpoint");
+    assert.equal(typeof add, "function");
+    // Every one of these must be refused by the validation above, before the
+    // handler reaches providerEntries() and spawns the router CLI.
+    await assert.rejects(add({}, { displayName: "", baseUrl: "https://api.example.com/v1" }), /Name/);
+    await assert.rejects(
+      add({}, { displayName: "x".repeat(121), baseUrl: "https://api.example.com/v1" }),
+      /at most 120/,
+    );
+    await assert.rejects(add({}, { displayName: "Ok", baseUrl: "ftp://example.com" }), /http or https/);
+    await assert.rejects(
+      add({}, { displayName: "Ok", baseUrl: "https://user:pass@example.com/v1" }),
+      /key in the key field/,
+    );
+    await assert.rejects(
+      add({}, { displayName: "Ok", baseUrl: "https://api.example.com/v1", adapter: "anthropic" }),
+      /API format is invalid/,
+    );
+    await assert.rejects(
+      add({}, { displayName: "Ok", baseUrl: "https://api.example.com/v1", credential: "k".repeat(16 * 1024 + 1) }),
+      /Credential is invalid/,
+    );
+    await assert.rejects(
+      add({}, { displayName: "Ok", baseUrl: "https://api.example.com/v1", credential: 42 }),
+      /Credential is invalid/,
+    );
+  } finally {
+    if (previousSourceRoot === undefined) delete process.env.CODEX_ROUTER_SOURCE_ROOT;
+    else process.env.CODEX_ROUTER_SOURCE_ROOT = previousSourceRoot;
+  }
+});
+
+test("a crashing router child is reported as its message, not as a stack trace", () => {
+  const crash = [
+    "file:///Users/someone/codex-router/src/model-overlay-publication.mjs:94",
+    "    const error = new Error(",
+    "          ^",
+    "",
+    "Error: The model-overlay deadline cannot preserve publication and the full router readiness allowance.",
+    "    at assertRestartingPublicationAllowance (file:///Users/someone/src/model-overlay-publication.mjs:94:19)",
+    "    at transaction (file:///Users/someone/src/model-overlay-publication.mjs:331:5)",
+    "",
+    "Node.js v24.16.0",
+  ].join("\n");
+  assert.equal(
+    safeFailure(crash),
+    "The model-overlay deadline cannot preserve publication and the full router readiness allowance.",
+  );
+  // A message that wraps keeps its later lines, stopping at the stack.
+  const wrapped = [
+    "TypeError: The endpoint answered with an empty body",
+    "and declares no environment fallback.",
+    "    at resolve (file:///x.mjs:1:1)",
+  ].join("\n");
+  assert.equal(
+    safeFailure(wrapped),
+    "The endpoint answered with an empty body and declares no environment fallback.",
+  );
+  // Redaction runs first and drops a whole line that names a credential, so
+  // such a line can never become the reported sentence.
+  assert.doesNotMatch(safeFailure("Error: the api key is unavailable\n    at x"), /api key/);
+  // A child that failed without throwing has no report to trim.
+  assert.equal(
+    safeFailure("Usage: providers generic add-model PROVIDER MODEL_ID"),
+    "Usage: providers generic add-model PROVIDER MODEL_ID",
+  );
+  // Redaction still runs before any trimming.
+  assert.doesNotMatch(safeFailure("Error: rejected sk-abcdefghijklmnop123456"), /abcdefghijklmnop/);
 });

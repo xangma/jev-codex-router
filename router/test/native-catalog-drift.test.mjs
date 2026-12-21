@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync, existsSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync, existsSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -110,32 +110,8 @@ test("drift detection triggers republish with new arbitrary native in merged out
         false,
         "discovery-disabled drift checks do not read account-cache changes",
       );
-      const { NATIVE_SESSION_CONSENT_PATH } = await import("../src/paths.mjs");
-      writeFileSync(NATIVE_SESSION_CONSENT_PATH, JSON.stringify({ version: 1, sharing: "enabled" }));
-      assert.equal(nativeCatalogDriftDetected(), true, "native consent makes account-cache updates visible");
-      rmSync(NATIVE_SESSION_CONSENT_PATH);
-
-      const fakeCodex = path.join(tempDir, "codex-version-only");
-      writeFileSync(
-        fakeCodex,
-        '#!/bin/sh\n[ "$1" = "--version" ] && printf "codex-cli 9.9.9\\n"\n',
-      );
-      chmodSync(fakeCodex, 0o755);
-      process.env.CODEX_BIN = fakeCodex;
-      writeFileSync(NATIVE_CATALOG_PATH, JSON.stringify({
-        captured_with: "codex-cli 1.0.0",
-        native_binary_fingerprint: "old-build",
-        models: [oldNative],
-      }));
-      assert.equal(
-        nativeCatalogDriftDetected(),
-        true,
-        "discovery-disabled drift detection still catches a local Codex update",
-      );
     } finally {
       delete process.env.CODEX_ROUTER_NO_DISCOVERY;
-      delete process.env.CODEX_BIN;
-      writeFileSync(NATIVE_CATALOG_PATH, JSON.stringify(storedCatalog));
       writeFileSync(
         path.join(codexHome, "models_cache.json"),
         JSON.stringify(modelsCache),
@@ -154,14 +130,14 @@ test("drift detection triggers republish with new arbitrary native in merged out
         return { status: "updated" };
       },
     });
-
+    
     // Republish should have succeeded
     assert.equal(republished, true, "republish succeeded");
 
     // VERIFY: merged-models.json or native-models.json should now contain NEW arbitrary native
     const updated = JSON.parse(readFileSync(NATIVE_CATALOG_PATH, "utf8"));
     const updatedSlugs = updated.models.map(m => m.slug);
-
+    
     assert.ok(
       updatedSlugs.includes("gpt-7-prime"),
       "NEW arbitrary native (gpt-7-prime) appears in native-models.json after republish"
@@ -178,7 +154,7 @@ test("drift detection triggers republish with new arbitrary native in merged out
     else delete process.env.CODEX_HOME;
     if (originalTarget !== undefined) process.env.MODEL_ROUTER_TARGET = originalTarget;
     else delete process.env.MODEL_ROUTER_TARGET;
-
+    
     rmSync(tempDir, { recursive: true, force: true });
   }
 });

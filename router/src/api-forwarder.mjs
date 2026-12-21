@@ -1,5 +1,18 @@
+import { compatibilityLayerError } from "./compatibility-layer-state.mjs";
+import { rejectGenerationRedirect } from "./generation-redirect.mjs";
+import { normalizeAzureOpenAIResponsesRequest } from "./azure-openai-compat.mjs";
 import http from "node:http";
-import { usesNativeChatReasoning } from "./chat-reasoning.mjs";
+import {
+  requiresReasoningContentOnToolCalls,
+  usesNativeChatReasoning,
+} from "./chat-reasoning.mjs";
+import {
+  createReasoningReplayJsonTap,
+  createReasoningReplayTap,
+  reasoningForToolCalls,
+  toolCallIdsOf,
+} from "./chat-reasoning-replay.mjs";
+import { EFFORT_LADDER, declaredEffort } from "./effort-ladder.mjs";
 import {
   deepSeekResponsesEffort,
   deepSeekResponsesInput,
@@ -10,6 +23,7 @@ import {
   applyKeepAliveTimeouts,
   endStreamedResponse,
   formatErrorChain,
+  foldInterveningAssistantMessages,
   HOP_BY_HOP_HEADERS,
   httpErrorStatus,
   installGracefulShutdown,
@@ -24,6 +38,7 @@ import { PORTS, TARGET } from "./paths.mjs";
 import {
   API_MODELS,
   MODEL_BY_GATEWAY_ID,
+  COMPATIBILITY_DISABLED_MODELS,
   PROVIDERS,
   RUNTIME_PROVIDERS,
   providerForModel,
@@ -59,6 +74,7 @@ import { relayCommandCodeGenerate } from "./commandcode-relay.mjs";
 import { VERSION } from "./version.mjs";
 import { installStableFetchTransport } from "./fetch-transport.mjs";
 import { zaiCacheUsageTransform } from "./zai-cache-usage.mjs";
+import { GrokChatServiceTierTransform, grokChatServiceTierBody } from "./grok-service-tier-compat.mjs";
 import {
   buildNamespaceLookupsFromTools,
   createResponsesJsonTransform,
@@ -68,9 +84,19 @@ import {
 import { threadIdFromHeaders } from "./codex-session-names.mjs";
 import { applyOpenCodeSessionHeaders, isOpenCodeProvider } from "./opencode-session.mjs";
 import {
-  clampOpenCodeMessageContent,
-  clampUnionAlphaCompletion,
-} from "./union-alpha-compat.mjs";
+  applyOpenCodeFreeFingerprint,
+  applyOpenCodeFreeLaneHeaders,
+  isOpenCodeFreeLaneProvider,
+  openCodeFreeFingerprintStyle,
+} from "./opencode-free-lane.mjs";
+import { clampOpenCodeMessageContent } from "./opencode-message-compat.mjs";
+import {
+  ensureOpenCodeGeminiThoughtSignatures,
+  isOpenCodeGeminiModel,
+  OPENCODE_GEMINI_BASE_URL,
+  OPENCODE_GEMINI_BASE_URL_ENV,
+  openCodeGeminiModelFromRoute,
+} from "./opencode-gemini.mjs";
 import {
   effectiveProviderCredentialStatus,
   providerApiKeyAuthoritySnapshot,
@@ -87,8 +113,17 @@ import {
   stripCodexEncryptedSchemaAnnotation,
 } from "./tool-schema-root.mjs";
 import { requestGenericProvider } from "./generic-providers.mjs";
+import { genericProviderWebSocketTarget } from "./generic-providers.mjs";
 import { genericProviderConfigured } from "./generic-provider-readiness.mjs";
 import { withoutInputMessagePhase } from "./message-phase.mjs";
+import {
+  WsUpgradeRefusedError,
+  collectResponsesRequest,
+  markWsTransportFailure,
+  responsesWebSocketTransportUsable,
+  wsTransportAvailable,
+} from "./responses-ws-client.mjs";
+import { providerPoolRegistry } from "./provider-ws-pool.mjs";
 import { providerTransportError } from "./transport-failure.mjs";
 import {
   endpointCapabilityError,
@@ -196,19 +231,8 @@ function hy4Effort(value, levels) {
 // request under the model's floor lands on that floor. An absent or unknown
 // value is treated as "high", which is what the two-tier map sent before this
 // generalization.
-const EFFORT_LADDER = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
-
-function declaredEffort(value, levels) {
-  const declared = levels
-    .filter((effort) => EFFORT_LADDER.includes(effort))
-    .sort((left, right) => EFFORT_LADDER.indexOf(left) - EFFORT_LADDER.indexOf(right));
-  if (!declared.length) return undefined;
-  if (["xhigh", "max", "ultra"].includes(value)) return declared.at(-1);
-  const requested = EFFORT_LADDER.indexOf(value);
-  const ceiling = requested === -1 ? EFFORT_LADDER.indexOf("high") : requested;
-  const atOrBelow = declared.filter((effort) => EFFORT_LADDER.indexOf(effort) <= ceiling);
-  return atOrBelow.at(-1) || declared[0];
-}
+// The effort clamp lives in `effort-ladder.mjs`: this module starts a server at
+// import time, so a pure helper has to live somewhere a unit test can reach it.
 
 // DashScope's OpenAI-compatible surfaces take the flat `reasoning_effort` on
 // /chat/completions and the nested `reasoning.effort` on /responses, and the
@@ -291,58 +315,9 @@ function dashscopeEffortFamily(upstreamModel) {
   return DASHSCOPE_EFFORT_FAMILIES.find((entry) => entry.match.test(upstream));
 }
 
-// Strict chat-completions providers (e.g. MiniMax) reject a turn whose tool
-// result messages do not immediately follow the assistant message carrying the
-// matching tool_calls. When the upstream Responses-API history is translated to
-// chat completions, an assistant turn that produced both tool_calls and a text
-// message can arrive as two consecutive assistant messages (one with
-// tool_calls, one with the text), so the tool results no longer follow the
-// tool-call-bearing assistant. Coalesce runs of consecutive assistant messages
-// into a single assistant message (combining content and tool_calls) so the
-// chat-completions contract holds. This is a safe normalization: consecutive
-// assistant messages are not a valid multi-turn shape, so merging them cannot
-// change a well-formed conversation.
-function combineAssistantContent(target, source) {
-  const sourceContent = source.content;
-  if (sourceContent === undefined || sourceContent === null) return;
-  const targetContent = target.content;
-  if (targetContent === undefined || targetContent === null || targetContent === "") {
-    target.content = sourceContent;
-    return;
-  }
-  if (typeof targetContent === "string" && typeof sourceContent === "string") {
-    target.content = `${targetContent}\n${sourceContent}`;
-    return;
-  }
-  const targetBlocks = Array.isArray(targetContent) ? targetContent : [targetContent];
-  const sourceBlocks = Array.isArray(sourceContent) ? sourceContent : [sourceContent];
-  target.content = [...targetBlocks, ...sourceBlocks];
-}
-
-function coalesceAssistantMessages(messages) {
-  if (!Array.isArray(messages) || messages.length < 2) return messages;
-  const coalesced = [];
-  for (const message of messages) {
-    const previous = coalesced[coalesced.length - 1];
-    if (
-      message?.role === "assistant" &&
-      previous?.role === "assistant" &&
-      (Array.isArray(previous.tool_calls) || Array.isArray(message.tool_calls))
-    ) {
-      combineAssistantContent(previous, message);
-      if (Array.isArray(message.tool_calls) && message.tool_calls.length) {
-        previous.tool_calls = [...(previous.tool_calls || []), ...message.tool_calls];
-      }
-      continue;
-    }
-    coalesced.push(message);
-  }
-  return coalesced;
-}
-
-function restoreNativeReasoningContent(messages, { hasTools = false } = {}) {
+function restoreNativeReasoningContent(messages) {
   if (!Array.isArray(messages)) return messages;
-  const restored = messages.map((message) => {
+  return messages.map((message) => {
     if (message?.role !== "assistant" || !Array.isArray(message.content)) return message;
     const reasoning = [];
     const visible = [];
@@ -377,36 +352,32 @@ function restoreNativeReasoningContent(messages, { hasTools = false } = {}) {
     }
     return restored;
   });
-  return hasTools ? fillUnreplayedReasoning(restored) : restored;
 }
 
-// DeepSeek states the rule itself: once a request carries `tools`, the chain of
-// thought of every previous turn is expected back, and a history that omits it
-// -- from one turn or from all of them -- is answered with HTTP 400 "The
-// `reasoning_content` in the thinking mode must be passed back to the API".
-// Codex stores a native turn's reasoning as ciphertext plus a summary, and the
-// summary is empty whenever the provider had none to give, so handing a native
-// session to a Chat thinking route -- the Codex-dry tandem, or a manual switch
-// after native turns -- replays turns the vendor has no chain of thought for.
-// Measured end to end on a captured 155-item native history against opencode
-// Go on 18 September 2026: the request 400s as captured, 200 with the
-// empty-summary turn filled in, and 400 again with every summary emptied --
-// so the short tool loops that answer 200 without any reasoning are not the
-// rule, the tool-bearing history is.
-//
-// Every assistant turn that calls a tool therefore carries one. The stub is
-// labelled, because it is concatenated into the model's context as its own
-// past thinking; the alternative is losing the turn. History without tools is
-// left alone: the vendor ignores reasoning there, and nothing asks for it.
-const UNREPLAYED_REASONING =
-  "[reasoning unavailable: this turn's thinking was recorded without a plaintext replay]";
-
-function fillUnreplayedReasoning(messages) {
+function ensureToolCallReasoningContent(messages) {
+  if (!Array.isArray(messages)) return messages;
   return messages.map((message) => {
-    if (message?.role !== "assistant") return message;
-    if (!Array.isArray(message.tool_calls) || !message.tool_calls.length) return message;
-    if (typeof message.reasoning_content === "string" && message.reasoning_content) return message;
-    return { ...message, reasoning_content: UNREPLAYED_REASONING };
+    if (
+      message?.role !== "assistant" ||
+      !Array.isArray(message.tool_calls) ||
+      message.tool_calls.length === 0
+    ) {
+      return message;
+    }
+    // Real reasoning already present: never rewrite it, so upstream prefixes
+    // (and their cache hits) stay byte-identical.
+    if (typeof message.reasoning_content === "string" && message.reasoning_content) {
+      return message;
+    }
+    // The contract needs the model's own reasoning, not merely the field:
+    // replay the text remembered from the turn that produced these calls, which
+    // history preserves by call id even across compaction.
+    const remembered = reasoningForToolCalls(toolCallIdsOf(message));
+    if (remembered) return { ...message, reasoning_content: remembered };
+    // Nothing remembered: keep the field present, exactly as before.
+    return typeof message.reasoning_content === "string"
+      ? message
+      : { ...message, reasoning_content: "" };
   });
 }
 
@@ -429,6 +400,13 @@ function toolCallIds(message) {
 
 function ensureToolResultsForCalls(messages) {
   if (!Array.isArray(messages) || messages.length === 0) return messages;
+  // The shared fold preserves assistant runs whose opaque metadata conflicts.
+  // Their real results may follow those unmerged items. Keep that ambiguous
+  // history for upstream rejection instead of replacing results with stubs.
+  if (messages.some((message, index) => (
+    message?.role === "assistant" && toolCallIds(message).length > 0
+    && messages[index + 1]?.role === "assistant"
+  ))) return messages;
   const repaired = [];
   let index = 0;
   while (index < messages.length) {
@@ -573,6 +551,45 @@ function flattenRecursiveToolSchemas(payload, protocol, options) {
   );
 }
 
+// Meta validates a replayed function call's `arguments` as JSON and answers the
+// whole request with HTTP 400 "`arguments` must be valid JSON" before
+// inference, so the turn is lost -- and, because the call stays in the
+// transcript, so is every later turn in that thread.
+//
+// Measured on a Muse Spark 1.3 Contributor thread that called an MCP tool
+// without arguments: the model emitted the call with `arguments: ""`, Codex
+// recorded the call and the server's "pattern is required" output, and the next
+// request died on replay. The call already ran, so its argument text is
+// transcript filler: an absent, empty, or whitespace-only string becomes `{}`,
+// which is what the model meant and what the endpoint accepts. Anything else is
+// left alone -- an unparseable non-empty string is a different failure and must
+// not be silently rewritten.
+const STRICT_FUNCTION_CALL_ARGUMENT_PROVIDER_IDS = new Set(["meta"]);
+
+function repairEmptyFunctionCallArguments(payload) {
+  if (!Array.isArray(payload.input)) return;
+  let repaired = 0;
+  const input = payload.input.map((item) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return item;
+    if (item.type !== "function_call") return item;
+    const raw = item.arguments;
+    const missing =
+      raw === undefined ||
+      raw === null ||
+      (typeof raw === "string" && raw.trim() === "");
+    if (!missing) return item;
+    repaired += 1;
+    return { ...item, arguments: "{}" };
+  });
+  if (!repaired) return;
+  payload.input = input;
+  // Never quieted: a call in the caller's transcript changed shape, and an
+  // unattended service is exactly where that must not happen in silence.
+  console.error(
+    `[api-forwarder] replaced ${repaired} empty function-call argument string(s) with "{}"`,
+  );
+}
+
 // A trailing model turn is a destructive rewrite: it discards part of the
 // caller's conversation. Only Google's own provider gets that behavior from
 // identity. Resellers and custom endpoints must opt in per model after their
@@ -585,7 +602,19 @@ function requiresTrailingUserTurn(provider, model) {
         provider?.id === "gemini-api" ||
         provider?.ownedBy?.toLowerCase?.() === "google"
       )) ||
-    model?.requiresTrailingUserTurn === true
+    model?.requiresTrailingUserTurn === true ||
+    isAnthropicClaude55(provider, model)
+  );
+}
+
+function isAnthropicClaude55(provider, model) {
+  return (
+    provider?.protocol === "anthropic" &&
+    [model?.slug, model?.upstreamModel, model?.gatewayModel, model?.model].some(
+      (id) =>
+        typeof id === "string" &&
+        /claude-(?:opus|sonnet|haiku)-5-5(?:$|[^0-9])/i.test(id),
+    )
   );
 }
 
@@ -782,9 +811,18 @@ function trimTrailingModelTurns(messages) {
   return trimmed;
 }
 
+function trimToTrailingUserMessage(messages) {
+  const trimmed = [...messages];
+  while (trimmed.length > 0 && trimmed[trimmed.length - 1]?.role !== "user") {
+    trimmed.pop();
+  }
+  return trimmed;
+}
+
 function sanitizeChatToolHistory(messages, provider, model) {
   if (!Array.isArray(messages)) return messages;
-  const repaired = ensureToolResultsForCalls(coalesceAssistantMessages(messages));
+  foldInterveningAssistantMessages(messages);
+  const repaired = ensureToolResultsForCalls(messages);
   let cleaned = repaired;
   if (isGeminiProvider(provider, model)) {
     cleaned = ensureGeminiThoughtSignatures(sanitizeGeminiImageContent(repaired));
@@ -992,15 +1030,28 @@ function normalizeBody(buffer, contentType, route) {
     error.status = 400;
     throw error;
   }
-  // Codex tags outbound payloads with caller identity that no upstream
-  // provider consumes; strict providers reject the unknown field outright.
+  // Codex tags outbound payloads with caller identity and access programs that
+  // no upstream provider consumes; strict providers reject the unknown field outright.
   delete payload.client_metadata;
-  const requestedModel = String(payload.model || "");
+  delete payload.access_programs;
+  const nativeGeminiModel = openCodeGeminiModelFromRoute(route);
+  const requestedModel = String(payload.model || nativeGeminiModel || "");
+  if (COMPATIBILITY_DISABLED_MODELS.has(requestedModel.replace(/^responses\//, ""))) {
+    const error = new Error(compatibilityLayerError(requestedModel).error.message);
+    error.status = 409;
+    error.code = "compatibility_layer_disabled";
+    throw error;
+  }
   // LiteLLM's Responses bridge prefixes the gateway id with `responses/` on
   // the upstream wire format; the forwarder still owns the id translation.
   const model =
     MODEL_BY_GATEWAY_ID.get(requestedModel.replace(/^responses\//, "")) ||
-    MODEL_BY_GATEWAY_ID.get(requestedModel);
+    MODEL_BY_GATEWAY_ID.get(requestedModel) ||
+    API_MODELS.find(
+      (candidate) =>
+        isOpenCodeGeminiModel(candidate) &&
+        candidate.upstreamModel === nativeGeminiModel,
+    );
   const provider = model && providerForModel(model);
   const adapter = vertexAdapterForModel(model, provider);
   if (!model || provider?.kind !== "openai-compatible") {
@@ -1008,15 +1059,18 @@ function normalizeBody(buffer, contentType, route) {
     error.status = 400;
     throw error;
   }
-  const expectedRoute =
-    adapter?.route ||
-    (provider.protocol === "anthropic"
-      ? "/messages"
-      : provider.protocol === "openai-responses"
-        ? "/responses"
-        : provider.protocol === "openai-decisions"
-          ? "/decisions"
-        : "/chat/completions");
+  const openCodeGeminiNative = isOpenCodeGeminiModel(model) &&
+    nativeGeminiModel === model.upstreamModel;
+  const expectedRoute = openCodeGeminiNative
+    ? route
+    : adapter?.route ||
+      (provider.protocol === "anthropic"
+        ? "/messages"
+        : provider.protocol === "openai-responses"
+          ? "/responses"
+          : provider.protocol === "openai-decisions"
+            ? "/decisions"
+          : "/chat/completions");
   if (
     route === "/embeddings"
       ? !supportsOpenAIModelEndpoint(route, { model, provider })
@@ -1032,26 +1086,27 @@ function normalizeBody(buffer, contentType, route) {
     throw error;
   }
 
-  payload.model = model.upstreamModel;
-  // The router labels a routed Chat call with the depth it decided, in a field
-  // LiteLLM's Responses bridge does not recognize and therefore relays instead
-  // of dropping (see the comment on the router side). LiteLLM's own
-  // `reasoning_effort` support check only knows OpenAI's own model labels, so
-  // this is the channel that survives a gateway id. Restore the value onto this
-  // model's declared ladder here, where the ladder already lives, and never let
-  // the marker reach the provider.
-  if (payload.router_reasoning_effort !== undefined) {
-    const requested = payload.router_reasoning_effort;
-    const levels = (model.reasoningLevels || []).map((level) => level.effort);
-    // One declared rung is not a ladder: those entries either have no effort
-    // control or reject every value but their own, and the profile chain below
-    // drops the parameter for them.
-    const effort = levels.length > 1 && typeof requested === "string"
-      ? declaredEffort(requested, levels)
-      : undefined;
-    if (effort) payload.reasoning_effort = effort;
-    delete payload.router_reasoning_effort;
+  if (openCodeGeminiNative) {
+    // LiteLLM writes native Gemini history with snake_case function_call
+    // parts. Older synthetic tool-call history has no signature, which Gemini
+    // rejects before it can read the function response.
+    ensureOpenCodeGeminiThoughtSignatures(payload);
+    delete payload.model;
+    return {
+      body: Buffer.from(JSON.stringify(payload), "utf8"),
+      model,
+      provider,
+      endpoint: {
+        ...provider,
+        baseUrl: OPENCODE_GEMINI_BASE_URL,
+        baseUrlEnv: OPENCODE_GEMINI_BASE_URL_ENV,
+      },
+      payload,
+      targetPath: route,
+    };
   }
+
+  payload.model = model.upstreamModel;
   // Embeddings and Decisions have their own wire contracts. Keep every
   // provider-specific field unchanged and never send either through a chat
   // adapter or profile-specific normalisation.
@@ -1081,6 +1136,38 @@ function normalizeBody(buffer, contentType, route) {
       delete payload.thinking;
     }
     payload = normalizeOpenAIRequest(payload);
+    payload = normalizeAzureOpenAIResponsesRequest(payload, { providerId: model.provider, route });
+    if (usesDeepSeekResponses(model) && payload.reasoning.effort !== "none" &&
+      (payload.tool_choice === "required" || (payload.tool_choice?.type === "function" &&
+        typeof payload.tool_choice.name === "string" && payload.tool_choice.name) ||
+        (payload.tool_choice?.type === "allowed_tools" && payload.tool_choice.mode === "required"))) {
+      // Native DeepSeek Responses rejects forced tools while thinking. Omitting
+      // the choice leaves tools available under the upstream default. For a
+      // named or required allowed-tools choice, offer only those tools. Leave
+      // unknown or malformed restrictions invalid rather than widening access.
+      if (payload.tool_choice === "required") {
+        delete payload.tool_choice;
+      } else if (payload.tool_choice.type === "function") {
+        const matches = payload.tools?.filter((tool) => tool.name === payload.tool_choice.name);
+        if (matches?.length === 1) {
+          payload.tools = matches;
+          delete payload.tool_choice;
+        }
+      } else {
+        const allowed = payload.tool_choice.tools;
+        if (Array.isArray(allowed) && allowed.length > 0 &&
+          allowed.every((tool) => ["function", "custom"].includes(tool?.type) &&
+            typeof tool.name === "string" && tool.name)) {
+          const keys = new Set(allowed.map((tool) => `${tool.type}\0${tool.name}`));
+          const matches = allowed.map((choice) => payload.tools?.filter((tool) =>
+            tool.type === choice.type && tool.name === choice.name));
+          if (keys.size === allowed.length && matches.every((group) => group?.length === 1)) {
+            payload.tools = matches.map((group) => group[0]);
+            delete payload.tool_choice;
+          }
+        }
+      }
+    }
     // The router labels routed assistant messages with Codex's `phase`, and
     // Codex replays it on every later turn. An operator-configured Responses
     // endpoint is an unknown validator, so it gets the pre-label history
@@ -1168,12 +1255,10 @@ function normalizeBody(buffer, contentType, route) {
   if (Array.isArray(payload.messages)) {
     payload.messages = sanitizeChatToolHistory(payload.messages, provider, model);
     if (usesNativeChatReasoning(model)) {
-      payload.messages = restoreNativeReasoningContent(payload.messages, {
-        // The vendor asks for the replay only while the request carries tools
-        // (`deepseek-thinking` profiles forbid them one at a time, DeepSeek's
-        // guide states the rule); without them it ignores the field entirely.
-        hasTools: Array.isArray(payload.tools) && payload.tools.length > 0,
-      });
+      payload.messages = restoreNativeReasoningContent(payload.messages);
+    }
+    if (requiresReasoningContentOnToolCalls(model)) {
+      payload.messages = ensureToolCallReasoningContent(payload.messages);
     }
   }
   if (provider.authProfile === "github-copilot") {
@@ -1216,6 +1301,9 @@ function normalizeBody(buffer, contentType, route) {
   }
   if (provider.id === "gemini-api") {
     inlineGeminiToolSchemaRefs(payload);
+  }
+  if (STRICT_FUNCTION_CALL_ARGUMENT_PROVIDER_IDS.has(provider.id)) {
+    repairEmptyFunctionCallArguments(payload);
   }
   // Deliberately its own statement rather than a branch of the profile chain
   // below: this is an upstream limitation, and every route that has it also
@@ -1347,7 +1435,11 @@ function normalizeBody(buffer, contentType, route) {
     delete payload.temperature;
     delete payload.top_p;
   } else if (model.requestProfile === "xai-reasoning") {
-    if (!["low", "medium", "high"].includes(payload.reasoning_effort)) {
+    // The accepted rungs belong to the model: grok-4.5 stops at high, while
+    // grok-4.7 documents xhigh and publishes it, so it must not be clamped.
+    const accepted = ["low", "medium", "high"];
+    if (model.reasoningLevels?.some((level) => level?.effort === "xhigh")) accepted.push("xhigh");
+    if (!accepted.includes(payload.reasoning_effort)) {
       payload.reasoning_effort = "high";
     }
     delete payload.presence_penalty;
@@ -1495,16 +1587,26 @@ function normalizeBody(buffer, contentType, route) {
     }
   }
   if (adapter) payload = adapter.normalizeBody(payload, model);
-  clampUnionAlphaCompletion(payload, model);
+  // OpenCode's anonymous free lane needs the public CLI fingerprint on the
+  // body (official read/shell defs + <env>) before the bytes leave the box.
+  if (isOpenCodeFreeLaneProvider(provider)) {
+    applyOpenCodeFreeFingerprint(payload, openCodeFreeFingerprintStyle(route));
+  }
   const targetPath = adapter?.targetPath
     ? adapter.targetPath({ model, body: payload })
     : undefined;
+  // Keep the Anthropic 5.5 turn boundary valid after all provider-specific
+  // request rewrites, including any changes made above.
+  if (isAnthropicClaude55(provider, model) && Array.isArray(payload.messages)) {
+    payload.messages = trimToTrailingUserMessage(payload.messages);
+  }
   // The provider still answers protocol, auth profile, and identity; the
   // endpoint answers where the request goes and what authenticates it. For
   // every provider but a per-model-endpoint one they are the same object.
   const endpoint = endpointForModel(model);
   return {
     body: Buffer.from(JSON.stringify(payload), "utf8"),
+    route,
     model,
     provider,
     endpoint,
@@ -1529,7 +1631,12 @@ function upstreamHeaders(requestHeaders, body, apiKey, provider, extraHeaders = 
   ]);
   for (const [name, value] of Object.entries(requestHeaders)) {
     const lower = name.toLowerCase();
-    if (HOP_BY_HOP_HEADERS.has(lower) || lower === "authorization" || lower === "x-api-key") continue;
+    if (
+      HOP_BY_HOP_HEADERS.has(lower) ||
+      lower === "authorization" ||
+      lower === "x-api-key" ||
+      lower === "x-goog-api-key"
+    ) continue;
     if (provider.protocol === "vertex" && lower === "anthropic-version") continue;
     if (provider.authProfile === "github-copilot" && providerIdentityHeaders.has(lower)) continue;
     if (lower.startsWith("x-msh-") || lower.startsWith("x-codex-")) continue;
@@ -1560,10 +1667,42 @@ function upstreamHeaders(requestHeaders, body, apiKey, provider, extraHeaders = 
     requestHeaders,
     body,
   });
+  // The anonymous free lane overrides UA, Authorization, and session headers
+  // with the public CLI fingerprint. Must run after the generic session merge
+  // so a UUID x-opencode-session cannot leave FreeTierError on the wire.
+  applyOpenCodeFreeLaneHeaders(headers, {
+    provider,
+    requestHeaders,
+    body,
+  });
   // Content-Length is fetch's to compute. An explicit copy is at best
   // redundant, and the HTTP/1.1 dispatcher rejects the request outright
   // (UND_ERR_INVALID_ARG) when a caller-supplied value accompanies a body.
   return headers;
+}
+
+// The reasons Cline is known to put in an unsuccessful envelope, each mapped
+// to a diagnosis the router words itself. Anything else gets the generic
+// sentence: an unrecognized upstream string may echo prompt or account text.
+const CLINEPASS_REFUSALS = new Map([
+  [
+    "empty response content",
+    {
+      code: "clinepass_empty_response",
+      message:
+        "ClinePass returned no content for this non-streaming request. The same model usually answers when the request is streamed.",
+    },
+  ],
+]);
+
+function clinePassRefusal(reason) {
+  const known = typeof reason === "string"
+    ? CLINEPASS_REFUSALS.get(reason.trim().toLowerCase())
+    : undefined;
+  return known || {
+    code: "clinepass_unsuccessful_response",
+    message: "ClinePass answered with an unsuccessful response and no completion.",
+  };
 }
 
 async function relayUpstreamResponse(
@@ -1573,12 +1712,86 @@ async function relayUpstreamResponse(
   startedAt,
   telemetryUpstream = upstream,
 ) {
+  await rejectGenerationRedirect(upstream);
   const upstreamContentType = upstream.headers.get("content-type") || "";
+  const grokChat = normalized.provider.id === "grok-api" && normalized.route === "/chat/completions" && upstream.ok;
+  const grokStream = grokChat && upstreamContentType.toLowerCase().includes("text/event-stream");
+  if (grokChat && upstream.body && upstreamContentType.toLowerCase().includes("application/json")) {
+    const actual = grokChatServiceTierBody(await readResponseBody(upstream));
+    if (actual.serviceTier) response.setHeader("x-codex-router-grok-service-tier", actual.serviceTier);
+    const headers = new Headers(upstream.headers);
+    headers.delete("content-length");
+    headers.delete("content-encoding");
+    headers.delete("x-codex-router-grok-service-tier");
+    upstream = new Response(actual.body, { status: upstream.status, statusText: upstream.statusText, headers });
+  }
+  if (
+    normalized.provider.id === "clinepass" &&
+    normalized.route === "/chat/completions" &&
+    upstream.ok && upstream.body &&
+    upstreamContentType.toLowerCase().includes("application/json")
+  ) {
+    // Cline's non-streaming API wraps successful completions in success/data.
+    // LiteLLM needs choices at the root. Buffer under the shared upstream limit
+    // before committing any bytes, and leave unknown shapes intact.
+    let body = await readResponseBody(upstream);
+    let refusal;
+    try {
+      const envelope = JSON.parse(body.toString("utf8"));
+      if (
+        envelope?.success === true &&
+        envelope.data && typeof envelope.data === "object" &&
+        !Array.isArray(envelope.data) && Array.isArray(envelope.data.choices)
+      ) {
+        body = Buffer.from(JSON.stringify(envelope.data), "utf8");
+      } else if (
+        envelope && typeof envelope === "object" && !Array.isArray(envelope) &&
+        envelope.success === false && !Array.isArray(envelope.choices)
+      ) {
+        refusal = clinePassRefusal(envelope.error);
+      }
+    } catch {
+      // Malformed JSON belongs to the upstream; relay the original bytes.
+    }
+    if (refusal) {
+      // An HTTP 200 that Cline itself marks unsuccessful carries no root
+      // `choices`, so relaying it intact only moved the failure one hop: the
+      // gateway answered 500 "provider returned a response with no 'choices'"
+      // and the real cause never reached the caller (#938). Say what happened
+      // with a gateway-shaped error instead. The message is a fixed diagnosis
+      // chosen by an allowlisted reason; no upstream text is relayed or logged.
+      //
+      // 500, not 502: the origin ran and answered, so this is not a failure an
+      // intermediary may repeat. The gateway would still retry any 5xx, which
+      // is why ClinePass deployments are single-shot in litellm-config.mjs.
+      recordUpstreamLimits(normalized, telemetryUpstream);
+      if (!QUIET) {
+        console.error(
+          `[api-forwarder] provider=${normalized.provider.id} model=${normalized.model.upstreamModel} status=${upstream.status} refused=${refusal.code} duration_ms=${Date.now() - startedAt}`,
+        );
+      }
+      writeJson(response, 500, {
+        error: {
+          type: "provider_api_proxy_error",
+          code: refusal.code,
+          message: refusal.message,
+        },
+      });
+      return;
+    }
+    upstream = new Response(body, {
+      status: upstream.status,
+      statusText: upstream.statusText,
+      headers: upstream.headers,
+    });
+  }
   const responsesStream = normalized.responseAdapter === "responses" &&
     upstream.ok && upstreamContentType.toLowerCase().includes("text/event-stream");
   const responsesJson = normalized.responseAdapter === "responses" &&
     upstream.ok && upstreamContentType.toLowerCase().includes("application/json");
-
+  const replayJson = requiresReasoningContentOnToolCalls(normalized.model) && upstream.ok &&
+    upstreamContentType.toLowerCase().includes("application/json");
+  
   // Direct DeepSeek calls arrive with an outer, authoritative namespace/custom
   // map. Preserve their wire names here; guessing a namespace from a flattened
   // name would restore it before the outer custom-tool bridge can consume it.
@@ -1586,17 +1799,41 @@ async function relayUpstreamResponse(
   const flatToNative = (responsesStream || responsesJson) && !usesDeepSeekResponses(normalized.model)
     ? buildNamespaceLookupsFromTools(normalized.payload?.tools)
     : new Map();
-
+  
   const transform = [
-    responsesStream ? createResponsesStreamTransform(flatToNative) : undefined,
+    // Contract models: remember the reasoning this turn streams so a later
+    // replay can hand the model its own thinking back (required by the
+    // provider; an empty field is a 400). Read-only: it re-emits every byte.
+    requiresReasoningContentOnToolCalls(normalized.model) &&
+    upstreamContentType.toLowerCase().includes("text/event-stream")
+      ? createReasoningReplayTap()
+      : undefined,
+    replayJson ? createReasoningReplayJsonTap() : undefined,
+    responsesStream
+      ? createResponsesStreamTransform(flatToNative, {
+          pinResponseId: normalized.provider.authProfile === "github-copilot",
+          // Not gated on QUIET: this is the only place the reason is ever
+          // written down. The gateway relays the frame as a bare "in-stream
+          // error", so without this line a refused stream cannot be diagnosed
+          // from any log (#837).
+          // User-model IDs may contain controls or be large; keep one bounded line.
+          onInvalid: (reason) => console.error(
+            `[api-forwarder] refused Responses stream provider=${JSON.stringify(String(normalized.provider.id).slice(0, 256))} model=${JSON.stringify(String(normalized.model.upstreamModel).slice(0, 256))}: ${reason}`,
+          ),
+        })
+      : undefined,
     responsesJson ? createResponsesJsonTransform(flatToNative) : undefined,
+    grokStream ? new GrokChatServiceTierTransform() : undefined,
     zaiCacheUsageTransform(normalized.provider.id, upstreamContentType),
   ].filter(Boolean);
   const denylist = transform.length
     ? new Set([...HOP_BY_HOP_HEADERS, "content-type"])
     : undefined;
+  if (grokStream) denylist.add("x-codex-router-grok-service-tier");
   if (responsesStream) response.setHeader("Content-Type", "text/event-stream; charset=utf-8");
   if (responsesJson) response.setHeader("Content-Type", "application/json; charset=utf-8");
+  if (replayJson && !responsesJson) response.setHeader("Content-Type", upstreamContentType);
+  if (grokStream) response.setHeader("Content-Type", upstreamContentType);
   await pipeResponse(upstream, response, denylist, transform);
   recordUpstreamLimits(normalized, telemetryUpstream);
   if (!QUIET) {
@@ -1713,6 +1950,50 @@ function localModels(response) {
   });
 }
 
+// Keep canonical normalized full requests and transforms; only replace the
+// upstream transport. Continuations without full input remain on HTTP.
+const genericProviderPools = providerPoolRegistry({
+  resolveProvider: (providerId, requestPath) => ({
+    wsTarget: () => genericProviderWebSocketTarget(providerId, requestPath),
+  }),
+});
+
+function genericWsBreakerKey(providerId) {
+  return `generic-ws:${providerId}`;
+}
+
+async function acquireGenericWebSocketResponses(normalized, controller, requestPath) {
+  const providerId = normalized.provider.id;
+  if (!wsTransportAvailable(genericWsBreakerKey(providerId))) return undefined;
+  if (!responsesWebSocketTransportUsable()) return undefined;
+  let payload;
+  try { payload = JSON.parse(normalized.body.toString("utf8")); } catch { return undefined; }
+  if (payload?.stream !== true || !Array.isArray(payload.input) || payload.previous_response_id) return undefined;
+  let lease;
+  try {
+    const pool = await genericProviderPools.poolFor(providerId, requestPath);
+    lease = await pool.acquire(controller.signal);
+  } catch (error) {
+    if (controller.signal.aborted) throw error;
+    markWsTransportFailure(genericWsBreakerKey(providerId));
+    console.warn("[api-forwarder] websocket transport unavailable provider=%s%s; using HTTP", providerId,
+      error instanceof WsUpgradeRefusedError && error.status !== undefined ? ` upgrade_status=${error.status}` : "");
+    return undefined;
+  }
+  let result;
+  try {
+    result = await collectResponsesRequest(lease.connection, payload, {
+      signal: controller.signal,
+      onSettled: () => lease.release(),
+    });
+  } catch (error) {
+    lease.connection.abort();
+    lease.release();
+    throw error;
+  }
+  return { result };
+}
+
 async function handleRequest(request, response) {
   const startedAt = Date.now();
   const requestUrl = new URL(
@@ -1733,7 +2014,8 @@ async function handleRequest(request, response) {
   }
   if (
     request.method !== "POST" ||
-    !["/chat/completions", "/messages", "/responses", "/embeddings", "/decisions"].includes(route)
+    (!["/chat/completions", "/messages", "/responses", "/embeddings", "/decisions"].includes(route) &&
+      !openCodeGeminiModelFromRoute(route))
   ) {
     writeJson(response, 404, {
       error: { type: "proxy_route_not_found", message: "Unsupported API-provider route." },
@@ -1755,6 +2037,13 @@ async function handleRequest(request, response) {
   // resolve it through the built-in credential path or construct its URL here;
   // either would bypass the confinement #404 established.
   if (normalized.provider.generic === true) {
+    if (normalized.provider.transport === "websocket" && normalized.provider.protocol === "openai-responses" && route === "/responses") {
+      const ws = await acquireGenericWebSocketResponses(normalized, controller, `${route}${requestUrl.search}`);
+      if (ws) {
+        await relayUpstreamResponse(normalized, ws.result, response, startedAt);
+        return;
+      }
+    }
     const { response: upstream, dispatcher } = await requestGenericProvider(
       normalized.provider.id,
       `${route}${requestUrl.search}`,
@@ -1929,9 +2218,9 @@ async function handleRequest(request, response) {
           ),
           body: upstreamBody,
           signal: controller.signal,
-          redirect: ["/embeddings", "/decisions"].includes(route) ? "error" : "follow",
+          redirect: ["/embeddings", "/decisions"].includes(route) ? "error" : "manual",
         });
-        let attemptResponse = await sendAttempt();
+        let attemptResponse = await rejectGenerationRedirect(await sendAttempt());
         // The source credential can still be valid when Copilot changes the
         // account's inference endpoint or short-lived routing token. Preserve
         // the existing same-key force-refresh contract inside each pool
@@ -1947,7 +2236,7 @@ async function handleRequest(request, response) {
             normalized.endpoint,
           );
           attemptTarget = upstreamTarget(attemptSession, normalized, route, requestUrl.search);
-          attemptResponse = await sendAttempt();
+          attemptResponse = await rejectGenerationRedirect(await sendAttempt());
         }
         if (!attemptResponse.ok) {
           const bodyText = (await readResponseBody(attemptResponse, {
@@ -2004,6 +2293,7 @@ async function handleRequest(request, response) {
       },
     });
     const result = pooled.result;
+    if (!pooled.committed && pooled.error?.code === "upstream_redirect_refused") throw pooled.error;
     if (result?.upstreamHeaders) {
       // Plan attempts keep their provider headers separate from the safe error
       // headers relayed to the caller. Only the result the pool selected may
@@ -2060,8 +2350,9 @@ async function handleRequest(request, response) {
       ),
       body: upstreamBody,
       signal: controller.signal,
-      redirect: ["/embeddings", "/decisions"].includes(route) ? "error" : "follow",
+      redirect: ["/embeddings", "/decisions"].includes(route) ? "error" : "manual",
     });
+    await rejectGenerationRedirect(upstream);
     // Embeddings and Decisions can be billed even when the response never
     // reaches the caller. Select one pool credential above and record its
     // outcome, but do not replay the same input through another credential
@@ -2107,7 +2398,9 @@ async function handleRequest(request, response) {
       ),
       body: upstreamBody,
       signal: controller.signal,
+      redirect: "manual",
     });
+    await rejectGenerationRedirect(upstream);
   }
   // Falling back here is legal for the same reason the Copilot replay above
   // is: nothing has been relayed yet. The refusal is read rather than piped
@@ -2161,7 +2454,9 @@ async function handleRequest(request, response) {
 
 const server = http.createServer((request, response) => {
   handleRequest(request, response).catch((error) => {
-    const status = httpErrorStatus(error);
+    // A final endpoint is a configuration requirement, not a transient 5xx.
+    // LiteLLM and other callers must not retry the consumed origin request.
+    const status = error?.code === "upstream_redirect_refused" ? 400 : httpErrorStatus(error);
     const transport = providerTransportError(error);
     // Names and codes only: a forwarder failure can wrap upstream response
     // text in its message, and bodies never belong in the log. The code chain
@@ -2171,10 +2466,14 @@ const server = http.createServer((request, response) => {
     );
     if (!response.headersSent) {
       writeJson(response, status, {
-        error: transport || {
+        error: error.code === "compatibility_layer_disabled"
+          ? compatibilityLayerError("the requested route").error : transport || (error?.code === "upstream_redirect_refused" ? {
+          type: "provider_redirect_refused",
+          message: error.message,
+        } : {
           type: "provider_api_proxy_error",
           message: "The API-provider forwarder could not complete the request.",
-        },
+        }),
       });
     } else if (!response.writableEnded) {
       endStreamedResponse(response, {
@@ -2191,3 +2490,7 @@ server.listen(LISTEN_PORT, LISTEN_HOST, () => {
 });
 
 installGracefulShutdown(server, { label: "api-forwarder" });
+// Pooled upstream WebSocket connections hold sockets open past the HTTP
+// server's own drain; shut them down with the process.
+process.once("SIGTERM", () => genericProviderPools.closeAll());
+process.once("SIGINT", () => genericProviderPools.closeAll());

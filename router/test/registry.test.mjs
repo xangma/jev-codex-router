@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
 // These assertions describe the checked-in registry, so the machine's own
 // curated models (including any local Ollama models the operator has checked)
@@ -35,7 +39,11 @@ test("provider registry exposes configured API and OAuth model families", () => 
     LISTED_MODELS.map((model) => model.slug),
     [
       "ainetcafe/kimi-k3",
+      "anthropic-api/claude-fable-5.1",
+      "anthropic-api/claude-haiku-5.5",
       "anthropic-api/claude-opus-4.8",
+      "anthropic-api/claude-opus-5.5",
+      "anthropic-api/claude-sonnet-5.5",
       "antigravity-oauth/gemini-3.1-pro",
       "antigravity-oauth/gemini-3.5-flash",
       "antigravity-oauth/gemini-3.6-flash",
@@ -70,6 +78,7 @@ test("provider registry exposes configured API and OAuth model families", () => 
       "commandcode/gpt-5.6-terra",
       "commandcode/grok-4.5",
       "commandcode/grok-4.6",
+      "commandcode/grok-4.7",
       "commandcode/hy3-paid",
       "commandcode/hy4-preview",
       "commandcode/inkling-small",
@@ -85,9 +94,13 @@ test("provider registry exposes configured API and OAuth model families", () => 
       "commandcode-messages/claude-opus-5",
       "commandcode-messages/claude-sonnet-5",
       "commandcode/mimo-v2.5-pro",
+      "commandcode/mimo-v2.6-flash",
+      "commandcode/mimo-v2.6-pro-ultraspeed",
+      "commandcode/mimo-v2.6-pro",
       "commandcode/minimax-m2.7",
       "commandcode/minimax-m3",
       "commandcode/muse-spark-1.2",
+      "commandcode/muse-spark-1.3-contributor",
       "commandcode/muse-spark-1.3",
       "commandcode/nemotron-3-ultra",
       "commandcode/qwen3.7-flash",
@@ -102,19 +115,24 @@ test("provider registry exposes configured API and OAuth model families", () => 
       "deepseek/deepseek-v4-flash-vision-exp",
       "deepseek/deepseek-v4-pro",
       "deepseek/deepseek-v4.1-flash",
+      "free/auto",
       "grok-api/grok-4.5",
+      "grok-api/grok-4.7",
       "grok-oauth/grok-4.5",
       "grok-oauth/grok-4.6",
+      "grok-oauth/grok-4.7",
       "kimi-api/kimi-k3",
       "kimi-api-cn/kimi-k3",
       "kimi-oauth/k3",
       "kimi-oauth/kimi-for-coding-highspeed",
       "kimi-oauth/kimi-for-coding",
+      "meta/muse-ember-1.0",
       "meta/muse-spark-1.1",
       "meta/muse-spark-1.2-contributor",
       "meta/muse-spark-1.2",
       "meta/muse-spark-1.3-contributor",
       "meta/muse-spark-1.3",
+      "meta/muse-wonder-1.0",
       "minimax-token-plan/minimax-m3",
       "nano-gpt/tencent/hy4-preview",
       "nousresearch/claude-fable-5.1",
@@ -130,6 +148,7 @@ test("provider registry exposes configured API and OAuth model families", () => 
       "nousresearch/glm-5.3",
       "nousresearch/gpt-5.6-terra",
       "nousresearch/grok-4.6",
+      "nousresearch/grok-4.7",
       "nousresearch/hermes-4-405b",
       "nousresearch/hermes-4-70b",
       "nousresearch/hy3-free",
@@ -141,6 +160,9 @@ test("provider registry exposes configured API and OAuth model families", () => 
       "nousresearch/laguna-xs-2.1-free",
       "nousresearch/longcat-2.0-free",
       "nousresearch/mimo-v2.5-pro",
+      "nousresearch/mimo-v2.6-flash",
+      "nousresearch/mimo-v2.6-pro-ultraspeed",
+      "nousresearch/mimo-v2.6-pro",
       "nousresearch/minimax-m3",
       "nousresearch/muse-spark-1.2-contributor",
       "nousresearch/muse-spark-1.3-contributor",
@@ -160,6 +182,7 @@ test("provider registry exposes configured API and OAuth model families", () => 
       "ollama-cloud/kimi-k2.7-code",
       "ollama-cloud/kimi-k3",
       "ollama-cloud/minimax-m3",
+      "opencode-go/beam-free",
       "opencode-go/deepseek-v4-flash-vision-exp",
       "opencode-go/deepseek-v4-flash",
       "opencode-go/deepseek-v4-pro",
@@ -176,8 +199,12 @@ test("provider registry exposes configured API and OAuth model families", () => 
       "opencode-go/kimi-k2.7-code",
       "opencode-go/kimi-k3",
       "opencode-go/longcat-2.0",
+      "opencode-go/longcat-2.5-preview-free",
       "opencode-go/mimo-v2.5-pro",
       "opencode-go/mimo-v2.5",
+      "opencode-go/mimo-v2.6-flash",
+      "opencode-go/mimo-v2.6-pro",
+      "opencode-go/minimax-m3.1-flash-free",
       "opencode-go/qwen3.5-plus",
       "opencode-go-messages/minimax-m2.5",
       "opencode-go-messages/minimax-m2.7",
@@ -187,26 +214,29 @@ test("provider registry exposes configured API and OAuth model families", () => 
       "opencode-go-messages/qwen3.7-plus",
       "opencode-go-messages/qwen3.8-flash",
       "opencode-go-messages/qwen3.8-max",
-      "opencode-go-messages/union-alpha",
       "opencode-go-responses/gpt-5.6-luna",
       "opencode-go-responses/grok-4.5",
       "opencode-go-responses/grok-4.6",
+      "opencode-go-responses/grok-4.7",
       "opencode-go-responses/muse-spark-1.2-contributor",
       "opencode-go-responses/muse-spark-1.3-contributor",
-      "opencode-free-responses/muse-spark-1.3-contributor-free",
       "openrouter/claude-fable-5.1",
+      "openrouter/deepseek-v4-pro",
       "openrouter/deepseek-v4.1-flash",
       "openrouter/gemini-3.8-flash",
       "openrouter/glm-5.3-flash",
       "openrouter/glm-5.3",
       "openrouter/grok-4.6",
+      "openrouter/grok-4.7",
       "openrouter/tencent/hy4-preview",
+      "openrouter/mimo-v2.6-flash",
+      "openrouter/mimo-v2.6-pro-ultraspeed",
+      "openrouter/mimo-v2.6-pro",
       "openrouter/muse-spark-1.2-contributor",
       "openrouter/muse-spark-1.2",
       "openrouter/muse-spark-1.3-contributor",
       "openrouter/muse-spark-1.3",
       "openrouter/qwen3.8-flash",
-      "openrouter/union-alpha",
       "qwen-plan/deepseek-v4-flash-0731",
       "qwen-plan/deepseek-v4-pro-0813",
       "qwen-plan/deepseek-v4-pro",
@@ -217,11 +247,20 @@ test("provider registry exposes configured API and OAuth model families", () => 
       "qwen-plan/qwen3.8-flash",
       "qwen-plan/qwen3.8-max-preview",
       "qwen-plan/qwen3.8-max",
+      "stepfun-api/step-3.5-flash-2603",
+      "stepfun-api/step-3.7-flash",
+      "stepfun-api/step-5-preview",
+      "stepfun-api-cn/step-3.5-flash-2603",
+      "stepfun-api-cn/step-3.7-flash",
+      "stepfun-api-cn/step-5-preview",
       "venice/claude-fable-5.1",
       "venice/gemini-3.8-flash",
       "venice/glm-5.3",
       "xiaomi-mimo/mimo-v2.5-pro",
       "xiaomi-mimo/mimo-v2.5",
+      "xiaomi-mimo/mimo-v2.6-flash",
+      "xiaomi-mimo/mimo-v2.6-pro-ultraspeed",
+      "xiaomi-mimo/mimo-v2.6-pro",
       "zai-api/glm-4.7",
       "zai-api/glm-5.2",
       "zai-api/glm-5.3-flash",
@@ -442,12 +481,12 @@ test("provider registry exposes configured API and OAuth model families", () => 
   const opencodeFree = PROVIDERS.get("opencode-free");
   const opencodeFreeResponses = PROVIDERS.get("opencode-free-responses");
   assert.equal(opencodeFree.authMode, "anonymous");
-  assert.equal(opencodeFree.baseUrl, "https://opencode.ai/zen/v1");
+  assert.equal(opencodeFree.baseUrl, "https://opencode.ai/inference/v1");
   assert.equal(opencodeFree.credential, undefined);
   assert.equal(opencodeFreeResponses.variantOf, "opencode-free");
   assert.equal(opencodeFreeResponses.protocol, "openai-responses");
   assert.equal(opencodeFreeResponses.authMode, "anonymous");
-  assert.equal(opencodeFreeResponses.baseUrl, "https://opencode.ai/zen/v1");
+  assert.equal(opencodeFreeResponses.baseUrl, "https://opencode.ai/inference/v1");
   assert.equal(opencodeFreeResponses.baseUrlEnv, undefined);
   assert.equal(opencodeFreeResponses.credential, undefined);
   assert.equal(opencodeFreeResponses.anonymousModelPolicy, "explicit-models");
@@ -577,11 +616,19 @@ test("provider registry exposes configured API and OAuth model families", () => 
   assert.deepEqual(PROVIDERS.get("vertex").credential, {
     resolver: "google-application-default",
   });
-  // Deliberate v1 holdouts. Both are unproven through the native collaboration
+  // Deliberate v1 holdouts. Each is unproven through the native collaboration
   // probe AGENTS.md requires, and a v2 claim is not inherited from a sibling
-  // route: kimi-api-cn is the same model on a different platform, which is
-  // exactly the kind of "surely it also works" assumption the probe exists for.
-  const unprovenForV2 = new Set(["grok-oauth/grok-4.6", "kimi-api-cn/kimi-k3"]);
+  // route: kimi-api-cn is the same model on a different platform, and the two
+  // Grok 4.7 routes are a newer model on platforms whose 4.5 entry is
+  // certified -- exactly the kind of "surely it also works" assumption the
+  // probe exists for. A v2 claim here needs an accepted v2_agent/ artifact in
+  // the same pull request.
+  const unprovenForV2 = new Set([
+    "grok-api/grok-4.7",
+    "grok-oauth/grok-4.6",
+    "grok-oauth/grok-4.7",
+    "kimi-api-cn/kimi-k3",
+  ]);
   for (const model of LISTED_MODELS.filter(({ provider, slug }) =>
     /^(?:kimi|grok)-/.test(provider) && !unprovenForV2.has(slug),
   )) {
@@ -629,18 +676,20 @@ test("provider registry exposes configured API and OAuth model families", () => 
   assert.deepEqual(ollamaK3.inputModalities, ["text", "image"]);
   // Hosted search is an xAI-backend behavior. Standalone search is limited to
   // provider/model pairs verified against Codex's client-side replay path.
-  for (const slug of ["grok-oauth/grok-4.5", "grok-oauth/grok-4.6"]) {
+  for (const slug of ["grok-oauth/grok-4.5", "grok-oauth/grok-4.6", "grok-oauth/grok-4.7"]) {
     assert.deepEqual(MODEL_BY_SLUG.get(slug).searchTool, { mode: "hosted" });
   }
   const standaloneSearchSlugs = new Set([
+    "opencode-go/glm-5.3-flash",
     "deepseek/deepseek-v4-flash",
     "deepseek/deepseek-v4-flash-vision-exp",
     "opencode-go/deepseek-v4-flash",
     "xiaomi-mimo/mimo-v2.5",
     "zai-coding/glm-5.3",
+    "zai-coding/glm-5.3-flash",
   ]);
   for (const model of MODELS) {
-    if (["grok-oauth/grok-4.5", "grok-oauth/grok-4.6"].includes(model.slug) || standaloneSearchSlugs.has(model.slug)) continue;
+    if (["grok-oauth/grok-4.5", "grok-oauth/grok-4.6", "grok-oauth/grok-4.7"].includes(model.slug) || standaloneSearchSlugs.has(model.slug)) continue;
     assert.equal(model.searchTool, undefined, model.slug);
   }
   // Original-detail images are declared per slug on canonical vision
@@ -653,8 +702,10 @@ test("provider registry exposes configured API and OAuth model families", () => 
     "anthropic-api/claude-opus-4.8",
     "deepseek/deepseek-v4-flash-vision-exp",
     "grok-api/grok-4.5",
+    "grok-api/grok-4.7",
     "grok-oauth/grok-4.5",
     "grok-oauth/grok-4.6",
+    "grok-oauth/grok-4.7",
     "kimi-api-cn/kimi-k3",
     "kimi-api/kimi-k3",
     "kimi-oauth/k3",
@@ -667,6 +718,9 @@ test("provider registry exposes configured API and OAuth model families", () => 
     "qwen-plan/qwen3.8-max",
     "qwen-plan/qwen3.8-max-preview",
     "xiaomi-mimo/mimo-v2.5",
+    "xiaomi-mimo/mimo-v2.6-flash",
+    "xiaomi-mimo/mimo-v2.6-pro",
+    "xiaomi-mimo/mimo-v2.6-pro-ultraspeed",
   ]);
   for (const slug of originalDetailSlugs) {
     assert.ok(
@@ -751,6 +805,51 @@ test("provider registry exposes configured API and OAuth model families", () => 
   );
 });
 
+test("StepFun ships both regional platforms with separate credentials", () => {
+  const global = PROVIDERS.get("stepfun-api");
+  assert.equal(global.baseUrl, "https://api.stepfun.ai/v1");
+  assert.equal(global.baseUrlEnv, "STEPFUN_API_BASE_URL");
+  assert.deepEqual(global.credential.environment, ["STEPFUN_API_KEY", "STEP_API_KEY"]);
+  assert.equal(global.credential.file, "stepfun-api-key.secret");
+  assert.deepEqual(global.credential.keychainServices, ["codex-router-stepfun-api"]);
+  const china = PROVIDERS.get("stepfun-api-cn");
+  assert.equal(china.baseUrl, "https://api.stepfun.com/v1");
+  assert.equal(china.baseUrlEnv, "STEPFUN_API_CN_BASE_URL");
+  assert.deepEqual(china.credential.environment, ["STEPFUN_API_CN_KEY"]);
+  assert.equal(china.credential.file, "stepfun-api-cn-key.secret");
+  assert.deepEqual(china.credential.keychainServices, ["codex-router-stepfun-api-cn"]);
+  // Each platform has its own console, so the note rides on every surface that
+  // asks for the China key instead of arriving as a 401 inside Codex.
+  assert.match(china.planNote, /platform\.stepfun\.com/);
+  // A regional twin is the same upstream model on another host: the ids must
+  // stay identical, or one region would silently route somewhere else.
+  for (const model of ["step-5-preview", "step-3.7-flash", "step-3.5-flash-2603"]) {
+    assert.equal(MODEL_BY_SLUG.get(`stepfun-api/${model}`).upstreamModel, model);
+    assert.equal(MODEL_BY_SLUG.get(`stepfun-api-cn/${model}`).upstreamModel, model);
+  }
+  // Documented ladders: Step 5 Preview and 3.7 Flash take low/medium/high,
+  // while the agent-tuned 3.5 Flash snapshot documents only low and high.
+  assert.deepEqual(
+    MODEL_BY_SLUG.get("stepfun-api/step-5-preview").reasoningLevels.map((l) => l.effort),
+    ["low", "medium", "high"],
+  );
+  assert.deepEqual(
+    MODEL_BY_SLUG.get("stepfun-api/step-3.5-flash-2603").reasoningLevels.map((l) => l.effort),
+    ["low", "high"],
+  );
+  assert.deepEqual(
+    MODEL_BY_SLUG.get("stepfun-api/step-3.7-flash").inputModalities,
+    ["text", "image"],
+  );
+  assert.deepEqual(
+    MODEL_BY_SLUG.get("stepfun-api/step-3.5-flash-2603").inputModalities,
+    ["text"],
+  );
+  // The million-token route compacts at the same limit as every other one.
+  assert.equal(MODEL_BY_SLUG.get("stepfun-api/step-5-preview").contextWindow, 1_000_000);
+  assert.equal(MODEL_BY_SLUG.get("stepfun-api/step-5-preview").autoCompact, 900_000);
+});
+
 test("only checked-in Gemini reseller models opt into trailing model-turn trimming", () => {
   assert.equal(
     MODEL_BY_SLUG.get("commandcode/gemini-3.5-flash").requiresTrailingUserTurn,
@@ -771,6 +870,23 @@ test("DeepSeek V4 Flash routes opt in to Codex standalone web search", () => {
   ]) {
     assert.deepEqual(MODEL_BY_SLUG.get(slug)?.searchTool, { mode: "standalone" }, slug);
   }
+});
+
+// DeepSeek documents low/high/max for the V4 family and the forwarder already
+// maps all three (`deepSeekEffort`). V4 Pro used to advertise only high/max, so
+// the Codex picker could not select the lower-effort rung its Flash siblings offer
+// (#887). The default stays `high`.
+test("DeepSeek V4 Pro on the direct API advertises the same effort ladder as V4 Flash", () => {
+  const pro = MODEL_BY_SLUG.get("deepseek/deepseek-v4-pro");
+  const flash = MODEL_BY_SLUG.get("deepseek/deepseek-v4-flash");
+  assert.deepEqual(
+    pro.reasoningLevels.map((level) => level.effort),
+    ["low", "high", "max"],
+  );
+  assert.deepEqual(pro.reasoningLevels, flash.reasoningLevels);
+  assert.equal(pro.defaultEffort, "high");
+  assert.equal(pro.requestProfile, "deepseek-thinking");
+  assert.equal(pro.compHash, "deepseek-v4-pro-v2");
 });
 
 test("DeepSeek V4 Flash Vision Exp advertises only verified direct-API capabilities", () => {
@@ -826,51 +942,10 @@ test("GLM-5.3-Flash replaces OpenCode Go's withdrawn Ox Alpha route", () => {
   assert.equal(MODEL_BY_SLUG.get("opencode-go/ox-alpha"), model);
 });
 
-test("Union Alpha ships on OpenCode Go Messages with sourced stealth metadata", () => {
-  const model = MODEL_BY_SLUG.get("opencode-go-messages/union-alpha");
-  assert.equal(model?.upstreamModel, "union-alpha");
-  assert.equal(model?.provider, "opencode-go-messages");
-  assert.equal(PROVIDERS.get(model.provider).protocol, "anthropic");
-  assert.equal(model?.contextWindow, 262_144);
-  assert.equal(model?.autoCompact, 180_000);
-  assert.equal(model?.maxOutputTokens, 32_768);
-  assert.ok(model.autoCompact > 110_000);
-  assert.ok(model.autoCompact < model.contextWindow);
-  assert.deepEqual(model?.inputModalities, ["text", "image"]);
-  assert.deepEqual(model?.reasoningLevels.map((level) => level.effort), ["high"]);
-  assert.equal(model?.defaultEffort, "high");
-  assert.equal(model?.isFree, true);
-  assert.equal(model?.requestProfile, undefined);
-  assert.notEqual(model?.multiAgentVersion, "v2");
-  assert.equal(MODEL_BY_SLUG.has("opencode-go/union-alpha"), false);
-  assert.equal(MODEL_BY_SLUG.has("opencode-go/omen-alpha"), false);
-});
-
-test("Union Alpha ships on OpenRouter with sourced stealth metadata", () => {
-  const model = MODEL_BY_SLUG.get("openrouter/union-alpha");
-  assert.equal(model?.upstreamModel, "stealth/union-alpha");
-  assert.equal(model?.provider, "openrouter");
-  assert.equal(PROVIDERS.get(model.provider).protocol ?? "openai", "openai");
-  assert.equal(model?.contextWindow, 262_144);
-  assert.equal(model?.autoCompact, 131_072);
-  assert.ok(model.contextWindow - model.autoCompact >= 131_072);
-  assert.deepEqual(model?.inputModalities, ["text", "image"]);
-  assert.deepEqual(model?.reasoningLevels.map((level) => level.effort), ["high"]);
-  assert.equal(model?.defaultEffort, "high");
-  assert.equal(model?.isFree, true);
-  // OpenRouter's /endpoints record for this id: tool_choice auto only
-  // (required and none are false). Codex still sends required unless the
-  // route downgrades it. No advertised reasoning-effort parameter.
-  assert.equal(model?.requestProfile, "auto-tool-choice");
-  assert.notEqual(model?.multiAgentVersion, "v2");
-  assert.equal(MODEL_BY_SLUG.has("openrouter/stealth/union-alpha"), false);
-  assert.equal(MODEL_BY_SLUG.has("commandcode/union-alpha"), false);
-});
-
 test("OpenCode Go routes retain upstream windows instead of the generic fallback", () => {
   const expected = new Map([
     ["opencode-go/mimo-v2.5", [1_000_000, 850_000, "opencode-go-mimo-v2-5-v2"]],
-    ["opencode-go/mimo-v2.5-pro", [1_000_000, 850_000, "opencode-go-mimo-v2-5-pro-v2"]],
+    ["opencode-go/mimo-v2.5-pro", [1_048_576, 900_000, "opencode-go-mimo-v2-5-pro-v3"]],
     ["opencode-go/hy3", [262_144, 223_000, "opencode-go-hy3-v2"]],
     ["opencode-go-messages/minimax-m2.5", [204_800, 174_000, "opencode-go-messages-minimax-m2-5-v2"]],
     ["opencode-go-messages/minimax-m2.7", [204_800, 174_000, "opencode-go-messages-minimax-m2-7-v2"]],
@@ -965,7 +1040,7 @@ test("four additional OpenCode Go Chat routes retain their documented limits and
 test("GLM-5.3 Coding Plan opts in to GPT-5.6 behavior, concise execution, and standalone search", () => {
   const model = MODEL_BY_SLUG.get("zai-coding/glm-5.3");
   assert.equal(model?.behaviorTemplate, "gpt-5.6-sol");
-  assert.equal(model?.instructionOverlay, "efficient-agentic");
+  assert.equal(model?.instructionOverlay, "efficient-agentic-v2");
   assert.deepEqual(model?.searchTool, { mode: "standalone" });
 });
 
@@ -1109,7 +1184,6 @@ test("LiteLLM configuration is generated from every registry route", () => {
     "Copilot stays catalog-only until account-visible models are curated",
   );
   assert.match(rendered, /model: "anthropic\/opencode-go-messages-minimax-m3"/);
-  assert.match(rendered, /model: "anthropic\/opencode-go-messages-union-alpha"/);
   const lunaBlock = rendered.slice(
     rendered.indexOf('model_name: "opencode-go-responses-gpt-5-6-luna"'),
     rendered.indexOf('model_name:', rendered.indexOf('model_name: "opencode-go-responses-gpt-5-6-luna"') + 1),
@@ -1431,6 +1505,17 @@ test("direct Meta Muse Spark 1.3 Contributor flattens recursive tool schemas", (
   const verified = MODELS.find((model) => model.slug === "meta/muse-spark-1.3-contributor");
   assert.ok(verified, "expected the checked-in direct Meta 1.3 Contributor route");
   assert.equal(verified.toolSchemaRecursion, "flatten");
+});
+
+test("OpenRouter Muse Spark 1.3 Contributor alone opts into recursive-schema repair", () => {
+  const verified = MODELS.find(model => model.slug === "openrouter/muse-spark-1.3-contributor");
+  assert.ok(verified);
+  assert.equal(verified.toolSchemaRecursion, "flatten");
+  for (const slug of ["openrouter/muse-spark-1.3", "openrouter/muse-spark-1.2-contributor"]) {
+    const control = MODELS.find(model => model.slug === slug);
+    assert.ok(control);
+    assert.equal(control.toolSchemaRecursion, undefined);
+  }
 });
 
 test("curated OpenCode Free Muse overlay upgrades text-only image modalities", async () => {
@@ -1810,6 +1895,25 @@ test("the Copilot auth profile cannot be attached to an OAuth provider", async (
   }
 });
 
+// LiteLLM retries every status of 500 and above twice. ClinePass can answer
+// HTTP 200 and still declare the result unsuccessful, which the forwarder
+// reports as a 500, so its deployments are single-shot: the prompt must not
+// reach Cline three times for a result the origin already produced.
+test("ClinePass deployments are single-shot inside LiteLLM, and only they are", () => {
+  const rendered = renderLiteLlmConfig();
+  const blocks = [...rendered.matchAll(/  - model_name: "([^"]+)"\n([\s\S]*?)(?=\n  - model_name:|\nlitellm_settings:)/g)];
+  const clinePass = MODELS.filter((model) => model.provider === "clinepass").map((model) => model.gatewayModel);
+  assert.ok(clinePass.length > 0);
+  for (const gatewayModel of clinePass) {
+    const block = blocks.find((entry) => entry[1] === gatewayModel);
+    assert.ok(block, gatewayModel);
+    assert.match(block[2], /^      num_retries: 0$/m, gatewayModel);
+  }
+  const deepSeek = blocks.find((entry) => entry[1] === "deepseek-v4-flash");
+  assert.ok(deepSeek);
+  assert.doesNotMatch(deepSeek[2], /num_retries/);
+});
+
 // The OpenAI-compatible surface silently ignores num_ctx, so a local model
 // routed through it gets Ollama's maximum context -- a ~15 GB KV cache for ~2 GB
 // of weights, which overflows a 16 GB machine and drops inference onto the CPU.
@@ -1935,5 +2039,99 @@ test("Muse Spark 1.2 routes normalize forced tool choices model-by-model", () =>
     "opencode-go-responses/gpt-5.6-luna",
   ]) {
     assert.equal(MODEL_BY_SLUG.get(slug)?.requestProfile, undefined, slug);
+  }
+});
+
+// A desktop delete control may only offer routes that curation can actually
+// prune. The overlay is what decides that, and after the merge both sides are
+// normalized into the same shape -- so the distinction has to be recorded while
+// it is still known, or a checked-in route ends up wearing a delete button that
+// could never remove it.
+test("locally curated slugs are marked, and no checked-in route is", async () => {
+  const { LOCAL_MODEL_SLUGS, CHECKED_IN_MODELS } = await import("../src/model-registry.mjs");
+  // This file loads the registry against an empty overlay.
+  assert.equal(LOCAL_MODEL_SLUGS.size, 0, "an empty overlay marks nothing as local");
+  assert.ok(CHECKED_IN_MODELS.length > 0);
+});
+
+test("a populated overlay marks its own routes local and leaves the checked-in tree alone", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "registry-local-slugs-"));
+  const file = path.join(dir, "user-models.json");
+  // An upstream id no checked-in route claims, so the merge keeps it rather
+  // than skipping it as a duplicate.
+  const slug = "fireworks/router-test-local-only";
+  writeFileSync(file, JSON.stringify({
+    version: 1,
+    models: [{
+      slug,
+      gatewayModel: "fireworks-router-test-local-only",
+      upstreamModel: "accounts/fireworks/models/router-test-local-only",
+      provider: "fireworks",
+      listed: true,
+      displayName: "router-test-local-only (curated)",
+      description: "Fixture model for the local-slug assertion.",
+      priority: 100,
+      defaultEffort: "high",
+      reasoningLevels: [{ effort: "high", description: "Adaptive reasoning" }],
+      contextWindow: 131072,
+      autoCompact: 110000,
+      inputModalities: ["text"],
+      compHash: "fireworks-router-test-local-only-user-v1",
+    }],
+  }));
+  try {
+    const result = spawnSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `const { LOCAL_MODEL_SLUGS, MODELS, CHECKED_IN_MODELS } = await import(${
+          JSON.stringify(pathToFileURL(path.join(root, "src", "model-registry.mjs")).href)
+        });
+         const checkedIn = new Set(CHECKED_IN_MODELS.map((model) => model.slug));
+         process.stdout.write(JSON.stringify({
+           local: [...LOCAL_MODEL_SLUGS],
+           routed: MODELS.some((model) => model.slug === ${JSON.stringify(slug)}),
+           leaked: [...LOCAL_MODEL_SLUGS].filter((value) => checkedIn.has(value)),
+         }));`,
+      ],
+      {
+        cwd: root,
+        encoding: "utf8",
+        env: { ...process.env, MODEL_ROUTER_USER_MODELS: file, MODEL_ROUTER_STATE_DIR: dir },
+      },
+    );
+    assert.equal(result.status, 0, result.stderr);
+    const parsed = JSON.parse(result.stdout);
+    assert.equal(parsed.routed, true, "the fixture model must survive the merge");
+    assert.deepEqual(parsed.local, [slug]);
+    // The guarantee the delete control depends on.
+    assert.deepEqual(parsed.leaked, [], "a checked-in slug must never be marked local");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("registry fragments saved with a UTF-8 byte-order mark still load", () => {
+  // PowerShell's Set-Content and Notepad on Windows write UTF-8 with a BOM,
+  // which JSON.parse rejects as an unexpected token (#887).
+  const dir = mkdtempSync(path.join(os.tmpdir(), "registry-bom-test-"));
+  try {
+    const registryPath = path.join(dir, "providers.json");
+    writeFileSync(registryPath, `﻿${JSON.stringify(readRegistryDocument("config"), null, 2)}\n`);
+    const document = readRegistryDocument(registryPath);
+    assert.ok(document.models.some((model) => model.slug === "deepseek/deepseek-v4-pro"));
+
+    const vendor = path.join(dir, "tree", "deepseek");
+    mkdirSync(vendor, { recursive: true });
+    for (const name of ["deepseek.json", "deepseek-v4-pro.json"]) {
+      const text = readFileSync(path.join(root, "config", "deepseek", name), "utf8");
+      writeFileSync(path.join(vendor, name), `﻿${text}`);
+    }
+    const merged = readRegistryDocument(path.join(dir, "tree"));
+    assert.ok(merged.models.some((model) => model.slug === "deepseek/deepseek-v4-pro"));
+    assert.ok(merged.providers.some((provider) => provider.id === "deepseek"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -94,10 +94,32 @@ test("Responses input stays lossless and invalid tool lifecycle fails closed", (
   const output = normalizeOpenAIRequest(input);
   assert.deepEqual(output.input, input.input);
   assert.deepEqual(output.include, input.include);
+  
+  // Collaboration v2 tool results legitimately omit call_id (#1189)
+  const collaborationOutput = normalizeOpenAIRequest({
+    model: "m",
+    input: [{ type: "function_call_output", id: "fco_123", namespace: "agent", name: "browser_tabs", output: "done" }],
+  });
+  assert.deepEqual(collaborationOutput.input[0], {
+    type: "function_call_output",
+    id: "fco_123",
+    namespace: "agent",
+    name: "browser_tabs",
+    output: "done",
+  });
+  
+  // Still reject function_call_output with empty string call_id
   assert.throws(
-    () => normalizeOpenAIRequest({ model: "m", input: [{ type: "function_call_output", output: "missing id" }] }),
+    () => normalizeOpenAIRequest({ model: "m", input: [{ type: "function_call_output", call_id: "", output: "done" }] }),
     (error) => error.status === 400 && error.code === "invalid_responses_request",
   );
+  
+  // Still reject function_call_output without output
+  assert.throws(
+    () => normalizeOpenAIRequest({ model: "m", input: [{ type: "function_call_output", call_id: "call-1" }] }),
+    (error) => error.status === 400 && error.code === "invalid_responses_request",
+  );
+  
   assert.throws(
     () => normalizeOpenAIRequest({ model: "m", input: [], max_tokens: 1, max_output_tokens: 2 }),
     /must not disagree/,
@@ -207,6 +229,88 @@ test("Responses stream drops a keep-alive after the terminal event instead of fa
   assert.equal(output.some((frame) => frame.event === "error"), false);
 });
 
+test("Responses stream pins per-event response IDs to the created id (#814)", async () => {
+  // GitHub Copilot mints a different response id on response.created,
+  // response.in_progress and response.completed within one stream.
+  const copilotStream = [
+    "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_a\"}}\n\n",
+    "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_c\",\"output\":[]}}\n\n",
+  ];
+  // The pin is opt-in per route: every other upstream keeps the invariant that
+  // a completion under a different id is a corrupt stream.
+  const generic = frames(await transformText(createResponsesStreamTransform(), copilotStream));
+  assert.equal(generic[1].event, "error");
+  assert.equal(generic[1].data.code, "invalid_responses_stream");
+
+  const output = frames(await transformText(createResponsesStreamTransform(new Map(), { pinResponseId: true }), [
+    "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_a\"}}\n\n",
+    "event: response.in_progress\ndata: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"resp_b\"}}\n\n",
+    "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"OK\"}\n\n",
+    "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_c\",\"output\":[]}}\n\n",
+  ]));
+  assert.deepEqual(output.map((frame) => frame.data.type), [
+    "response.created",
+    "response.in_progress",
+    "response.output_text.delta",
+    "response.completed",
+  ]);
+  assert.equal(output[1].data.response.id, "resp_a");
+  assert.equal(output[3].data.response.id, "resp_a");
+  assert.equal(output.some((frame) => frame.event === "error"), false);
+
+  const secondCreated = frames(await transformText(createResponsesStreamTransform(new Map(), { pinResponseId: true }), [
+    "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_a\"}}\n\n",
+    "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_b\"}}\n\n",
+  ]));
+  assert.equal(secondCreated[1].event, "error");
+  assert.equal(secondCreated[1].data.code, "invalid_responses_stream");
+});
+
+test("a refused Responses stream reports its reason to the caller exactly once", async () => {
+  // The client sees the reason only inside the SSE error frame, and the
+  // gateway rewrites that frame to "Response API in-stream error" (#837). The
+  // callback is what lets the forwarder write the real reason to its log.
+  const reasons = [];
+  const changedId = frames(await transformText(
+    createResponsesStreamTransform(new Map(), { onInvalid: (reason) => reasons.push(reason) }),
+    [
+      "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_a\"}}\n\n",
+      "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_b\",\"output\":[]}}\n\n",
+      "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_c\",\"output\":[]}}\n\n",
+    ],
+  ));
+  const refusal = changedId.find((frame) => frame.event === "error");
+  assert.equal(refusal.data.code, "invalid_responses_stream");
+  assert.deepEqual(reasons, [refusal.data.message]);
+
+  const truncated = [];
+  await transformText(
+    createResponsesStreamTransform(new Map(), { onInvalid: (reason) => truncated.push(reason) }),
+    ["event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_a\"}}\n\n"],
+  );
+  assert.deepEqual(truncated, ["The upstream Responses stream ended before a terminal event."]);
+
+  const clean = [];
+  await transformText(
+    createResponsesStreamTransform(new Map(), { onInvalid: (reason) => clean.push(reason) }),
+    [
+      "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_a\"}}\n\n",
+      "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_a\",\"output\":[]}}\n\n",
+    ],
+  );
+  assert.deepEqual(clean, []);
+
+  // A reporter that throws must not change what the stream emits.
+  const throwing = frames(await transformText(
+    createResponsesStreamTransform(new Map(), { onInvalid: () => { throw new Error("log sink failed"); } }),
+    [
+      "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_a\"}}\n\n",
+      "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_b\"}}\n\n",
+    ],
+  ));
+  assert.equal(throwing[1].data.code, "invalid_responses_stream");
+});
+
 test("a stream of nothing but keep-alives still reports an incomplete stream", async () => {
   // Comments are not forwarded, but they are proof the upstream was talking.
   // Swallowing them silently would turn a stream that died before its terminal
@@ -250,6 +354,30 @@ test("Responses JSON transform preserves usage and error-shaped payloads", async
   assert.deepEqual(JSON.parse(await transformText(createResponsesJsonTransform(), [JSON.stringify(response)])), response);
   const errorPayload = { error: { type: "invalid_request_error", message: "bad" } };
   assert.deepEqual(JSON.parse(await transformText(createResponsesJsonTransform(), [JSON.stringify(errorPayload)])), errorPayload);
+});
+
+test("Responses JSON transform preserves Unicode across every byte split", async () => {
+  const response = {
+    id: "resp-unicode",
+    output: [
+      { type: "message", role: "assistant", content: [{ type: "output_text", text: "Çağrı: 你好 🙂" }] },
+      { type: "function_call", call_id: "call-unicode", name: "collaboration__send_message", arguments: '{"message":"İşlem tamamlandı 日本語 🚀"}' },
+    ],
+    usage: { input_tokens: 9, output_tokens: 4, total_tokens: 13 },
+    metadata: { label: "résumé" },
+  };
+  const lookup = new Map([["collaboration__send_message", { namespace: "collaboration", name: "send_message" }]]);
+  const expected = {
+    ...response,
+    output: [response.output[0], { ...response.output[1], name: "send_message", namespace: "collaboration" }],
+  };
+  const bytes = Buffer.from(JSON.stringify(response), "utf8");
+  for (let split = 1; split < bytes.length; split += 1) {
+    const result = await transformText(createResponsesJsonTransform(lookup), [bytes.subarray(0, split), bytes.subarray(split)]);
+    assert.deepEqual(JSON.parse(result), expected, `byte split ${split}`);
+  }
+  const oneByteChunks = Array.from(bytes, (byte) => Buffer.from([byte]));
+  assert.deepEqual(JSON.parse(await transformText(createResponsesJsonTransform(lookup), oneByteChunks)), expected);
 });
 
 test("Responses JSON transform rejects malformed and invalid upstream bodies", async () => {

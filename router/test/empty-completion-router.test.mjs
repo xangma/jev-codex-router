@@ -15,7 +15,9 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { callerBaseUrl } from "../src/caller-auth.mjs";
+import { readRegistryDocument } from "../src/model-registry.mjs";
 import { openPort } from "./port-pool.mjs";
+import { addHttpFixtureDiagnostic, closeHttpFixture, observeHttpFixture } from "./http-fixture.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const INTERNAL_KEY = "test-internal-service-key-with-sufficient-length";
@@ -275,11 +277,12 @@ const CONTENT_SSE_METERED = [
 
 async function mockServer(handler) {
   const server = http.createServer(handler);
+  const snapshot = observeHttpFixture(server);
   await new Promise((resolve, reject) => {
     server.once("error", reject);
     server.listen(0, "127.0.0.1", resolve);
   });
-  return { server, port: server.address().port };
+  return { server, port: server.address().port, snapshot };
 }
 
 function run(env, setupState) {
@@ -361,7 +364,7 @@ async function stopChild(child) {
 }
 
 async function closeServer(server) {
-  await new Promise((resolve) => server.close(resolve));
+  await closeHttpFixture(server);
 }
 
 function readRouted(port, body) {
@@ -432,6 +435,81 @@ const TURN_BODY = {
   input: "hello",
   stream: true,
 };
+
+test("a relayed retry failure uses only the retry's final-egress identity and sequence", async () => {
+  let posts = 0;
+  const identity = { id: "r-tracked-retry", model: TURN_BODY.model, created_at: 1_791_388_800 };
+  const gw = await gateway((_request, response) => {
+    posts += 1;
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    if (posts === 1) { response.end(EMPTY_SSE); return; }
+    for (const event of [
+      { type: "response.created", sequence_number: 0, response: { ...identity, status: "in_progress", output: [] } },
+      { type: "response.output_text.delta", sequence_number: 1, delta: "visible retry partial" },
+    ]) response.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+    setTimeout(() => response.socket?.destroy(), 50);
+  });
+  const routerPort = await openPort();
+  const router = run(routerEnv(gw.port, routerPort));
+  try {
+    await waitFor(`${callerBaseUrl(routerPort, CALLER_KEY)}/models`, router);
+    const result = await readRouted(routerPort, TURN_BODY);
+    assert.equal(result.complete, true);
+    assert.equal(posts, 2);
+    assert.match(result.body, /visible retry partial/);
+    assert.doesNotMatch(result.body, /r-empty|response.completed|\[DONE\]/);
+    const block = result.body.split(/\r?\n\r?\n/).find((value) => value.startsWith("event: response.failed"));
+    assert.ok(block, "the canonical Responses handler did not mark and track its relayed retry");
+    const failure = JSON.parse(block.split("\n").find((line) => line.startsWith("data: ")).slice(6));
+    assert.equal(failure.sequence_number, 2);
+    assert.equal(failure.response.id, identity.id);
+    assert.equal(failure.response.model, identity.model);
+    assert.equal(failure.response.created_at, identity.created_at);
+    assert.equal(failure.response.error.code, "server_error");
+    assert.match(failure.response.error.message, /lost the upstream response stream/);
+    const [usage] = await waitForUsageEvents(router.stateDir, 1, router);
+    assert.equal(usage.status, 502);
+    assert.equal(usage.emptyCompletionRetried, true);
+  } finally {
+    await stopChild(router);
+    await closeServer(gw.server);
+  }
+});
+
+test("a reasoning-empty canonical stream emits a typed failure after the completion is withheld", async () => {
+  const identity = { id: "r-tracked-empty", model: TURN_BODY.model, created_at: 1_791_388_800 };
+  let posts = 0;
+  const gw = await gateway((_request, response) => {
+    posts += 1;
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    for (const event of [
+      { type: "response.created", sequence_number: 0, response: { ...identity, status: "in_progress", output: [] } },
+      { type: "response.reasoning_text.delta", sequence_number: 1, delta: "thinking fixture" },
+      { type: "response.completed", sequence_number: 2, response: { ...identity, status: "completed", output: [] } },
+    ]) response.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+    response.end();
+  });
+  const routerPort = await openPort();
+  const router = run(routerEnv(gw.port, routerPort));
+  try {
+    await waitFor(`${callerBaseUrl(routerPort, CALLER_KEY)}/models`, router);
+    const result = await readRouted(routerPort, TURN_BODY);
+    assert.equal(result.complete, true);
+    assert.equal(posts, 1, "the router must not replace an already relayed attempt");
+    assert.doesNotMatch(result.body, /event: response.completed|\[DONE\]/);
+    const block = result.body.split(/\r?\n\r?\n/).find((value) => value.startsWith("event: response.failed"));
+    assert.ok(block);
+    const failure = JSON.parse(block.split("\n").find((line) => line.startsWith("data: ")).slice(6));
+    assert.equal(failure.sequence_number, 2, "withheld terminal numbering must not pollute egress context");
+    assert.equal(failure.code, "empty_completion");
+    assert.equal(failure.response.id, identity.id);
+    assert.equal(failure.response.error.code, "server_error");
+    assert.match(failure.response.error.message, /streamed reasoning but produced no output/);
+  } finally {
+    await stopChild(router);
+    await closeServer(gw.server);
+  }
+});
 
 test("a large initial event preserves a namespaced tool call without retrying", async () => {
   const tool = {
@@ -1120,6 +1198,74 @@ test("a transport-failed retry keeps first-attempt usage, cache, and markers", a
   }
 });
 
+for (const reasoning of [false, true]) {
+  for (const completedOnly of [false, true]) {
+    test(`tool search is never retried or recorded as empty (reasoning=${reasoning}, completedOnly=${completedOnly})`, async () => {
+      const item = {
+        type: "tool_search_call",
+        id: "ts_1",
+        call_id: "call_search",
+        execution: "client",
+        arguments: { query: "calendar" },
+        status: "completed",
+      };
+      const events = [
+        { type: "response.created", response: { id: "r-search" } },
+        ...(reasoning ? [{ type: "response.reasoning_text.delta", delta: "Finding a tool" }] : []),
+        ...(completedOnly ? [] : [
+          { type: "response.output_item.added", output_index: 0, item },
+          { type: "response.output_item.done", output_index: 0, item },
+        ]),
+        { type: "response.completed", response: { id: "r-search", status: "completed", output: [item] } },
+      ];
+      const body = events.map((event, sequence_number) =>
+        `event: ${event.type}\ndata: ${JSON.stringify({ ...event, sequence_number })}\n\n`,
+      ).join("");
+      let posts = 0;
+      const gw = await gateway((_request, response) => {
+        posts += 1;
+        response.writeHead(200, { "Content-Type": "text/event-stream" });
+        response.end(body);
+      });
+      const routerPort = await openPort();
+      const router = run(routerEnv(gw.port, routerPort));
+
+      try {
+        await waitFor(`${callerBaseUrl(routerPort, CALLER_KEY)}/models`, router);
+        const result = await readRouted(routerPort, TURN_BODY);
+        assert.equal(result.status, 200);
+        assert.equal(result.complete, true);
+        assert.equal(posts, 1, "a client tool-search action must never be replayed");
+        assert.doesNotMatch(result.body, /empty_completion|response\.failed/);
+        const relayed = result.body.split("\n")
+          .filter((line) => line.startsWith("data: {")).map((line) => JSON.parse(line.slice(6)));
+        const terminal = relayed.filter((event) => event.type === "response.completed");
+        assert.equal(terminal.length, 1, "the successful terminal must reach the client exactly once");
+        assert.deepEqual(terminal[0].response.output, [item]);
+        assert.equal(terminal[0].response.id, "r-search");
+        if (reasoning) {
+          assert.ok(relayed.some((event) => event.type === "response.reasoning_text.delta"));
+        }
+        if (!completedOnly) {
+          for (const phase of ["added", "done"]) {
+            assert.deepEqual(relayed.find((event) => event.type === `response.output_item.${phase}`)?.item, item);
+          }
+        }
+
+        const [usage] = await waitForUsageEvents(router.stateDir, 1, router);
+        assert.equal(usage.status, 200);
+        assert.equal(usage.generationOutcome, "completed");
+        assert.equal(usage.emptyCompletion, undefined);
+        assert.equal(usage.emptyCompletionRetried, undefined);
+        assert.equal(usage.emptyCompletionUnrepairable, undefined);
+      } finally {
+        await stopChild(router);
+        await closeServer(gw.server);
+      }
+    });
+  }
+}
+
 for (const [name, body, expected] of [
   ["custom tool input", CUSTOM_TOOL_CALL_SSE, /move pointer/],
   ["refusal events", REFUSAL_EVENT_SSE, /response\.refusal\.delta/],
@@ -1460,6 +1606,116 @@ test("a content turn is not retried and carries no empty-completion markers", as
 
 const GROK_OAUTH_MODEL = "grok-oauth/grok-4.6";
 const GROK_API_MODEL = "grok-api/grok-4.5";
+const ZAI_CODING_MODEL = "zai-coding/glm-5.3-flash";
+const REPETITION_PHRASE = "The same sentence is being repeated without progress. ";
+const repetitionFrame = (event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
+
+for (const scenario of ["tracked", "untrusted", "before-content", "empty-retry", "completed-only", "disabled", "json"]) {
+  test(`GLM repetition guard: ${scenario}`, async (t) => {
+    let posts = 0;
+    let upstreamClosed;
+    const closed = new Promise((resolve) => { upstreamClosed = resolve; });
+    const identity = { id: "resp_repetition", model: "glm-5.3-flash", created_at: 1_791_388_800 };
+    const gw = await gateway((_request, response) => {
+      posts++;
+      response.writeHead(200, { "Content-Type": "text/event-stream" });
+      if (scenario === "empty-retry" && posts === 1) {
+        response.end(repetitionFrame({ type: "response.completed", sequence_number: 0, response: {
+          ...identity, id: "resp_empty", output: [], usage: { input_tokens: 10, output_tokens: 0 } } }));
+        return;
+      }
+      const text = scenario === "json" ? JSON.stringify(Array.from({ length: 500 }, () => ({ message: REPETITION_PHRASE }))) : REPETITION_PHRASE.repeat(220);
+      if (scenario === "before-content") {
+        response.end(repetitionFrame({ type: "response.output_text.delta", item_id: "m1", delta: text }));
+        return;
+      }
+      response.write(repetitionFrame({ type: "response.created", sequence_number: 0,
+        response: { ...(scenario === "untrusted" ? { id: identity.id } : identity), status: "in_progress", output: [] } }));
+      response.write(repetitionFrame({ type: "response.output_text.delta", sequence_number: 1, item_id: "m1", delta: "Starting. " }));
+      if (scenario === "empty-retry") response.write(repetitionFrame({ type: "response.reasoning_text.delta", sequence_number: 2, delta: "Checking the response." }));
+      let offset = 0;
+      let sequence = 2;
+      const timer = setInterval(() => {
+        if (["empty-retry", "completed-only"].includes(scenario)) {
+          clearInterval(timer);
+          // Keep the provider stream open: the guard must cancel it rather than
+          // forward a successful terminal or wait for the provider to end.
+          response.write(repetitionFrame({ type: "response.completed", sequence_number: 3, response: {
+            ...identity, status: "completed", output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text }] }],
+            usage: { input_tokens: 20, output_tokens: 5, input_tokens_details: { cached_tokens: 3 } } } }));
+          return;
+        }
+        if (offset < text.length) {
+          response.write(repetitionFrame({ type: "response.output_text.delta", sequence_number: sequence++, item_id: "m1", delta: text.slice(offset, offset + 400) }));
+          offset += 400;
+        } else {
+          clearInterval(timer);
+          response.end(repetitionFrame({ type: "response.completed", sequence_number: sequence++, response: {
+            ...identity, status: "completed", output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "Starting. " + text }] }],
+            usage: { input_tokens: 20, output_tokens: 5 } } }));
+        }
+      }, 10);
+      response.once("close", () => { clearInterval(timer); upstreamClosed(!response.writableEnded); });
+    });
+    const port = await openPort();
+    const env = routerEnv(gw.port, port);
+    const router = run(env, (stateDir) => {
+      env.CODEX_HOME = path.join(stateDir, "codex");
+      env.MODEL_ROUTER_USER_MODELS = path.join(stateDir, "absent.json");
+      env.MODEL_ROUTER_REGISTRY = path.join(stateDir, "registry.json");
+      const document = readRegistryDocument(path.join(root, "config"));
+      const model = document.models.find((entry) => entry.slug === ZAI_CODING_MODEL);
+      assert.ok(model);
+      model.repetitionGuard = scenario !== "disabled";
+      writeFileSync(env.MODEL_ROUTER_REGISTRY, JSON.stringify(document));
+    });
+    t.after(async () => {
+      await stopChild(router); await closeServer(gw.server);
+      rmSync(router.stateDir, { recursive: true, force: true });
+    });
+    await waitFor(`${callerBaseUrl(port, CALLER_KEY)}/models`, router);
+    const result = await readRouted(port, { ...TURN_BODY, model: ZAI_CODING_MODEL });
+    assert.equal(result.complete, true, "clean EOF preserves the deliberate terminal classification");
+    assert.equal(posts, scenario === "empty-retry" ? 2 : 1, "the repetition stop must not replay or fail over");
+    const [usage] = await waitForUsageEvents(router.stateDir, 1, router);
+    if (["disabled", "json"].includes(scenario)) {
+      assert.equal(result.status, 200);
+      assert.match(result.body, /response.completed/);
+      assert.doesNotMatch(result.body, /router_repetitive_generation/);
+      assert.equal(usage.status, 200);
+      return;
+    }
+    assert.doesNotMatch(result.body, /response.completed|response.done|\[DONE\]/);
+    assert.match(result.body, /router_repetitive_generation/);
+    if (scenario === "before-content") {
+      assert.equal(result.status, 400);
+      assert.equal(JSON.parse(result.body).error.code, "router_repetitive_generation");
+      assert.equal(usage.status, 400);
+    } else {
+      assert.equal(result.status, 200);
+      const block = result.body.split(/\r?\n\r?\n/).find((value) => value.startsWith("event: response.failed"));
+      assert.ok(block);
+      const failure = JSON.parse(block.split("\n").find((line) => line.startsWith("data: ")).slice(6));
+      assert.equal(failure.code, "router_repetitive_generation");
+      assert.equal(failure.response.error.code, "invalid_prompt", "Codex's SSE classifier treats this as terminal");
+      if (scenario === "untrusted") assert.equal(failure.response.id, undefined);
+      else assert.equal(failure.response.id, identity.id);
+      assert.equal(await closed, true, "the stopped provider stream must be canceled");
+      assert.equal(usage.status, 502);
+      assert.equal(usage.streamAborted, true);
+      if (scenario === "empty-retry") {
+        assert.equal(usage.emptyCompletionRetried, true);
+        assert.equal(usage.inputTokens, 30, "sum both attempts, including the withheld terminal's usage");
+        assert.equal(usage.outputTokens, 5);
+        assert.equal(usage.cachedInputTokens, 3);
+        assert.equal(usage.reasoningStreamed, true);
+        assert.equal(typeof usage.firstTokenMs, "number");
+      }
+    }
+    assert.equal(usageEvents(router.stateDir).length, 1);
+  });
+}
+
 const REASONING_DELTA_SSE = [
   "event: response.reasoning_text.delta",
   'data: {"type":"response.reasoning_text.delta","delta":"thinking"}',
@@ -1524,8 +1780,6 @@ for (const model of [GROK_OAUTH_MODEL, GROK_API_MODEL, "deepseek/deepseek-v4-pro
     const router = run({
       ...routerEnv(gw.port, routerPort),
       CODEX_ROUTER_EMPTY_COMPLETION_PRELUDE_MS: "25",
-      // Its own post-prologue knob, so a bounded route closes at its bound.
-      CODEX_ROUTER_STREAM_STALL_MS: "25",
     });
     try {
       await waitFor(`${callerBaseUrl(routerPort, CALLER_KEY)}/models`, router);
@@ -1748,6 +2002,169 @@ test("a Grok gateway error before content reaches the client at once and only on
   }
 });
 
+test("a Z.ai reasoning pause beyond thirty seconds still reaches response.completed", { timeout: 90_000 }, async () => {
+  let posts = 0;
+  const gw = await gateway(delayedAfterReasoning(CONTENT_SSE, 35_000, () => {
+    posts += 1;
+  }));
+  const routerPort = await openPort();
+  const router = run({
+    ...routerEnv(gw.port, routerPort),
+    CODEX_ROUTER_EMPTY_COMPLETION_PRELUDE_MS: "30000",
+    CODEX_ROUTER_ZAI_CODING_STREAM_STALL_MS: "",
+  });
+  try {
+    await waitFor(`${callerBaseUrl(routerPort, CALLER_KEY)}/models`, router);
+    const result = await readRouted(routerPort, { ...TURN_BODY, model: ZAI_CODING_MODEL });
+    assert.equal(result.complete, true);
+    assert.match(result.body, /Recovered/);
+    assert.match(result.body, /event: response.completed/);
+    assert.doesNotMatch(result.body, /precontent_limit|event: error/);
+    assert.equal(posts, 1, "a visible reasoning stream is never replayed");
+    const [event] = await waitForUsageEvents(router.stateDir, 1, router);
+    assert.equal(event.status, 200);
+    assert.equal(event.emptyCompletionPreludeLimit, undefined);
+  } finally {
+    await stopChild(router);
+    await closeServer(gw.server);
+  }
+});
+
+test("the Z.ai idle override leaves another provider's stall bound intact", async () => {
+  for (const model of [ZAI_CODING_MODEL, TURN_BODY.model]) {
+    let posts = 0;
+    const upstream = upstreamOutcome();
+    const gw = await gateway(delayedAfterReasoning(CONTENT_SSE, 1_000, () => {
+      posts += 1;
+    }, upstream.settle));
+    const routerPort = await openPort();
+    const router = run({
+      ...routerEnv(gw.port, routerPort),
+      CODEX_ROUTER_EMPTY_COMPLETION_PRELUDE_MS: "25",
+      CODEX_ROUTER_ZAI_CODING_STREAM_STALL_MS: "5000",
+    });
+    try {
+      await waitFor(`${callerBaseUrl(routerPort, CALLER_KEY)}/models`, router);
+      const result = await readRouted(routerPort, { ...TURN_BODY, model });
+      const [event] = await waitForUsageEvents(router.stateDir, 1, router);
+      assert.equal(posts, 1, model);
+      if (model === ZAI_CODING_MODEL) {
+        assert.equal(await upstream.settled, "content");
+        assert.match(result.body, /event: response.completed/);
+        assert.match(result.body, /Recovered/);
+        assert.doesNotMatch(result.body, /precontent_limit|event: error/);
+        assert.equal(event.status, 200);
+      } else {
+        assert.equal(await upstream.settled, "closed");
+        assert.match(result.body, /precontent_limit/);
+        assert.doesNotMatch(result.body, /Recovered/);
+        assert.equal(event.status, 502);
+      }
+    } finally {
+      await stopChild(router);
+      await closeServer(gw.server);
+    }
+  }
+});
+
+test("Z.ai still enforces its independent idle limit without replaying reasoning", async () => {
+  let posts = 0;
+  const gw = await gateway((_request, response) => {
+    posts += 1;
+    writeReasoningDelta(response);
+  });
+  const routerPort = await openPort();
+  const router = run({
+    ...routerEnv(gw.port, routerPort),
+    CODEX_ROUTER_EMPTY_COMPLETION_PRELUDE_MS: "10000",
+    CODEX_ROUTER_ZAI_CODING_STREAM_STALL_MS: "100",
+  });
+  try {
+    await waitFor(`${callerBaseUrl(routerPort, CALLER_KEY)}/models`, router);
+    const result = await readRouted(routerPort, { ...TURN_BODY, model: ZAI_CODING_MODEL });
+    assert.match(result.body, /precontent_limit/);
+    assert.doesNotMatch(result.body, /event: response.completed/);
+    assert.equal(posts, 1);
+    const [event] = await waitForUsageEvents(router.stateDir, 1, router);
+    assert.equal(event.status, 502);
+    assert.equal(event.emptyCompletionPreludeLimit, "time");
+  } finally {
+    await stopChild(router);
+    await closeServer(gw.server);
+  }
+});
+
+test("a Z.ai headers-only response keeps the short prelude bound", async () => {
+  let posts = 0;
+  const gw = await gateway((_request, response) => {
+    posts += 1;
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.flushHeaders();
+  });
+  const routerPort = await openPort();
+  const router = run({
+    ...routerEnv(gw.port, routerPort),
+    CODEX_ROUTER_EMPTY_COMPLETION_PRELUDE_MS: "25",
+    CODEX_ROUTER_ZAI_CODING_STREAM_STALL_MS: "180000",
+  });
+  try {
+    await waitFor(`${callerBaseUrl(routerPort, CALLER_KEY)}/models`, router);
+    const started = Date.now();
+    const result = await readRouted(routerPort, { ...TURN_BODY, model: ZAI_CODING_MODEL });
+    assert.ok(Date.now() - started < 5_000, "no three-minute wait before any data");
+    assert.match(result.body, /precontent_limit/);
+    assert.equal(posts, 2, "only the unrelayed headers-only attempt can retry");
+    const [event] = await waitForUsageEvents(router.stateDir, 1, router);
+    assert.equal(event.status, 502);
+    assert.equal(event.emptyCompletionRetried, true);
+  } catch (error) {
+    addHttpFixtureDiagnostic(error, {
+      test: "Z.ai headers-only prelude", posts,
+      gateway: gw.snapshot(), router: router.testErrors(),
+    });
+    throw error;
+  } finally {
+    await stopChild(router);
+    await closeServer(gw.server);
+  }
+});
+
+test("canceling Z.ai reasoning does not wait for the longer idle deadline", async () => {
+  let posts = 0;
+  const gw = await gateway((_request, response) => {
+    posts += 1;
+    writeReasoningDelta(response);
+  });
+  const routerPort = await openPort();
+  const router = run({
+    ...routerEnv(gw.port, routerPort),
+    CODEX_ROUTER_ZAI_CODING_STREAM_STALL_MS: "180000",
+  });
+  let request;
+  try {
+    await waitFor(`${callerBaseUrl(routerPort, CALLER_KEY)}/models`, router);
+    const base = new URL(`${callerBaseUrl(routerPort, CALLER_KEY)}/responses`);
+    await new Promise((resolve, reject) => {
+      request = http.request({
+        host: "127.0.0.1", port: routerPort, path: base.pathname, method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer codex-caller-auth" },
+      }, (response) => {
+        response.once("data", () => { request.destroy(); resolve(); });
+        response.on("error", () => {});
+      });
+      request.on("error", (error) => { if (!request.destroyed) reject(error); });
+      request.end(JSON.stringify({ ...TURN_BODY, model: ZAI_CODING_MODEL }));
+    });
+    const [event] = await waitForUsageEvents(router.stateDir, 1, router);
+    assert.equal(event.status, 0);
+    assert.equal(posts, 1);
+  } finally {
+    request?.destroy();
+    await stopChild(router);
+    await closeServer(gw.server);
+  }
+});
+
 test("a Grok idle past the 30-second prelude still completes", { timeout: 90_000 }, async () => {
   let posts = 0;
   const gw = await gateway(delayedAfterReasoning(CONTENT_SSE, 35_000, () => {
@@ -1777,42 +2194,7 @@ test("a Grok idle past the 30-second prelude still completes", { timeout: 90_000
   }
 });
 
-test("a routed provider past the 30-second prelude is no longer cut off", { timeout: 90_000 }, async () => {
-  // The prelude budget is a hold for an empty completion, not a silence budget.
-  // A routed hop (the loopback Jev hop re-enters this port) can sit quiet for
-  // minutes on a large window; the client-visible symptom of sizing the
-  // post-prologue bound at the prelude was a stream that stopped without a
-  // terminal event, which Codex reports as "stream closed before
-  // response.completed".
-  let posts = 0;
-  const gw = await gateway(delayedAfterReasoning(CONTENT_SSE, 35_000, () => {
-    posts += 1;
-  }));
-  const routerPort = await openPort();
-  const router = run({
-    ...routerEnv(gw.port, routerPort),
-    CODEX_ROUTER_EMPTY_COMPLETION_PRELUDE_MS: "30000",
-  });
-  try {
-    await waitFor(`${callerBaseUrl(routerPort, CALLER_KEY)}/models`, router);
-    const started = Date.now();
-    const result = await readRouted(routerPort, TURN_BODY);
-    const elapsed = Date.now() - started;
-    assert.ok(elapsed >= 35_000, "waited through a 35-second reasoning idle");
-    assert.ok(elapsed < 60_000, "did not wait for the multi-minute stall bound");
-    assert.doesNotMatch(result.body, /precontent_limit/);
-    assert.match(result.body, /Recovered|response\.completed/);
-    assert.equal(posts, 1, "never replay a visible stream");
-    const [event] = await waitForUsageEvents(router.stateDir, 1, router);
-    assert.equal(event.status, 200);
-    assert.equal(event.emptyCompletionPreludeLimit, undefined);
-  } finally {
-    await stopChild(router);
-    await closeServer(gw.server);
-  }
-});
-
-test("the post-prologue stall bound stays independently configurable", { timeout: 90_000 }, async () => {
+test("another provider still stalls at the 30-second prelude after reasoning", { timeout: 90_000 }, async () => {
   let posts = 0;
   const gw = await gateway((_request, response) => {
     posts += 1;
@@ -1822,14 +2204,14 @@ test("the post-prologue stall bound stays independently configurable", { timeout
   const router = run({
     ...routerEnv(gw.port, routerPort),
     CODEX_ROUTER_EMPTY_COMPLETION_PRELUDE_MS: "30000",
-    CODEX_ROUTER_STREAM_STALL_MS: "2500",
   });
   try {
     await waitFor(`${callerBaseUrl(routerPort, CALLER_KEY)}/models`, router);
     const started = Date.now();
     const result = await readRouted(routerPort, TURN_BODY);
     const elapsed = Date.now() - started;
-    assert.ok(elapsed < 20_000, "an operator-tuned bound still ends a dead stream");
+    assert.ok(elapsed >= 29_000, "other providers keep the existing stall");
+    assert.ok(elapsed < 40_000, "did not inherit the Grok ten-minute bound");
     assert.match(result.body, /precontent_limit/);
     assert.doesNotMatch(result.body, /Recovered/);
     assert.equal(posts, 1);

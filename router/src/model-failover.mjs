@@ -462,7 +462,6 @@ export function rankFailoverCandidates(
     chain = [],
     now,
     allowSameFamily = false,
-    allowKeyless = false,
   } = options;
   const fromProvider = cooldownScope(from?.provider || "");
   // An explicitly captured absence is part of the request contract. `??`
@@ -477,6 +476,13 @@ export function rankFailoverCandidates(
   const available = (Array.isArray(models) ? models : []).filter(
     (model) =>
       model.slug !== from?.slug &&
+      // `failoverCandidate: false` keeps a model selectable (picker, explicit
+      // slug, named requests) while opting it out of every automatic hop:
+      // quota failover, compaction attempts and compaction overflow. It is
+      // checked before the chain on purpose -- an operator who marks a route
+      // as never-automatic must not have that undone by an old chain entry.
+      // Absent means eligible, so every existing model ranks exactly as before.
+      model.failoverCandidate !== false &&
       eligible(model, {
         fromProvider,
         estimatedTokens,
@@ -503,7 +509,7 @@ export function rankFailoverCandidates(
     // failover that lands on a dead localhost has turned an honest quota error
     // into a connection error. Same rule the vision bridge applies to its own
     // local engine -- name one in the chain and it is used.
-    .filter((model) => allowKeyless || !PROVIDERS.get(model.provider)?.keyless)
+    .filter((model) => !PROVIDERS.get(model.provider)?.keyless)
     .map((model) => ({ tier: failoverTier(model), model }))
     .sort(
       (left, right) =>

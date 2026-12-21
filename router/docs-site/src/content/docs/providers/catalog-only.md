@@ -10,18 +10,24 @@ often for the repository to pin and live-verify individual entries:
 
 | Provider | Provider ID | Base URL |
 | --- | --- | --- |
+| AbliteratedLLM | `abliteratedllm` | `https://api.abliteratedllm.dev/v1` |
+| Atlas Cloud | `atlascloud` | `https://api.atlascloud.ai/v1` |
+| Cheaper Inference | `cheaperinference` | `https://api.cheaperinference.com/v1` |
 | Groq | `groq` | `https://api.groq.com/openai/v1` |
 | Together AI | `together` | `https://api.together.xyz/v1` |
 | Fireworks AI | `fireworks` | `https://api.fireworks.ai/inference/v1` |
 | Cerebras | `cerebras` | `https://api.cerebras.ai/v1` |
 | Mistral AI | `mistral` | `https://api.mistral.ai/v1` |
 | NVIDIA NIM | `nvidia-nim` | `https://integrate.api.nvidia.com/v1` |
+| Obscurify.ai | `obscurify` | `https://obscurify.ai/v1` |
 | SiliconFlow | `siliconflow` | `https://api.siliconflow.cn/v1` |
 | Hugging Face Router | `huggingface` | `https://router.huggingface.co/v1` |
 | Google Gemini API | `gemini-api` | `https://generativelanguage.googleapis.com/v1beta/openai` |
 | GitHub Copilot | `github-copilot` | Account-specific GitHub Copilot endpoint |
 | Chutes | `chutes` | `https://llm.chutes.ai/v1` |
 | OrcaRouter | `orca` | `https://api.orcarouter.ai/v1` |
+| Standard Compute | `standardcompute` | `https://api.stdcmpt.com/v1` |
+| LLMTR | `llmtr` | `https://llmtr.com/v1` |
 
 `devin-cli` is the OAuth exception to this API-key table. After `devin auth
 login`, the Control Center and `./bin/curate-models devin-cli` read the model

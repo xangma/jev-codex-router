@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import vm from "node:vm";
 
 const testRoot = mkdtempSync(path.join(os.tmpdir(), "codex-router-selection-"));
 process.env.CODEX_HOME = path.join(testRoot, "codex");
 process.env.CODEX_ROUTER_STATE_DIR = path.join(testRoot, "state");
+process.env.MODEL_ROUTER_STATE_DIR = process.env.CODEX_ROUTER_STATE_DIR;
 process.env.KIMI_CODE_HOME = path.join(testRoot, "kimi-code");
 process.env.GROK_AUTH_PATH = path.join(testRoot, "grok", "auth.json");
 process.env.DEVIN_CREDENTIALS_PATH = path.join(testRoot, "devin", "credentials.toml");
@@ -24,7 +26,6 @@ const {
   defaultProviderIds,
   disableProvider,
   enableProvider,
-  explicitLoopbackGenericProviderIds,
   providerSelectionStatus,
   pruneUnconfiguredProviders,
   readProviderSelection,
@@ -37,56 +38,6 @@ const {
 const { PROVIDER_SELECTION_PATH } = await import("../src/paths.mjs");
 const { privateFileIsProtected } = await import("../src/file-security.mjs");
 const { addEnvironmentCredentialToPool } = await import("../src/provider-api-key-control.mjs");
-
-test("no-discovery checks only explicitly enabled loopback generic routes", () => {
-  const checked = [];
-  const ids = explicitLoopbackGenericProviderIds(
-    [
-      {
-        id: "jev",
-        generic: true,
-        enabled: true,
-        allowPrivate: true,
-        baseUrl: "http://127.0.0.1:4319/v1",
-      },
-      {
-        id: "remote",
-        generic: true,
-        enabled: true,
-        allowPrivate: true,
-        baseUrl: "https://api.example.com/v1",
-      },
-      {
-        id: "untrusted-private",
-        generic: true,
-        enabled: true,
-        allowPrivate: true,
-        baseUrl: "http://192.168.1.20:4319/v1",
-      },
-      {
-        id: "disabled-loopback",
-        generic: true,
-        enabled: false,
-        allowPrivate: true,
-        baseUrl: "http://localhost:4319/v1",
-      },
-      {
-        id: "native",
-        generic: false,
-        enabled: true,
-        allowPrivate: true,
-        baseUrl: "http://127.0.0.1:4319/v1",
-      },
-    ],
-    (providerId) => {
-      checked.push(providerId);
-      return true;
-    },
-  );
-
-  assert.deepEqual(ids, ["jev"]);
-  assert.deepEqual(checked, ["jev"]);
-});
 
 // Write the selection file behind the API so a test can stage the exact state a
 // newer checkout, or a corrupt write, leaves behind for an older running build.
@@ -120,6 +71,8 @@ test("provider selection keeps backward compatibility and can hide the final pro
     // has to authenticate before it counts.
     assert.deepEqual(configuredProviderIds(), [
       "custom",
+      "free",
+      "free-opencode",
       "kilo-free",
       "lmstudio",
       "local",
@@ -132,6 +85,8 @@ test("provider selection keeps backward compatibility and can hide the final pro
     assert.deepEqual(configuredProviderIds(), [
       "custom",
       "deepseek",
+      "free",
+      "free-opencode",
       "kilo-free",
       "lmstudio",
       "local",
@@ -199,7 +154,6 @@ test("opencode Go protocol variants follow their parent as one family", () => {
     assert.ok(slugs.includes("opencode-go-responses/grok-4.5"));
     assert.ok(slugs.includes("opencode-go-messages/minimax-m3"));
     assert.ok(slugs.includes("opencode-go-messages/qwen3.8-max"));
-    assert.ok(slugs.includes("opencode-go-messages/union-alpha"));
     assert.ok(slugs.includes("opencode-go-responses/gpt-5.6-luna"));
 
     // Disabling any member hides the whole family; a variant cannot stay
@@ -362,12 +316,7 @@ test("a retired provider alias still maps to its successor while unknown ids are
   }
 });
 
-// When nothing in the file exists in this build, the operator's stored intent
-// says nothing about the providers this build does have, so the read falls back
-// to the no-file default rather than stranding the install with no route at
-// all. The credential-aware catalog still hides anything that cannot
-// authenticate, so this is the same coherent state as a fresh install.
-test("a selection naming only unknown providers falls back to the no-file default", () => {
+test("a selection naming only unknown providers keeps every built-in provider hidden", () => {
   try {
     stageSelectionFile(
       `${JSON.stringify({
@@ -376,7 +325,7 @@ test("a selection naming only unknown providers falls back to the no-file defaul
       })}\n`,
     );
 
-    assert.deepEqual(readProviderSelection(), [...PROVIDERS.keys()]);
+    assert.deepEqual(readProviderSelection(), []);
     const detail = readProviderSelectionDetail();
     assert.deepEqual(detail.ignored, [
       "provider-from-a-newer-build",
@@ -389,8 +338,7 @@ test("a selection naming only unknown providers falls back to the no-file defaul
 });
 
 // An explicitly empty list is a deliberate choice -- disabling the last
-// provider writes `[]` -- so it must not be mistaken for the unknown-id
-// fallback above and silently reopen every provider.
+// provider writes `[]` -- and remains valid without a repair diagnostic.
 test("an explicitly empty selection still hides every provider", () => {
   try {
     stageSelectionFile(`${JSON.stringify({ version: 1, providers: [] })}\n`);
@@ -407,14 +355,79 @@ test("an explicitly empty selection still hides every provider", () => {
 test("an unreadable or wrong-version selection file degrades instead of throwing", () => {
   try {
     stageSelectionFile("{ not json at all");
-    assert.deepEqual(readProviderSelection(), [...PROVIDERS.keys()]);
+    assert.deepEqual(readProviderSelection(), []);
     assert.match(readProviderSelectionDetail().degraded, /Unreadable provider selection/);
 
     stageSelectionFile(`${JSON.stringify({ version: 99, providers: ["deepseek"] })}\n`);
-    assert.deepEqual(readProviderSelection(), [...PROVIDERS.keys()]);
+    assert.deepEqual(readProviderSelection(), []);
     assert.match(readProviderSelectionDetail().degraded, /version\/providers are invalid/);
   } finally {
     rmSync(testRoot, { recursive: true, force: true });
+  }
+});
+
+test("non-string policy entries neither throw nor authorize coerced provider ids", () => {
+  try {
+    for (const value of [{ toString: null }, ["custom"], {}, null, 1]) {
+      const contents = JSON.stringify({ version: 1, providers: ["deepseek", value] });
+      stageSelectionFile(contents);
+      assert.doesNotThrow(() => readProviderSelectionDetail());
+      assert.deepEqual(readProviderSelection(), []);
+      assert.match(readProviderSelectionDetail().degraded, /version\/providers are invalid/);
+      assert.deepEqual(pruneUnconfiguredProviders(), []);
+      assert.equal(readFileSync(PROVIDER_SELECTION_PATH, "utf8"), contents);
+    }
+  } finally {
+    rmSync(testRoot, { recursive: true, force: true });
+  }
+});
+
+test("a dangling selection policy keeps providers hidden while a readable symlink keeps working", (t) => {
+  try {
+    mkdirSync(path.dirname(PROVIDER_SELECTION_PATH), { recursive: true });
+    const target = path.join(testRoot, "missing-policy.json");
+    try {
+      symlinkSync(target, PROVIDER_SELECTION_PATH, "file");
+    } catch (error) {
+      if (process.platform === "win32" && error?.code === "EPERM") {
+        t.skip("Windows fixture cannot create file symlinks without the required privilege");
+        return;
+      }
+      throw error;
+    }
+    assert.equal(lstatSync(PROVIDER_SELECTION_PATH).isSymbolicLink(), true);
+    assert.deepEqual(readProviderSelection(), []);
+    assert.match(readProviderSelectionDetail().degraded, /Unreadable provider selection/);
+    assert.deepEqual(pruneUnconfiguredProviders(), []);
+    assert.equal(lstatSync(PROVIDER_SELECTION_PATH).isSymbolicLink(), true);
+
+    writeFileSync(target, JSON.stringify({ version: 1, providers: ["deepseek"] }));
+    assert.deepEqual(readProviderSelection(), ["deepseek"]);
+    assert.equal(readProviderSelectionDetail().degraded, undefined);
+  } finally {
+    rmSync(testRoot, { recursive: true, force: true });
+  }
+});
+
+test("selection read ENOENT requires directory-entry absence before using the legacy default", () => {
+  for (const state of ["present", "unreadable", "absent"]) {
+    let inspections = 0;
+    const read = vm.runInNewContext(`(${readProviderSelectionDetail.toString()})`, {
+      process: { env: {} }, TARGET: "codex", PROVIDER_SELECTION_PATH: "synthetic-policy",
+      providerIds: () => ["legacy-default"],
+      readFileSync: () => { throw Object.assign(new Error("missing target"), { code: "ENOENT" }); },
+      lstatSync: () => {
+        inspections += 1;
+        if (state !== "present") throw Object.assign(new Error("entry check"), {
+          code: state === "absent" ? "ENOENT" : "EACCES",
+        });
+        return { isSymbolicLink: () => true };
+      },
+    });
+    const result = read();
+    assert.equal(inspections, 1, state);
+    assert.deepEqual(Array.from(result.providers), state === "absent" ? ["legacy-default"] : []);
+    assert.equal(Boolean(result.degraded), state !== "absent");
   }
 });
 
@@ -505,7 +518,7 @@ test("pruneUnconfiguredProviders does not invent a selection file", () => {
   }
 });
 
-test("pruneUnconfiguredProviders deletes a file that names only unknown providers", () => {
+test("pruneUnconfiguredProviders preserves an empty policy when every stored provider is unknown", () => {
   try {
     stageSelectionFile(
       `${JSON.stringify({
@@ -519,10 +532,47 @@ test("pruneUnconfiguredProviders deletes a file that names only unknown provider
       removed.map(({ id }) => id).sort(),
       ["provider-from-a-newer-build", "provider-that-was-removed"],
     );
-    assert.equal(existsSync(PROVIDER_SELECTION_PATH), false);
-    // Same coherent state as a fresh install: no explicit file means show all,
-    // and the credential-aware catalog still hides anything that cannot auth.
-    assert.deepEqual(readProviderSelection(), [...PROVIDERS.keys()]);
+    assert.equal(existsSync(PROVIDER_SELECTION_PATH), true);
+    assert.deepEqual(JSON.parse(readFileSync(PROVIDER_SELECTION_PATH, "utf8")).providers, []);
+    assert.deepEqual(readProviderSelection(), []);
+    assert.deepEqual(pruneUnconfiguredProviders(), []);
+  } finally {
+    rmSync(testRoot, { recursive: true, force: true });
+  }
+});
+
+test("damaged provider policy cannot nominate a disabled remote model for failover or vision", async () => {
+  const { rankFailoverCandidates } = await import("../src/model-failover.mjs");
+  const { resolveVisionEngine } = await import("../src/vision-bridge.mjs");
+  const remoteSlug = "custom/qwen3.8-27b";
+  const failovers = () => rankFailoverCandidates(selectedConfiguredListedModels(), {
+    from: { slug: "deepseek/test-source", provider: "deepseek" },
+  });
+  const vision = () => resolveVisionEngine(selectedConfiguredListedModels, {
+    enabled: true, engine: remoteSlug,
+  });
+  try {
+    writeProviderSelection(["custom"]);
+    assert.ok(failovers().some(({ model }) => model.slug === remoteSlug));
+    assert.equal(vision()?.slug, remoteSlug);
+
+    for (const contents of [
+      "{ not json",
+      JSON.stringify({ version: 99, providers: ["custom"] }),
+      JSON.stringify({ version: 1, providers: ["provider-from-a-newer-build"] }),
+      JSON.stringify({ version: 1, providers: "custom" }),
+    ]) {
+      stageSelectionFile(contents);
+      assert.deepEqual(readProviderSelection(), []);
+      assert.deepEqual(failovers(), []);
+      assert.equal(vision(), undefined);
+      assert.ok(providerSelectionStatus().degraded);
+      assert.equal(readFileSync(PROVIDER_SELECTION_PATH, "utf8"), contents);
+    }
+
+    // Explicit operator recovery names only the requested family.
+    assert.deepEqual(enableProvider("local"), ["local"]);
+    assert.equal(readProviderSelection().includes("custom"), false);
   } finally {
     rmSync(testRoot, { recursive: true, force: true });
   }

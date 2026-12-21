@@ -19,14 +19,12 @@ import {
   kimiIdentityHeaders,
   readKimiOAuthToken,
 } from "./kimi-oauth-session.mjs";
+import { resolveKimiCodeEnvironment } from "./kimi-region.mjs";
 import { PORTS, TARGET } from "./paths.mjs";
 import { installStableFetchTransport } from "./fetch-transport.mjs";
 
 installStableFetchTransport();
 
-const API_BASE = (
-  process.env.KIMI_CODE_BASE_URL || "https://api.kimi.com/coding/v1"
-).replace(/\/+$/, "");
 const LISTEN_HOST =
   process.env.MODEL_ROUTER_OAUTH_HOST ||
   (TARGET === "codex"
@@ -59,6 +57,7 @@ function normalizeKimiBody(buffer, contentType) {
   const payload = JSON.parse(buffer.toString("utf8"));
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) return buffer;
   delete payload.client_metadata;
+  delete payload.access_programs;
   foldInterveningAssistantMessages(payload.messages);
   payload.thinking = { type: "enabled" };
   if (payload.model === "k3") {
@@ -79,17 +78,17 @@ function normalizeKimiBody(buffer, contentType) {
   return Buffer.from(JSON.stringify(payload), "utf8");
 }
 
-function upstreamHeaders(requestHeaders, body) {
+function upstreamHeaders(requestHeaders, context) {
   const headers = {};
   for (const [name, value] of Object.entries(requestHeaders)) {
     const lower = name.toLowerCase();
-    if (HOP_BY_HOP_HEADERS.has(lower) || lower === "authorization") continue;
+    if (HOP_BY_HOP_HEADERS.has(lower) || ["authorization", "x-api-key", "x-goog-api-key"].includes(lower)) continue;
     if (lower.startsWith("x-msh-") || lower.startsWith("x-codex-")) continue;
     if (lower.startsWith("x-openai-") || lower === "chatgpt-account-id") continue;
     if (lower === "originator" || lower === "user-agent" || lower === "accept-encoding") continue;
     if (value !== undefined) headers[name] = Array.isArray(value) ? value.join(", ") : value;
   }
-  Object.assign(headers, kimiIdentityHeaders());
+  Object.assign(headers, kimiIdentityHeaders(context));
   headers["Accept-Encoding"] = "identity";
   // Content-Length is fetch's to compute. An explicit copy is at best
   // redundant, and the HTTP/1.1 dispatcher rejects the request outright
@@ -116,11 +115,11 @@ function tokenHealth() {
   }
 }
 
-async function requestUpstream(request, target, body, token, signal) {
+async function requestUpstream(request, target, body, token, signal, context) {
   return fetch(target, {
     method: request.method,
     headers: {
-      ...upstreamHeaders(request.headers, body),
+      ...upstreamHeaders(request.headers, context),
       Authorization: `Bearer ${token}`,
     },
     body: body.length ? body : undefined,
@@ -166,13 +165,14 @@ async function handleRequest(request, response) {
   if (route === "/chat/completions") {
     body = normalizeKimiBody(body, request.headers["content-type"]);
   }
-  const target = `${API_BASE}${route}${requestUrl.search}`;
-  let token = await ensureFreshKimiOAuthToken();
-  let upstream = await requestUpstream(request, target, body, token, controller.signal);
+  const context = resolveKimiCodeEnvironment();
+  const target = `${context.apiBase}${route}${requestUrl.search}`;
+  let token = await ensureFreshKimiOAuthToken({ context });
+  let upstream = await requestUpstream(request, target, body, token, controller.signal, context);
   if (upstream.status === 401) {
     await upstream.arrayBuffer();
-    token = await ensureFreshKimiOAuthToken({ force: true });
-    upstream = await requestUpstream(request, target, body, token, controller.signal);
+    token = await ensureFreshKimiOAuthToken({ force: true, context });
+    upstream = await requestUpstream(request, target, body, token, controller.signal, context);
     if (upstream.status === 401) {
       await upstream.arrayBuffer();
       writeJson(response, 401, {

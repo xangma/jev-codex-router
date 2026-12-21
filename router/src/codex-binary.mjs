@@ -6,7 +6,6 @@ import path from "node:path";
 
 import { isShimFile, resolveRealCodex } from "./codex-shim.mjs";
 import { discoveryDisabled } from "./discovery-mode.mjs";
-import { nativeSessionAvailable } from "./codex-native-session.mjs";
 import { commandOnPath, preferSpawnablePath, spawnableCommand } from "./spawnable-command.mjs";
 
 export { preferSpawnablePath, spawnableCommand };
@@ -59,8 +58,8 @@ export function codexCandidatePaths({
         process.env.CODEX_INSTALL_DIR,
         platform === "win32" ? "codex.exe" : "codex",
       ),
-    "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
-    "/Applications/Codex.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+    platform === "darwin" && path.join(home, ".local", "bin", "codex"),
+    "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
     "/Applications/ChatGPT.app/Contents/Resources/codex",
     "/Applications/Codex.app/Contents/Resources/codex",
     "/opt/homebrew/bin/codex",
@@ -70,7 +69,8 @@ export function codexCandidatePaths({
     localAppData && path.join(localAppData, "Programs", "Codex", "resources", "codex.exe"),
     localAppData && path.join(localAppData, "Programs", "Codex", "resources", "app", "bin", "codex.exe"),
     desktopAppBundledCodex({ platform, localAppData }),
-    path.join(home, ".local", "bin", platform === "win32" ? "codex.exe" : "codex"),
+    platform !== "darwin" &&
+      path.join(home, ".local", "bin", platform === "win32" ? "codex.exe" : "codex"),
   ].filter(Boolean);
 }
 
@@ -165,10 +165,10 @@ export function codexVersion() {
 export function codexAuthStatus() {
   // `codex login status` is a credential probe, so --no-discovery skips the
   // spawn entirely. The distinct reason keeps this apart from "probe-failed":
-  // only explicitly shared Codex session data may establish native access.
+  // the catalog treats it like a deliberate signed-out answer (publish no
+  // native models) instead of refusing to rebuild.
   if (discoveryDisabled()) {
-    const authenticated = nativeSessionAvailable();
-    return { authenticated, reason: authenticated ? "native-session-consented" : "discovery-disabled" };
+    return { authenticated: false, reason: "discovery-disabled" };
   }
   const binary = findCodexBinary();
   if (!binary) return { authenticated: false, reason: "codex-not-found" };

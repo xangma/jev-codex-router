@@ -3,10 +3,8 @@ import { randomBytes } from "node:crypto";
 import {
   copyFileSync,
   existsSync,
-  mkdirSync,
   mkdtempSync,
   readFileSync,
-  renameSync,
   rmSync,
   unlinkSync,
   writeFileSync,
@@ -22,10 +20,11 @@ import {
   isManagedCodexBaseUrl,
   redactCallerUrl,
 } from "./caller-auth.mjs";
-import { CODEX_PATCH_HOOK_BASE_PATH } from "./codex-patch-hook-endpoint.mjs";
+import { CODEX_PATCH_CAPABILITY_PATHS } from "./codex-patch-hook-endpoint.mjs";
 import {
   privateFileIsProtected,
   protectPrivateFile,
+  writePrivateFile,
 } from "./file-security.mjs";
 import {
   refreshCodexCallerCapabilityContents,
@@ -81,7 +80,6 @@ const standaloneWebSearchStartMarker =
   "# BEGIN codex-router-standalone-web-search-managed";
 const standaloneWebSearchEndMarker =
   "# END codex-router-standalone-web-search-managed";
-const createdAgentsTableMarker = "# codex-router-created-agents-table";
 const managedAgentMaxConcurrency = 6;
 // Codex 0.147 records a child's FINAL_ANSWER as subAgentActivity
 // `interacted` and keeps that child visually working for the whole live
@@ -152,9 +150,6 @@ const markerPairs = [
 ];
 const command = process.argv[2] || "status";
 const adoptNativeCatalog = process.argv.includes("--adopt-native-catalog");
-const takeOverManagedRouter =
-  process.argv.includes("--take-over-managed-router") &&
-  process.env.MODEL_ROUTER_CONFIRMED_TAKEOVER === "1";
 const preserveRootOpenaiSignedMode = process.argv.includes("--preserve-root-openai");
 let nativeCatalogNeedsActivation = false;
 
@@ -166,9 +161,10 @@ function configuredRouterBaseUrl() {
   // Keep an explicitly activated client capability during repair, catalog
   // refresh, port migration and caller-key rotation. Fresh installs stay /v1.
   const existingBase = rootValue(splitRoot(current).rootLines, "openai_base_url");
-  if (isManagedRouterBaseUrl(existingBase) &&
-      new URL(existingBase).pathname.replace(/\/$/, "").endsWith(CODEX_PATCH_HOOK_BASE_PATH)) {
-    return loopback(PORTS.router, CODEX_PATCH_HOOK_BASE_PATH);
+  if (isManagedRouterBaseUrl(existingBase)) {
+    const pathname = new URL(existingBase).pathname.replace(/\/$/, "");
+    const capabilityPath = CODEX_PATCH_CAPABILITY_PATHS.find((base) => pathname.endsWith(base));
+    if (capabilityPath) return loopback(PORTS.router, capabilityPath);
   }
   return loopback(PORTS.router, "/v1");
 }
@@ -273,66 +269,8 @@ function removeMarkedBlock(input) {
   );
 }
 
-function removeCreatedAgentsTableIfEmpty(input) {
-  const lines = input.split("\n");
-  const markerIndex = lines.findIndex(
-    (line) => line.trim() === createdAgentsTableMarker,
-  );
-  if (markerIndex === -1) return input;
-
-  let headerIndex = markerIndex + 1;
-  while (headerIndex < lines.length && !lines[headerIndex].trim()) headerIndex += 1;
-  if (!/^\s*\[\s*agents\s*\]\s*(?:#.*)?$/.test(lines[headerIndex] || "")) {
-    lines.splice(markerIndex, 1);
-    return lines.join("\n");
-  }
-
-  let tableEnd = headerIndex + 1;
-  while (tableEnd < lines.length && !/^\s*\[/.test(lines[tableEnd])) tableEnd += 1;
-  const hasUserValues = lines
-    .slice(headerIndex + 1, tableEnd)
-    .some((line) => line.trim() && !line.trim().startsWith("#"));
-  if (hasUserValues) {
-    lines.splice(markerIndex, 1);
-  } else {
-    lines.splice(headerIndex, 1);
-    lines.splice(markerIndex, 1);
-  }
-  return lines.join("\n");
-}
-
-function removeEmptyFeaturesTable(input) {
-  const lines = input.split("\n");
-  const headers = lines
-    .map((line, index) =>
-      /^\s*\[features\]\s*(?:#.*)?$/.test(line) ? index : -1,
-    )
-    .filter((index) => index !== -1);
-  if (!headers.length) return input;
-  const remove = new Set();
-  for (const header of headers) {
-    let tableEnd = header + 1;
-    while (tableEnd < lines.length && !/^\s*\[/.test(lines[tableEnd])) tableEnd += 1;
-    const hasValue = lines
-      .slice(header + 1, tableEnd)
-      .some((line) => line.trim() && !line.trim().startsWith("#"));
-    if (hasValue) continue;
-    remove.add(header);
-    for (let index = header + 1; index < tableEnd; index += 1) remove.add(index);
-  }
-  if (!remove.size) return input;
-  return lines
-    .map((line, index) => (remove.has(index) ? null : line))
-    .filter((line) => line !== null)
-    .join("\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trimEnd();
-}
-
 function withoutManagedAgentConcurrency(input) {
-  return removeCreatedAgentsTableIfEmpty(
-    removeMarkerPair(input, agentConcurrencyStartMarker, agentConcurrencyEndMarker),
-  );
+  return removeMarkerPair(input, agentConcurrencyStartMarker, agentConcurrencyEndMarker);
 }
 
 function withoutManagedMultiAgentV2(input) {
@@ -343,6 +281,18 @@ function hasModernMultiAgentConfig(input) {
   const lines = input.split("\n");
   if (lines.some((line) => /^\s*features\.multi_agent_v2\s*=/.test(line))) return true;
   if (lines.some((line) => /^\s*\[agents\.[^\]]+\]\s*(?:#.*)?$/.test(line))) return true;
+  // A user-owned `[features.multi_agent_v2]` table (or a dotted assignment
+  // under `[features]`) defines the same key; writing the managed inline
+  // table beside it is a TOML duplicate key that stops Codex from loading.
+  const scanned = scannedConfig(input);
+  if (scanned) {
+    const ownsMultiAgentV2 = (segments) =>
+      segments.length >= 2 && segments[0] === "features" && segments[1] === "multi_agent_v2";
+    if (scanned.headers.some(({ path }) => ownsMultiAgentV2(path))) return true;
+    if (scanned.assignments.some(({ tablePath, key }) => ownsMultiAgentV2([...tablePath, ...key]))) {
+      return true;
+    }
+  }
   const featuresHeader = lines.findIndex((line) =>
     /^\s*\[features\]\s*(?:#.*)?$/.test(line),
   );
@@ -406,7 +356,6 @@ ${managedMultiAgentV2FeatureLine()}
 // `[features]` table: this Codex build rejects a reopened `[features]` table.
 function withManagedMultiAgentV2(input) {
   const cleaned = withoutManagedMultiAgentV2(input);
-  if (process.env.CODEX_ROUTER_MANAGE_AGENT_DEFAULTS === "0") return cleaned;
   if (hasModernMultiAgentConfig(cleaned)) return cleaned;
   const scanned = scannedConfig(cleaned);
   if (!scanned) return cleaned;
@@ -487,7 +436,6 @@ function probeAgentConcurrencyScalar() {
 
 function withManagedAgentConcurrency(input) {
   const cleaned = withoutManagedAgentConcurrency(input);
-  if (process.env.CODEX_ROUTER_MANAGE_AGENT_DEFAULTS === "0") return cleaned;
   if (hasModernMultiAgentConfig(cleaned)) return cleaned;
   const scanned = scannedConfig(cleaned);
   // An optional tuning setting is never worth guessing at malformed TOML.
@@ -1127,20 +1075,7 @@ function readProviderModeState() {
 }
 
 function writeProviderModeState(value) {
-  mkdirSync(path.dirname(CODEX_PROVIDER_MODE_PATH), { recursive: true, mode: 0o700 });
-  const temporary = `${CODEX_PROVIDER_MODE_PATH}.tmp.${process.pid}`;
-  writeFileSync(temporary, `${JSON.stringify(value, null, 2)}\n`, {
-    encoding: "utf8",
-    mode: 0o600,
-  });
-  try {
-    protectPrivateFile(temporary);
-    renameSync(temporary, CODEX_PROVIDER_MODE_PATH);
-    protectPrivateFile(CODEX_PROVIDER_MODE_PATH);
-  } catch (error) {
-    if (existsSync(temporary)) unlinkSync(temporary);
-    throw error;
-  }
+  writePrivateFile(CODEX_PROVIDER_MODE_PATH, `${JSON.stringify(value, null, 2)}\n`);
 }
 
 function clearProviderModeState() {
@@ -1185,20 +1120,7 @@ function readSignedProviderModeState() {
 }
 
 function writeSignedProviderModeState(value) {
-  mkdirSync(path.dirname(SIGNED_PROVIDER_MODE_PATH), { recursive: true, mode: 0o700 });
-  const temporary = `${SIGNED_PROVIDER_MODE_PATH}.tmp.${process.pid}`;
-  writeFileSync(temporary, `${JSON.stringify(value, null, 2)}\n`, {
-    encoding: "utf8",
-    mode: 0o600,
-  });
-  try {
-    protectPrivateFile(temporary);
-    renameSync(temporary, SIGNED_PROVIDER_MODE_PATH);
-    protectPrivateFile(SIGNED_PROVIDER_MODE_PATH);
-  } catch (error) {
-    if (existsSync(temporary)) unlinkSync(temporary);
-    throw error;
-  }
+  writePrivateFile(SIGNED_PROVIDER_MODE_PATH, `${JSON.stringify(value, null, 2)}\n`);
 }
 
 function clearSignedProviderModeState() {
@@ -1288,9 +1210,7 @@ function clean(contents) {
   const knownManaged =
     markerPairs.some(([start]) => contents.includes(start)) ||
     knownCatalogPaths.some((catalogPath) => contents.includes(catalogPath));
-  const withoutBlock = removeEmptyFeaturesTable(
-    removeCreatedAgentsTableIfEmpty(removeMarkedBlock(contents)),
-  );
+  const withoutBlock = removeMarkedBlock(contents);
   const { rootLines, tableLines } = splitRoot(withoutBlock);
   const rootText = rootLines.join("\n");
   const bases = new Set(rootAssignmentIndexes(rootText, "openai_base_url"));
@@ -1489,36 +1409,22 @@ function enabledContents(contents, { loginFreeProvider = false } = {}) {
   let rootLines = trimBlankEdges(cleaned.rootLines);
   const existingBase = rootValue(rootLines, "openai_base_url");
   const existingCatalog = rootValue(rootLines, "model_catalog_json");
-  const replacingPreviousRouterBase =
-    takeOverManagedRouter &&
-    existingBase &&
-    isManagedRouterBaseUrl(existingBase);
   if (existingBase && existingBase !== routerBaseUrl) {
-    if (!replacingPreviousRouterBase) {
-      throw new Error(
-        `Refusing to replace user-owned openai_base_url: ${redactCallerUrl(existingBase)}`,
-      );
-    }
-    const removable = new Set(rootAssignmentIndexes(rootLines.join("\n"), "openai_base_url"));
-    rootLines = rootLines.filter((_line, index) => !removable.has(index));
+    throw new Error(
+      `Refusing to replace user-owned openai_base_url: ${redactCallerUrl(existingBase)}`,
+    );
   }
   if (existingCatalog && existingCatalog !== MERGED_CATALOG_PATH) {
-    const replacingPreviousRouterCatalog =
-      replacingPreviousRouterBase ||
-      (takeOverManagedRouter && existingBase === routerBaseUrl);
     if (
-      !replacingPreviousRouterCatalog &&
-      (
-        !adoptNativeCatalog ||
-        !preparedSource ||
-        !catalogPathsEqual(preparedSource.path, existingCatalog)
-      )
+      !adoptNativeCatalog ||
+      !preparedSource ||
+      !catalogPathsEqual(preparedSource.path, existingCatalog)
     ) {
       throw new Error(`Refusing to replace user-owned model_catalog_json: ${existingCatalog}`);
     }
     const removable = new Set(rootAssignmentIndexes(rootLines.join("\n"), "model_catalog_json"));
     rootLines = rootLines.filter((_line, index) => !removable.has(index));
-    nativeCatalogNeedsActivation = preparedSource?.status === "pending";
+    nativeCatalogNeedsActivation = preparedSource.status === "pending";
   }
   const managedRealtimeOverrides = [];
   // Codex Voice uses a WebRTC call plus a sideband WebSocket. Keep both on
@@ -1591,17 +1497,7 @@ function restoreNativeCatalog(contents) {
 }
 
 function atomicWrite(contents) {
-  mkdirSync(path.dirname(CONFIG_PATH), { recursive: true, mode: 0o700 });
-  const temporary = `${CONFIG_PATH}.tmp.${process.pid}`;
-  writeFileSync(temporary, contents, { encoding: "utf8", mode: 0o600 });
-  try {
-    protectPrivateFile(temporary);
-    renameSync(temporary, CONFIG_PATH);
-    protectPrivateFile(CONFIG_PATH);
-  } catch (error) {
-    if (existsSync(temporary)) unlinkSync(temporary);
-    throw error;
-  }
+  writePrivateFile(CONFIG_PATH, contents);
 }
 
 if (!new Set([
@@ -1617,7 +1513,7 @@ if (!new Set([
   "router-default-clear",
 ]).has(command)) {
   console.error(
-    "Usage: config-manager.mjs enable|disable|status|caller-capability-refresh|login-free-enable|login-free-disable|signed-enable|signed-disable|router-default-set MODEL|router-default-clear [--adopt-native-catalog|--take-over-managed-router]",
+    "Usage: config-manager.mjs enable|disable|status|caller-capability-refresh|login-free-enable|login-free-disable|signed-enable|signed-disable|router-default-set MODEL|router-default-clear [--adopt-native-catalog]",
   );
   process.exit(2);
 }

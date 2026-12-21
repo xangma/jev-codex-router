@@ -1,11 +1,13 @@
+// port-pool block-size: 256
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import http from "node:http";
 import {
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -13,7 +15,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { gzipSync, zstdCompressSync, zstdDecompressSync } from "node:zlib";
+import { constants as zlibConstants, gzipSync, zstdCompressSync, zstdDecompressSync } from "node:zlib";
 
 import { callerBaseUrl } from "../src/caller-auth.mjs";
 import {
@@ -23,11 +25,34 @@ import {
   LEGACY_V1_SUMMARY_PREFIX,
 } from "../src/compaction-checkpoint.mjs";
 import { openPort } from "./port-pool.mjs";
+import { spawnNodeFixture, waitForNodeFixture } from "./node-fixture.mjs";
 import { preservedGeminiSchemas, zillowRangeSchema } from "./fixtures/gemini-tool-schemas.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const INTERNAL_KEY = "test-internal-service-key-with-sufficient-length";
 const CALLER_KEY = "test-router-caller-capability-with-sufficient-length";
+
+// Run the public reader against this test's committed snapshot. Routing tests
+// must prove local readback just as a real client does; a fabricated token or
+// an internal aging override would miss the permission gate being exercised.
+function readbackHistory(stateDir, callId, toolName = "exec_command") {
+  const store = path.join(stateDir, "retained-tool-results");
+  const file = readdirSync(store).find(name => name.endsWith(".result") &&
+    JSON.parse(readFileSync(path.join(store, name), "utf8")).callId === callId);
+  assert.ok(file, "router did not commit the expected snapshot");
+  const args = [path.join(root, "src", "tool-result-read.mjs"), file.slice(0, -7),
+    "--store", store, "--limit", "1"];
+  const output = execFileSync(process.execPath, args, {
+    encoding: "utf8", timeout: 20_000, windowsHide: true,
+    env: { ...process.env, MODEL_ROUTER_STATE_DIR: stateDir },
+  });
+  assert.equal(typeof JSON.parse(output).readbackProof, "string");
+  return [
+    { type: "function_call", call_id: "readback", name: toolName,
+      arguments: JSON.stringify({ cmd: [process.execPath, ...args].join(" ") }) },
+    { type: "function_call_output", call_id: "readback", output },
+  ];
+}
 
 function routerBase(port) {
   return callerBaseUrl(port, CALLER_KEY);
@@ -80,43 +105,36 @@ function run(script, env, { nodeArgs = [] } = {}) {
     env?.MODEL_ROUTER_STATE_DIR || env?.CODEX_ROUTER_STATE_DIR
       ? {}
       : { MODEL_ROUTER_STATE_DIR: mkdtempSync(path.join(os.tmpdir(), "routing-state-")) };
-  const child = spawn(process.execPath, [...nodeArgs, path.join(root, "src", script)], {
+  const isolatedState = env?.MODEL_ROUTER_STATE_DIR || env?.CODEX_ROUTER_STATE_DIR || stateIsolation.MODEL_ROUTER_STATE_DIR;
+  const child = spawnNodeFixture(path.join(root, "src", script), {
+    nodeArgs,
     cwd: root,
     env: {
       ...process.env,
       ...stateIsolation,
+      MODEL_ROUTER_STATE_DIR: isolatedState,
+      CODEX_ROUTER_STATE_DIR: isolatedState,
+      CODEX_HOME: path.join(isolatedState, "codex"),
+      ...(script === "router.mjs" && env?.CODEX_ROUTER_GATEWAY_BASE_URL ? {
+        CODEX_ROUTER_API_BASE_URL: env.CODEX_ROUTER_GATEWAY_BASE_URL,
+      } : {}),
       CODEX_ROUTER_CALLER_KEY: CALLER_KEY,
       CODEX_ROUTER_INTERNAL_KEY: INTERNAL_KEY,
       KIMI_INTERNAL_KEY: INTERNAL_KEY,
       CODEX_ROUTER_SHOW_ALL_MODELS: "1",
+      // Router-only tests provide one owned dependency-health stand-in.
+      ...(script === "router.mjs" && env?.CODEX_ROUTER_GATEWAY_HEALTH_URL ? {
+        MODEL_ROUTER_ANTIGRAVITY_OAUTH_PORT: new URL(env.CODEX_ROUTER_GATEWAY_HEALTH_URL).port,
+        MODEL_ROUTER_DEVIN_CLI_PORT: new URL(env.CODEX_ROUTER_GATEWAY_HEALTH_URL).port,
+      } : {}),
       ...env,
     },
-    stdio: ["ignore", "ignore", "pipe"],
   });
-  child.stderr.setEncoding("utf8");
-  let errors = "";
-  child.stderr.on("data", (chunk) => {
-    errors += chunk;
-  });
-  child.testErrors = () => errors;
   return child;
 }
 
 async function waitFor(url, child, headers = {}) {
-  const deadline = Date.now() + 5_000;
-  while (Date.now() < deadline) {
-    if (child.exitCode !== null) {
-      throw new Error(`Child exited early (${child.exitCode}): ${child.testErrors()}`);
-    }
-    try {
-      const response = await fetch(url, { headers });
-      if (response.ok) return;
-    } catch {
-      // The child has not bound its port yet.
-    }
-    await new Promise((resolve) => setTimeout(resolve, 50));
-  }
-  throw new Error(`Timed out waiting for ${url}: ${child.testErrors()}`);
+  await waitForNodeFixture(url, child, { headers });
 }
 
 async function stopChild(child) {
@@ -128,6 +146,195 @@ async function stopChild(child) {
 async function closeServer(server) {
   await new Promise((resolve) => server.close(resolve));
 }
+
+test("native image histories over 128 MiB can grow without losing the current batch", async () => {
+  const received = [];
+  const native = await mockServer(async (request, response) => {
+    received.push(await bodyJson(request));
+    json(response, 200, { id: "resp_visual", output: [], usage: { input_tokens: 100, output_tokens: 1 } });
+  });
+  const routerPort = await openPort();
+  const router = run("router.mjs", {
+    CODEX_ROUTER_PORT: String(routerPort),
+    CODEX_NATIVE_BASE_URL: `http://127.0.0.1:${native.port}`,
+  });
+  try {
+    await waitFor(`${routerBase(routerPort)}/models`, router);
+    const oldImage = { type: "input_image", image_url: `data:image/png;base64,${"A".repeat(3 * 1024 * 1024)}`, detail: "original" };
+    const history = [];
+    for (let index = 0; index < 47; index++) {
+      history.push(
+        { type: "function_call", call_id: `call_${index}`, name: "view_image", arguments: "{}" },
+        { type: "function_call_output", call_id: `call_${index}`, output: [oldImage] },
+      );
+    }
+    const current = Array.from({ length: 6 }, (_, index) => ({
+      type: "input_image", image_url: `data:image/png;base64,${Buffer.from(`current-${index}`).toString("base64")}`, detail: "original",
+    }));
+    history.push(
+      { type: "function_call", call_id: "current", name: "view_image", arguments: "{}" },
+      { type: "function_call_output", call_id: "current", output: current },
+    );
+    for (let round = 0; round < 2; round++) {
+      const response = await fetch(`${routerBase(routerPort)}/responses`, {
+        method: "POST", headers: { Authorization: "Bearer native-test", "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "native-visual-test", input: history, stream: false }),
+      });
+      assert.equal(response.status, 200, `${await response.text()} ${router.testErrors()}`);
+      assert.deepEqual(received.at(-1).input.at(-1).output, current);
+      assert.ok(JSON.stringify(received.at(-1)).length < 35 * 1024 * 1024);
+      assert.ok(received.at(-1).input.some((item) => item.output?.[0]?.text?.includes("image omitted")));
+      history.unshift(
+        { type: "function_call", call_id: "older", name: "view_image", arguments: "{}" },
+        { type: "function_call_output", call_id: "older", output: [oldImage] },
+      );
+    }
+    assert.match(router.testErrors(), /bounded incoming image history/);
+    assert.doesNotMatch(router.testErrors(), /current-0/);
+  } finally {
+    await stopChild(router);
+    await closeServer(native.server);
+  }
+});
+
+test("an opaque native 400 near the catalog compaction limit names context pressure", async () => {
+  let nativeRequests = 0;
+  const native = await mockServer(async (request, response) => {
+    nativeRequests += 1;
+    await bodyJson(request);
+    json(response, 400, { detail: "Bad Request" });
+  });
+  const testRoot = mkdtempSync(path.join(os.tmpdir(), "router-native-context-pressure-"));
+  const catalogPath = path.join(testRoot, "merged-models.json");
+  writeFileSync(catalogPath, JSON.stringify({
+    models: [{
+      slug: "gpt-native-fixture",
+      context_window: 10_000,
+      auto_compact_token_limit: 8_000,
+    }],
+  }));
+  const routerPort = await openPort();
+  const router = run("router.mjs", {
+    CODEX_ROUTER_PORT: String(routerPort),
+    CODEX_ROUTER_CATALOG: catalogPath,
+    CODEX_NATIVE_BASE_URL: `http://127.0.0.1:${native.port}`,
+  });
+  try {
+    await waitFor(`${routerBase(routerPort)}/models`, router);
+    const response = await fetch(`${routerBase(routerPort)}/responses`, {
+      method: "POST",
+      headers: { Authorization: "Bearer native-test", "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "gpt-native-fixture",
+        input: [{ type: "message", role: "user", content: "x".repeat(40_000) }],
+        stream: false,
+      }),
+    });
+    assert.equal(response.status, 400);
+    const body = await response.json();
+    assert.equal(body.error.type, "invalid_request_error");
+    assert.equal(body.error.code, "context_compaction_required");
+    assert.equal(body.error.param, "input");
+    assert.match(body.error.message, /opaque HTTP 400/i);
+    assert.match(body.error.message, /compact the conversation or start a new task/i);
+    assert.equal(nativeRequests, 1, "the diagnosis must follow a real upstream refusal");
+  } finally {
+    await stopChild(router);
+    await closeServer(native.server);
+    rmSync(testRoot, { recursive: true, force: true });
+  }
+});
+
+test("an opaque native V1 compaction failure is never rewritten as context pressure", async () => {
+  let nativeRequests = 0;
+  const native = await mockServer(async (request, response) => {
+    nativeRequests += 1;
+    await bodyJson(request);
+    json(response, 400, { detail: "Bad Request" });
+  });
+  const testRoot = mkdtempSync(path.join(os.tmpdir(), "router-native-compact-pressure-"));
+  const catalogPath = path.join(testRoot, "merged-models.json");
+  writeFileSync(catalogPath, JSON.stringify({
+    models: [{
+      slug: "gpt-native-fixture",
+      context_window: 10_000,
+      auto_compact_token_limit: 8_000,
+    }],
+  }));
+  const routerPort = await openPort();
+  const router = run("router.mjs", {
+    CODEX_ROUTER_PORT: String(routerPort),
+    CODEX_ROUTER_CATALOG: catalogPath,
+    CODEX_NATIVE_BASE_URL: `http://127.0.0.1:${native.port}`,
+  });
+  try {
+    await waitFor(`${routerBase(routerPort)}/models`, router);
+    const response = await fetch(`${routerBase(routerPort)}/responses/compact`, {
+      method: "POST",
+      headers: { Authorization: "Bearer native-test", "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "gpt-native-fixture",
+        input: [{ type: "message", role: "user", content: "x".repeat(40_000) }],
+      }),
+    });
+    assert.equal(response.status, 400);
+    assert.deepEqual(await response.json(), { detail: "Bad Request" });
+    assert.equal(nativeRequests, 1);
+  } finally {
+    await stopChild(router);
+    await closeServer(native.server);
+    rmSync(testRoot, { recursive: true, force: true });
+  }
+});
+
+test("an unreadable oversized native 400 remains byte-for-byte unchanged", async () => {
+  const upstreamBody = JSON.stringify({
+    error: {
+      message: "Bad Request",
+      code: "specific_reason_beyond_the_peek_limit",
+      param: "input",
+    },
+  });
+  const native = await mockServer(async (request, response) => {
+    await bodyJson(request);
+    response.writeHead(400, { "Content-Type": "application/json" });
+    response.end(upstreamBody);
+  });
+  const testRoot = mkdtempSync(path.join(os.tmpdir(), "router-native-oversized-error-"));
+  const catalogPath = path.join(testRoot, "merged-models.json");
+  writeFileSync(catalogPath, JSON.stringify({
+    models: [{
+      slug: "gpt-native-fixture",
+      context_window: 10_000,
+      auto_compact_token_limit: 8_000,
+    }],
+  }));
+  const routerPort = await openPort();
+  const router = run("router.mjs", {
+    CODEX_ROUTER_PORT: String(routerPort),
+    CODEX_ROUTER_CATALOG: catalogPath,
+    CODEX_NATIVE_BASE_URL: `http://127.0.0.1:${native.port}`,
+    CODEX_ROUTER_MAX_BUFFERED_RESPONSE_BYTES: "16",
+  });
+  try {
+    await waitFor(`${routerBase(routerPort)}/models`, router);
+    const response = await fetch(`${routerBase(routerPort)}/responses`, {
+      method: "POST",
+      headers: { Authorization: "Bearer native-test", "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "gpt-native-fixture",
+        input: [{ type: "message", role: "user", content: "x".repeat(40_000) }],
+        stream: false,
+      }),
+    });
+    assert.equal(response.status, 400);
+    assert.equal(await response.text(), upstreamBody);
+  } finally {
+    await stopChild(router);
+    await closeServer(native.server);
+    rmSync(testRoot, { recursive: true, force: true });
+  }
+});
 
 test("router health waits for enabled dependencies and ignores disabled forwarders", async () => {
   const testRoot = mkdtempSync(path.join(os.tmpdir(), "router-health-selection-"));
@@ -232,6 +439,46 @@ test("the Grok OAuth forwarder is probed only when its provider is enabled", asy
   } finally {
     await closeServer(healthy.server);
   }
+});
+
+test("selected Antigravity and Devin listeners must be healthy", async () => {
+  const healthy = await mockServer((_request, response) => json(response, 200, { ok: true }));
+  try {
+    for (const [provider, variable, field] of [
+      ["antigravity-oauth", "MODEL_ROUTER_ANTIGRAVITY_OAUTH_PORT", "antigravityOauth"],
+      ["devin-cli", "MODEL_ROUTER_DEVIN_CLI_PORT", "devinCli"],
+    ]) {
+      for (const reachable of [true, false]) {
+        const state = mkdtempSync(path.join(os.tmpdir(), "selected-listener-health-"));
+        writeFileSync(path.join(state, "enabled-providers.json"), JSON.stringify({ version: 1, providers: [provider] }));
+        const registry = path.join(state, "registry.json");
+        writeFileSync(registry, JSON.stringify({ version: 1,
+          providers: [{ id: provider, displayName: "Fixture", ownedBy: "fixture", kind: "oauth", proxyBaseEnv: "FIXTURE_PROXY_BASE" }],
+          models: [{ slug: `${provider}/fixture`, gatewayModel: "fixture", upstreamModel: "fixture", provider,
+            listed: true, displayName: "Fixture", description: "Synthetic health route", contextWindow: 128000,
+            autoCompact: 110000, priority: 1, defaultEffort: "medium", compHash: "fixture",
+            reasoningLevels: [{ effort: "medium", description: "Fixture" }], inputModalities: ["text"] }],
+        }));
+        const port = await openPort();
+        const router = run("router.mjs", {
+          CODEX_ROUTER_PORT: String(port), CODEX_ROUTER_STATE_DIR: state, MODEL_ROUTER_REGISTRY: registry,
+          CODEX_ROUTER_GATEWAY_HEALTH_URL: `http://127.0.0.1:${healthy.port}/health`,
+          [variable]: String(reachable ? healthy.port : await openPort()),
+        });
+        try {
+          await waitFor(`${routerBase(port)}/models`, router);
+          const response = await fetch(`${routerBase(port)}/health`);
+          const payload = await response.json();
+          assert.equal(response.status, reachable ? 200 : 503, JSON.stringify(payload));
+          assert.equal(payload[field].reachable, reachable);
+          assert.deepEqual(payload.degraded, reachable ? [] : [field]);
+        } finally {
+          await stopChild(router);
+          rmSync(state, { recursive: true, force: true });
+        }
+      }
+    }
+  } finally { await closeServer(healthy.server); }
 });
 
 test("router requires the configured path capability before any model route", async () => {
@@ -404,19 +651,19 @@ test("router requires the configured path capability before any model route", as
     assert.doesNotMatch(router.testErrors(), new RegExp(errorSentinel));
 
     const publicHealth = await fetch(`http://127.0.0.1:${routerPort}/health`);
-    assert.equal(publicHealth.status, 200);
+    assert.equal(publicHealth.status, 200, await publicHealth.clone().text());
     const publicPayload = await publicHealth.json();
     assert.deepEqual(
       Object.keys(publicPayload).sort(),
-      ["activity", "degraded", "ok", "service", "version"],
+      ["activity", "compatibilityLayer", "degraded", "ok", "service", "version"],
     );
     // `degraded` names which local service is unreachable so doctor can say the
     // gateway died rather than "the router is not ready". It is a closed set of
-    // three fixed local service names -- never a URL, a credential, or the
+    // fixed local service names -- never a URL, a credential, or the
     // per-service payloads the protected leaf carries.
     assert.ok(
       publicPayload.degraded.every((name) =>
-        ["oauth", "api", "grokOauth", "gateway"].includes(name)),
+        ["oauth", "api", "grokOauth", "gateway", "antigravityOauth", "devinCli"].includes(name)),
       JSON.stringify(publicPayload.degraded),
     );
     assert.equal(publicPayload.activity.state, "error");
@@ -1000,7 +1247,8 @@ test("native tool-result aging is opt-in and rewrites only consumed old results"
         Authorization: "Bearer CODEX_CALLER_SECRET",
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({ model: "gpt-5.6-sol", input }),
+      body: JSON.stringify({ model: "gpt-5.6-sol",
+        tools: [{ type: "function", name: "shell", parameters: { type: "object", properties: {} } }], input }),
     });
   const send = async (routerPort) => sendInput(routerPort, agableInput);
 
@@ -1019,8 +1267,8 @@ test("native tool-result aging is opt-in and rewrites only consumed old results"
     await stopChild(defaultRouter);
   }
 
-  // Opted in: the blob becomes a receipt, the newest results stay intact,
-  // and the usage event records the savings.
+  // Opted in: preserve the full blob until the client proves readback. Only
+  // then may a receipt replace it and a usage event record savings.
   const stateDir = mkdtempSync(path.join(os.tmpdir(), "native-aging-state-"));
   writeFileSync(
     path.join(stateDir, "tool-result-aging.json"),
@@ -1037,15 +1285,20 @@ test("native tool-result aging is opt-in and rewrites only consumed old results"
   try {
     await waitFor(`${routerBase(agingPort)}/models`, agingRouter);
     assert.equal((await send(agingPort)).status, 200);
+    const pending = nativeRequests.at(-1).body.input[1].output;
+    assert.ok(pending.startsWith(bigOutput), "unverified readback must preserve the full result");
+    assert.match(pending, /Router archive readback pending/u);
+    const proof = readbackHistory(stateDir, "call-old", "shell");
+    assert.equal((await sendInput(agingPort, [...agableInput, ...proof])).status, 200);
     const forwarded = nativeRequests.at(-1).body.input;
     assert.match(forwarded[1].output, /^\[Older tool result compacted by Codex Router/);
     assert.match(forwarded[1].output, /sha256:[0-9a-f]{64}/);
-    assert.equal(forwarded.at(-1).output, "small result 4");
+    assert.equal(forwarded.find(item => item.call_id === "call-4").output, "small result 4");
 
     // Remote compaction V2 arrives on the ordinary Responses endpoint. Even
     // when the operator opted native turns into aging, the summary must read
     // the original tool output rather than the router's compact receipt.
-    const compactInput = [...agableInput, { type: "compaction_trigger" }];
+    const compactInput = [...agableInput, ...proof, { type: "compaction_trigger" }];
     assert.equal((await sendInput(agingPort, compactInput)).status, 200);
     const compactForwarded = nativeRequests.at(-1).body.input;
     assert.equal(compactForwarded[1].output, bigOutput);
@@ -1131,6 +1384,7 @@ test("router preserves native auth and isolates every external route", async () 
             workspace: "caller-owned",
             "x-codex-turn-metadata": "native-canonical-turn-metadata",
           },
+          access_programs: { cyber: "standard" },
         }),
       ),
     );
@@ -1163,6 +1417,7 @@ test("router preserves native auth and isolates every external route", async () 
             "x-codex-turn-metadata": "routed-canonical-turn-metadata",
             "x-codex-turn-state": "routed-turn-state",
           },
+          access_programs: { cyber: "standard" },
         }),
       });
       assert.equal(response.status, 200);
@@ -1183,10 +1438,14 @@ test("router preserves native auth and isolates every external route", async () 
     assert.equal(nativeRequests[0].body.previous_response_id, undefined);
     assert.equal(nativeRequests[0].body.prompt_cache_retention, undefined);
     assert.deepEqual(nativeRequests[0].body.prompt_cache_options, { ttl: "30m" });
-    // Native OpenAI traffic owns client_metadata; only routed traffic drops it.
+    // Native OpenAI traffic owns client_metadata and access_programs; only
+    // routed traffic drops them.
     assert.deepEqual(nativeRequests[0].body.client_metadata, {
       workspace: "caller-owned",
       "x-codex-turn-metadata": "native-canonical-turn-metadata",
+    });
+    assert.deepEqual(nativeRequests[0].body.access_programs, {
+      cyber: "standard",
     });
     for (const request of routedRequests) {
       assert.equal(request.headers.authorization, `Bearer ${INTERNAL_KEY}`);
@@ -1197,6 +1456,7 @@ test("router preserves native auth and isolates every external route", async () 
       assert.equal(request.headers["x-openai-internal-codex-responses-lite"], undefined);
       assert.equal(request.headers["x-private-header"], undefined);
       assert.equal(request.body.client_metadata, undefined);
+      assert.equal(request.body.access_programs, undefined);
     }
   } finally {
     await stopChild(router);
@@ -1319,11 +1579,92 @@ test("substituted native compaction omits the ordinary Responses store policy", 
   }
 });
 
+test("native passthrough clamps a stale effort after a model switch", async () => {
+  const nativeRequests = [];
+  const native = await mockServer(async (request, response) => {
+    nativeRequests.push(await bodyJson(request));
+    json(response, 200, { id: "native-ok", output: [] });
+  });
+  const testRoot = mkdtempSync(path.join(os.tmpdir(), "native-effort-switch-"));
+  const stateDir = path.join(testRoot, "state");
+  const codexHome = path.join(testRoot, "codex");
+  mkdirSync(stateDir, { recursive: true });
+  mkdirSync(codexHome, { recursive: true });
+  writeFileSync(
+    path.join(stateDir, "native-models.json"),
+    JSON.stringify({
+      models: [{
+        slug: "gpt-6-astra",
+        supported_reasoning_levels: ["low", "medium", "high", "xhigh", "max"].map(
+          (effort) => ({ effort, description: effort }),
+        ),
+      }],
+    }),
+  );
+  const authPath = path.join(testRoot, "auth.json");
+  writeFileSync(
+    authPath,
+    JSON.stringify({
+      auth_mode: "chatgpt",
+      tokens: {
+        access_token: "test-native-session-token",
+        account_id: "test-native-account",
+      },
+    }),
+    { mode: 0o600 },
+  );
+  const routerPort = await openPort();
+  const router = run("router.mjs", {
+    CODEX_ROUTER_PORT: String(routerPort),
+    CODEX_NATIVE_BASE_URL: `http://127.0.0.1:${native.port}/backend-api/codex`,
+    CODEX_ROUTER_NATIVE_SESSION_FALLBACK: "1",
+    MODEL_ROUTER_CODEX_AUTH: authPath,
+    MODEL_ROUTER_STATE_DIR: stateDir,
+    CODEX_HOME: codexHome,
+    CODEX_ROUTER_QUIET: "1",
+  });
+  const headers = {
+    Authorization: `Bearer ${CALLER_KEY}`,
+    "Content-Type": "application/json",
+  };
+
+  try {
+    await waitFor(`${routerBase(routerPort)}/models`, router);
+    for (const effort of ["minimal", "high", "future"]) {
+      const response = await fetch(`${routerBase(routerPort)}/responses`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          model: "gpt-6-astra",
+          input: "hello",
+          reasoning: { effort, summary: "auto" },
+        }),
+      });
+      assert.equal(response.status, 200, await response.text());
+    }
+
+    assert.equal(nativeRequests[0].reasoning.effort, "low");
+    assert.equal(nativeRequests[0].reasoning.summary, "auto");
+    assert.equal(nativeRequests[1].reasoning.effort, "high");
+    assert.equal(nativeRequests[2].reasoning.effort, "future");
+    assert.match(
+      router.testErrors(),
+      /normalized stale native reasoning effort model=gpt-6-astra .*from=minimal to=low/,
+    );
+  } finally {
+    await stopChild(router);
+    await closeServer(native.server);
+    rmSync(testRoot, { recursive: true, force: true });
+  }
+});
+
 test("router permits a compressed context larger than the encoded request limit", async () => {
   let receivedInputLength = 0;
   const native = await mockServer(async (request, response) => {
     const payload = await bodyJson(request);
-    receivedInputLength = payload.input.length;
+    // A substituted caller's string input reaches the backend as the one user
+    // message it stands for (#862); the text itself is what must survive.
+    receivedInputLength = payload.input[0].content[0].text.length;
     json(response, 200, { id: "large-context-ok", output: [] });
   });
   const routerPort = await openPort();
@@ -1362,6 +1703,61 @@ test("router permits a compressed context larger than the encoded request limit"
   }
 });
 
+test("Responses ingress preserves explicit wire and staged decoded limits", async () => {
+  const seen = [];
+  const native = await mockServer(async (request, response) => {
+    seen.push(await bodyJson(request));
+    json(response, 200, { id: "within-limits", output: [] });
+  });
+  const routerPort = await openPort();
+  const router = run("router.mjs", {
+    CODEX_ROUTER_PORT: String(routerPort),
+    CODEX_NATIVE_BASE_URL: `http://127.0.0.1:${native.port}`,
+    MODEL_ROUTER_MAX_BODY_BYTES: "256",
+    MODEL_ROUTER_MAX_DECODED_BODY_BYTES: "4096",
+    CODEX_ROUTER_QUIET: "1",
+  });
+  function sendChunked(body, encoding) {
+    return new Promise((resolve, reject) => {
+      const request = http.request(`${routerBase(routerPort)}/responses`, {
+        method: "POST", headers: { "Content-Type": "application/json", ...(encoding ? { "Content-Encoding": encoding } : {}) },
+      }, (response) => {
+        response.resume();
+        response.on("end", () => resolve(response.statusCode));
+      });
+      request.on("error", reject);
+      for (let offset = 0; offset < body.length; offset += 32) request.write(body.subarray(offset, offset + 32));
+      request.end();
+    });
+  }
+  try {
+    await waitFor(`${routerBase(routerPort)}/models`, router);
+    const uncompressed = Buffer.from(JSON.stringify({ model: "native-limit-test", input: "x".repeat(300) }));
+    assert.equal(await sendChunked(uncompressed), 413);
+    const incompressible = gzipSync(Buffer.from(JSON.stringify({
+      model: "native-limit-test", input: Array.from({ length: 120 }, (_, index) => `${index}: abc`).join("|"),
+    })));
+    assert.ok(incompressible.length > 256);
+    assert.equal(await sendChunked(incompressible, "gzip"), 413);
+    const accepted = gzipSync(Buffer.from(JSON.stringify({ model: "native-limit-test", input: "x".repeat(1_000) })));
+    assert.ok(accepted.length < 256);
+    assert.equal(await sendChunked(accepted, "gzip"), 200);
+    assert.equal(seen.length, 1);
+    const small = gzipSync(Buffer.from('{"model":"native-limit-test","input":"small"}'));
+    const header = Buffer.from(small.subarray(0, 10));
+    header[3] |= 0x10;
+    const intermediate = Buffer.concat([header, Buffer.alloc(65_536, 65), Buffer.from([0]), small.subarray(10)]);
+    const bomb = gzipSync(intermediate);
+    assert.ok(bomb.length < 256);
+    assert.equal(await sendChunked(bomb, "gzip, gzip"), 413);
+    assert.equal(seen.length, 1, "every rejection must happen before an upstream request");
+    assert.equal((await fetch(`${routerBase(routerPort)}/models`)).status, 200);
+  } finally {
+    await stopChild(router);
+    await closeServer(native.server);
+  }
+});
+
 test("router hands the native backend a compressed body instead of inflated JSON", async () => {
   const seen = [];
   const native = await mockServer(async (request, response) => {
@@ -1369,7 +1765,16 @@ test("router hands the native backend a compressed body instead of inflated JSON
     for await (const chunk of request) chunks.push(chunk);
     const raw = Buffer.concat(chunks);
     const encoding = request.headers["content-encoding"];
-    const decoded = encoding === "zstd" ? zstdDecompressSync(raw) : raw;
+    let decoded;
+    try {
+      decoded = encoding === "zstd" ? zstdDecompressSync(raw, {
+        params: { [zlibConstants.ZSTD_d_windowLogMax]: 19 },
+      }) : raw;
+    } catch (error) {
+      seen.push({ encoding, decodeError: error.code });
+      json(response, 400, { detail: "Bad Request" });
+      return;
+    }
     seen.push({ encoding, wireBytes: raw.length, payload: JSON.parse(decoded.toString("utf8")) });
     json(response, 200, { id: "ok", output: [] });
   });
@@ -1386,13 +1791,19 @@ test("router hands the native backend a compressed body instead of inflated JSON
     // A real turn: far past the threshold, and compressible the way a
     // conversation is rather than the way a run of one character is.
     const text = Array.from(
-      { length: 4_000 },
+      { length: 40_000 },
       (_, index) => `line ${index}: the quick brown fox jumps over the lazy dog`,
     ).join("\n");
     const big = JSON.stringify({
       model: "gpt-5.6-sol",
       input: [{ type: "message", role: "user", content: [{ type: "input_text", text }] }],
     });
+    // Negative control: the original encoder's frame exceeds this decoder's
+    // 512 KiB window, even though an unconstrained local round trip succeeds.
+    const oldFrame = zstdCompressSync(Buffer.from(big));
+    assert.throws(() => zstdDecompressSync(oldFrame, {
+      params: { [zlibConstants.ZSTD_d_windowLogMax]: 19 },
+    }), /Frame requires too much memory/);
 
     const response = await fetch(`${routerBase(routerPort)}/responses`, {
       method: "POST",
@@ -1436,7 +1847,11 @@ test("a small native turn is sent unencoded, exactly as it always was", async ()
     });
     assert.equal(response.status, 200, await response.text());
     assert.equal(seen[0].encoding, undefined);
-    assert.equal(seen[0].body.input, "hello");
+    // Unencoded, with the substituted caller's string shorthand in the list
+    // form the backend requires (#862).
+    assert.deepEqual(seen[0].body.input, [
+      { type: "message", role: "user", content: [{ type: "input_text", text: "hello" }] },
+    ]);
   } finally {
     await stopChild(router);
     await closeServer(native.server);
@@ -1473,6 +1888,7 @@ test("router relays encrypted Codex subagent payloads before external routing", 
         item_id: "fc_relay",
         arguments: relayArguments,
       },
+      { type: "response.completed", response: { status: "completed", output: [] } },
     ];
     const event = `${relayEvents
       .map((entry) => `event: ${entry.type}\ndata: ${JSON.stringify(entry)}\n\n`)
@@ -1503,6 +1919,8 @@ test("router relays encrypted Codex subagent payloads before external routing", 
         Authorization: "Bearer CHATGPT_SESSION_TOKEN",
         "ChatGPT-Account-Id": "account-id",
         "Content-Type": "application/json",
+        "x-openai-internal-codex-responses-lite": "true",
+        "x-codex-turn-state": "parent-turn-affinity",
       },
       body: JSON.stringify({
         model: "kimi-oauth/k3",
@@ -1526,9 +1944,11 @@ test("router relays encrypted Codex subagent payloads before external routing", 
 
     assert.equal(response.status, 200, await response.text());
     assert.equal(nativeRequests.length, 1);
+    assert.equal(nativeRequests[0].headers["x-openai-internal-codex-responses-lite"], undefined);
+    assert.equal(nativeRequests[0].headers["x-codex-turn-state"], undefined);
     assert.equal(nativeRequests[0].headers.authorization, "Bearer CHATGPT_SESSION_TOKEN");
     assert.equal(nativeRequests[0].headers["chatgpt-account-id"], "account-id");
-    assert.equal(nativeRequests[0].body.model, "gpt-6-sol");
+    assert.equal(nativeRequests[0].body.model, "gpt-5.6-sol");
     assert.equal(nativeRequests[0].body.stream, true);
     assert.equal(nativeRequests[0].body.tool_choice.name, "relay_external_agent_payload");
     assert.equal(gatewayRequests.length, 1);
@@ -1679,12 +2099,20 @@ test("router preserves relay 401 so Codex can refresh authentication", async () 
   }
 });
 
-test("router preserves relay 429 and suppresses repeated native attempts per account", async () => {
+for (const sseError of [false, true]) {
+test(`router preserves relay 429 and suppresses repeated native attempts per account (${sseError ? "SSE" : "HTTP"})`, async () => {
   let nativeRequests = 0;
   const native = await mockServer(async (request, response) => {
     nativeRequests += 1;
     await bodyJson(request);
-    json(response, 429, { error: { message: "native relay quota exhausted" } });
+    if (sseError) {
+      response.writeHead(200, { "Content-Type": "text/event-stream" });
+      response.end(`data: ${JSON.stringify({ type: "error", error: {
+        code: "rate_limit_exceeded", message: "native relay quota exhausted",
+      } })}\n\n`);
+    } else {
+      json(response, 429, { error: { message: "native relay quota exhausted" } });
+    }
   });
   let gatewayRequests = 0;
   const gateway = await mockServer(async (_request, response) => {
@@ -1751,6 +2179,7 @@ test("router preserves relay 429 and suppresses repeated native attempts per acc
     await Promise.all([closeServer(native.server), closeServer(gateway.server)]);
   }
 });
+}
 
 test("router sends standalone image requests only to the native OpenAI backend", async () => {
   const nativeRequests = [];
@@ -2311,8 +2740,8 @@ test("router synthesizes routed compaction and safely replays it to native model
     assert.equal(gatewayRequests[0].body.input[1].type, "custom_tool_call");
     assert.equal(gatewayRequests[0].body.input[1].name, "apply_patch");
     assert.equal(gatewayRequests[0].body.input[2].type, "custom_tool_call_output");
-    assert.match(gatewayRequests[0].body.input.at(-2).content[0].text, /ROUTER SOURCE CATALOG/);
-    assert.match(gatewayRequests[0].body.input.at(-1).content[0].text, /Return exactly one JSON object/);
+    assert.match(gatewayRequests[0].body.input.at(-1).content[0].text, /ROUTER SOURCE CATALOG/);
+    assert.match(gatewayRequests[0].body.instructions, /Return exactly one JSON object/);
 
     const v2 = await routed([...input, { type: "compaction_trigger" }], { stream: false });
     assert.equal(v2.status, 200);
@@ -2582,6 +3011,149 @@ test("router synthesizes routed compaction and safely replays it to native model
   } finally {
     await stopChild(router);
     await Promise.all([closeServer(native.server), closeServer(gateway.server)]);
+  }
+});
+
+test("routed compaction requires a successful terminal before replacing history", async () => {
+  let source;
+  let submissions = 0;
+  let quotaRefusal;
+  let jsonReply = false;
+  let jsonStatus;
+  const gateway = await mockServer(async (request, response) => {
+    const body = await bodyJson(request);
+    submissions += 1;
+    if (quotaRefusal) {
+      if (body.model === "deepseek-v4-pro") {
+        if (quotaRefusal === "sse") {
+          response.writeHead(429, { "Content-Type": "text/event-stream" });
+          response.end('data: {"type":"error","message":"Usage limit reached"}\n\n');
+        } else {
+          json(response, 429, { error: { message: "Usage limit reached" } });
+        }
+      } else {
+        json(response, 200, { output_text: "A complete fallback summary." });
+      }
+      return;
+    }
+    if (jsonReply) {
+      json(response, 200, {
+        output_text: "PARTIAL_COMPACTION_JSON",
+        usage: { input_tokens: 37, output_tokens: 3 },
+        ...(jsonStatus === undefined ? {} : { status: jsonStatus }),
+      });
+      return;
+    }
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.end(source);
+  });
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), "compaction-terminal-evidence-"));
+  writeFileSync(path.join(stateDir, "deepseek-api-key.secret"), "TEST_DEEPSEEK_KEY\n");
+  writeFileSync(path.join(stateDir, "xai-api-key.secret"), "TEST_XAI_KEY\n");
+  writeFileSync(path.join(stateDir, "enabled-providers.json"), JSON.stringify({ version: 1, providers: ["deepseek", "grok-api"] }));
+  writeFileSync(path.join(stateDir, "failover.json"), JSON.stringify({ version: 1, enabled: true, chain: ["grok-api/grok-4.5"] }));
+  const routerPort = await openPort();
+  const router = run("router.mjs", {
+    CODEX_ROUTER_PORT: String(routerPort),
+    CODEX_ROUTER_GATEWAY_BASE_URL: `http://127.0.0.1:${gateway.port}/v1`,
+    MODEL_ROUTER_STATE_DIR: stateDir,
+    DEEPSEEK_API_KEY: "TEST_DEEPSEEK_KEY", XAI_API_KEY: "TEST_XAI_KEY",
+    CODEX_ROUTER_NO_DISCOVERY: "0",
+    CODEX_ROUTER_QUIET: "1",
+  });
+  const terminal = (status) => ({ type: "response.completed", response: {
+    id: "resp_summary", status,
+    usage: { input_tokens: 37, output_tokens: 3 },
+    output: [{ type: "message", content: [{ type: "output_text", text: "A complete summary." }] }],
+  } });
+  const delta = { type: "response.output_text.delta", delta: "A partial summary" };
+  try {
+    await waitFor(`${routerBase(routerPort)}/models`, router);
+    for (const [events, expected] of [
+      [[delta], 502],
+      [[delta, terminal("incomplete")], 502],
+      [[delta, terminal("failed")], 502],
+      [[delta, terminal("in_progress")], 502],
+      [[delta, terminal("unknown")], 502],
+      [[delta, { type: "response.completed", response: [] }], 502],
+      [[delta, { type: "response.cancelled" }], 502],
+      [[delta, { type: "response.incomplete", response: { status: "incomplete", usage: { input_tokens: 37, output_tokens: 3 } } }], 502],
+      [[delta, { type: "response.usage", usage: { input_tokens: 37, output_tokens: 3 } }], 502],
+      [[delta, { type: "error", error: { message: "synthetic failure" } }], 502],
+      [[delta, { type: "response.failed" }, terminal("completed")], 502],
+      [[delta, terminal("completed")], 200],
+      [[terminal(undefined)], 200],
+      [[{ ...terminal("completed"), type: "response.done" }], 200],
+      [[delta, { type: "provider_transport_error" }], 502],
+      [[delta, { type: "context_length_exceeded: maximum context length is 1000000 tokens" }], 502],
+    ]) {
+      source = events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("");
+      for (const v1 of [false, true]) {
+        const before = submissions;
+        const response = await fetch(`${routerBase(routerPort)}/responses${v1 ? "/compact" : ""}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ model: "deepseek/deepseek-v4-pro", stream: false, input: [
+            { type: "message", role: "user", content: [{ type: "input_text", text: "Preserve the actual task." }] },
+            ...(!v1 ? [{ type: "compaction_trigger" }] : []),
+          ] }),
+        });
+        const text = await response.text();
+        assert.equal(response.status, expected, text);
+        assert.equal(submissions - before, 1, "partial generation diagnostics cannot authorize replay");
+        if (expected !== 200) {
+          assert.doesNotMatch(text, /kcr2:|BEGIN_CODEX_ROUTER_CHECKPOINT/);
+          if (events.some((event) => event.response?.usage || event.usage)) {
+            const metered = await waitForUsageEvents(stateDir, submissions, router);
+            assert.equal(metered.at(-1).inputTokens, 37);
+            assert.equal(metered.at(-1).outputTokens, 3);
+            assert.equal(metered.at(-1).generationOutcome, "failed");
+          }
+        }
+      }
+    }
+    jsonReply = true;
+    for (jsonStatus of ["incomplete", "failed", "in_progress", "cancelled", "unknown", "completed", undefined]) {
+      for (const v1 of [false, true]) {
+        const before = submissions;
+        const response = await fetch(`${routerBase(routerPort)}/responses${v1 ? "/compact" : ""}`, {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ model: "deepseek/deepseek-v4-pro", input: [
+            { type: "message", role: "user", content: [{ type: "input_text", text: "Preserve the actual task." }] },
+            ...(!v1 ? [{ type: "compaction_trigger" }] : []),
+          ] }),
+        });
+        const text = await response.text();
+        const valid = jsonStatus === undefined || jsonStatus === "completed";
+        assert.equal(response.status, valid ? 200 : 502, `JSON ${jsonStatus}: ${text}`);
+        assert.equal(submissions - before, 1, "an explicit incomplete status cannot authorize replay");
+        if (!valid) {
+          assert.doesNotMatch(text, /kcr2:|BEGIN_CODEX_ROUTER_CHECKPOINT|PARTIAL_COMPACTION_JSON/);
+          const events = await waitForUsageEvents(stateDir, submissions, router);
+          assert.equal(events.at(-1).inputTokens, 37);
+          assert.equal(events.at(-1).outputTokens, 3);
+          assert.equal(events.at(-1).generationOutcome, "failed");
+        }
+      }
+    }
+    jsonReply = false;
+    // Explicit HTTP refusals keep their original status and intentional fallback,
+    // regardless of whether the refusal body is JSON or SSE.
+    for (quotaRefusal of ["sse", "json"]) {
+      const before = submissions;
+      const fallback = await fetch(`${routerBase(routerPort)}/responses/compact`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "deepseek/deepseek-v4-pro", input: [
+          { type: "message", role: "user", content: [{ type: "input_text", text: "Preserve the actual task." }] },
+        ] }),
+      });
+      assert.equal(fallback.status, 200, await fallback.text());
+      assert.equal(submissions - before, 2, `HTTP 429 ${quotaRefusal}: alternative is genuinely available`);
+    }
+  } finally {
+    await stopChild(router);
+    await closeServer(gateway.server);
+    rmSync(stateDir, { recursive: true, force: true });
   }
 });
 
@@ -3366,6 +3938,98 @@ test("router inlines an external parent's plaintext task before replaying to nat
   }
 });
 
+for (const { name, output } of [
+  {
+    name: "native completed agent history does not fabricate an interrupt call",
+    output: [],
+  },
+  {
+    name: "native router preserves explicit calls with deferred agents namespace history",
+    output: [
+      {
+        type: "function_call", id: "fc_explicit", call_id: "call_explicit",
+        name: "interrupt_agent", namespace: "agents", status: "completed",
+        arguments: '{ "target" : "/root/native_regression_probe" }',
+      },
+      {
+        type: "function_call", id: "fc_other", call_id: "call_other",
+        name: "interrupt_agent", namespace: "other", status: "completed",
+        arguments: '{ "target" : "/root/unrelated" }',
+      },
+      {
+        type: "function_call", id: "fc_plain", call_id: "call_plain",
+        name: "interrupt_agent", status: "completed",
+        arguments: '{ "target" : "/root/plain" }',
+      },
+    ],
+  },
+]) {
+  test(name, async () => {
+    const nativeResponse = { id: "resp_native_close", status: "completed", output };
+    const nativeRequests = [];
+    const native = await mockServer(async (request, response) => {
+      nativeRequests.push(await bodyJson(request));
+      json(response, 200, nativeResponse);
+    });
+    const routerPort = await openPort();
+    const router = run("router.mjs", {
+      CODEX_ROUTER_PORT: String(routerPort),
+      CODEX_NATIVE_BASE_URL: `http://127.0.0.1:${native.port}/backend-api/codex`,
+      CODEX_ROUTER_QUIET: "1",
+    });
+    const headers = {
+      Authorization: "Bearer native-session-token",
+      "chatgpt-account-id": "native-test-account",
+      "Content-Type": "application/json",
+    };
+    // These deferred tools are absent from this turn's definitions. Their
+    // history identifies a namespace; it does not authorize a new invocation.
+    const input = [
+      {
+        type: "function_call", name: "spawn_agent", namespace: "agents",
+        call_id: "call_spawn", arguments: "{}",
+      },
+      {
+        type: "function_call", name: "wait_agent", namespace: "agents",
+        call_id: "call_wait", arguments: "{}",
+      },
+      {
+        type: "agent_message",
+        author: "/root/native_regression_probe",
+        recipient: "/root",
+        content: [{
+          type: "input_text",
+          text:
+            "Message Type: FINAL_ANSWER\n" +
+            "Task name: /root\n" +
+            "Sender: /root/native_regression_probe\n" +
+            "Payload:\nfinished",
+        }],
+      },
+    ];
+
+    try {
+      await waitFor(`${routerBase(routerPort)}/models`, router);
+      const replay = await fetch(`${routerBase(routerPort)}/responses`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ model: "gpt-5.6-sol", stream: false, tools: [], input }),
+      });
+      const replayBody = await replay.text();
+      assert.equal(replay.status, 200, replayBody);
+      // Empty completion stays empty. Explicit native calls retain their
+      // namespace (including its absence), identity and raw argument string.
+      assert.deepEqual(JSON.parse(replayBody), nativeResponse);
+      assert.equal(nativeRequests.length, 1);
+      assert.deepEqual(nativeRequests[0].tools, []);
+      assert.deepEqual(nativeRequests[0].input, input);
+    } finally {
+      await stopChild(router);
+      await closeServer(native.server);
+    }
+  });
+}
+
 // A routed subagent cannot mint an OpenAI Fernet token, so Codex stores its
 // readable handoff under `agent_message.content[].encrypted_content` regardless
 // of how the surrounding envelope is rendered. The envelope-matching path only
@@ -3663,6 +4327,60 @@ test("API forwarder validates Copilot auth, sets identity headers, and retries r
     assert.equal(upstreamRequests[1].headers["chatgpt-account-id"], undefined);
     assert.equal(upstreamRequests[1].body.model, "gpt-test");
     assert.equal(upstreamRequests[1].body.service_tier, undefined);
+  } finally {
+    await stopChild(forwarder);
+    await closeServer(upstream.server);
+    rmSync(curated.dir, { recursive: true, force: true });
+  }
+});
+
+test("API forwarder pins Copilot's per-event Responses ids to the created response (#814)", async () => {
+  const upstream = await mockServer(async (request, response) => {
+    if (request.url === "/user") {
+      json(response, 200, { endpoints: {} });
+      return;
+    }
+    await bodyJson(request);
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    const events = [
+      { type: "response.created", response: { id: "resp_a" } },
+      { type: "response.in_progress", response: { id: "resp_b" } },
+      { type: "response.output_text.delta", output_index: 0, delta: "OK" },
+      { type: "response.completed", response: { id: "resp_c", output: [] } },
+    ];
+    response.end(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""));
+  });
+  const curated = curatedCopilotModel();
+  const forwarderPort = await openPort();
+  const forwarder = run("api-forwarder.mjs", {
+    CODEX_ROUTER_API_PORT: String(forwarderPort),
+    MODEL_ROUTER_USER_MODELS: curated.file,
+    GITHUB_COPILOT_BASE_URL: `http://127.0.0.1:${upstream.port}`,
+    GITHUB_COPILOT_USER_URL: `http://127.0.0.1:${upstream.port}/user`,
+    COPILOT_GITHUB_TOKEN: "github_pat_TEST_GITHUB_SOURCE_TOKEN",
+    CODEX_ROUTER_QUIET: "1",
+  });
+
+  try {
+    await waitFor(`http://127.0.0.1:${forwarderPort}/health`, forwarder, {
+      Authorization: `Bearer ${INTERNAL_KEY}`,
+    });
+    const response = await fetch(`http://127.0.0.1:${forwarderPort}/v1/responses`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${INTERNAL_KEY}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ model: `responses/${curated.gatewayModel}`, input: "Reply with exactly OK.", stream: true }),
+    });
+    assert.equal(response.status, 200, forwarder.testErrors());
+    const events = (await response.text())
+      .split("\n\n")
+      .filter((frame) => frame.includes("data: "))
+      .map((frame) => JSON.parse(frame.slice(frame.indexOf("data: ") + 6)));
+    assert.deepEqual(
+      events.map((event) => event.type),
+      ["response.created", "response.in_progress", "response.output_text.delta", "response.completed"],
+    );
+    assert.equal(events[1].response.id, "resp_a");
+    assert.equal(events[3].response.id, "resp_a");
   } finally {
     await stopChild(forwarder);
     await closeServer(upstream.server);
@@ -4373,7 +5091,7 @@ test("API forwarder downgrades forced tool choices for DeepSeek thinking models"
   }
 });
 
-test("API forwarder coalesces consecutive assistant messages so tool results follow tool calls", async () => {
+test("API forwarder folds assistant tool history without discarding reasoning or vendor metadata", async () => {
   const upstreamRequests = [];
   const upstream = await mockServer(async (request, response) => {
     upstreamRequests.push({ headers: request.headers, body: await bodyJson(request) });
@@ -4413,21 +5131,40 @@ test("API forwarder coalesces consecutive assistant messages so tool results fol
           model: "deepseek-v4-pro",
           messages: [
             { role: "user", content: "run it" },
-            { role: "assistant", tool_calls: [toolCall] },
-            { role: "assistant", content: "Running the command now." },
+            { role: "assistant", reasoning_content: "first thought", tool_calls: [toolCall] },
+            { role: "assistant", content: "Running the command now.", reasoning_content: "second thought", vendor_state: { signature: "synthetic-signature" } },
             { role: "tool", tool_call_id: "call_A", content: "done" },
           ],
         }),
       },
     );
-    assert.equal(response.status, 200);
+    assert.equal(response.status, 200, await response.text());
     const messages = upstreamRequests[0].body.messages;
     assert.equal(messages.length, 3);
     assert.equal(messages[1].role, "assistant");
     assert.equal(messages[1].content, "Running the command now.");
     assert.deepEqual(messages[1].tool_calls, [toolCall]);
+    assert.equal(messages[1].reasoning_content, "first thought\nsecond thought");
+    assert.deepEqual(messages[1].vendor_state, { signature: "synthetic-signature" });
     assert.equal(messages[2].role, "tool");
     assert.equal(messages[2].tool_call_id, "call_A");
+
+    // Different opaque signatures cannot be represented on one assistant
+    // message. Preserve that history and its real result instead of inventing
+    // a merged signature or a replacement tool result.
+    const conflicting = [
+      { role: "user", content: "run it" },
+      { role: "assistant", tool_calls: [toolCall], reasoning_content: "first thought", vendor_state: { signature: "first" } },
+      { role: "assistant", content: "Running the command now.", vendor_state: { signature: "second" } },
+      { role: "tool", tool_call_id: "call_A", content: "actual result" },
+    ];
+    const ambiguous = await fetch(`http://127.0.0.1:${forwarderPort}/v1/chat/completions`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${INTERNAL_KEY}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "deepseek-v4-pro", messages: conflicting }),
+    });
+    assert.equal(ambiguous.status, 200);
+    assert.deepEqual(upstreamRequests.at(-1).body.messages, conflicting);
   } finally {
     await stopChild(forwarder);
     await closeServer(upstream.server);
@@ -6382,6 +7119,80 @@ test("API forwarder routes GLM coding-plan models with thinking enabled", async 
   }
 }));
 
+test("API forwarder gives DeepSeek tool calls without reasoning an empty reasoning_content (#809)", async () => {
+  const upstreamRequests = [];
+  const upstream = await mockServer(async (request, response) => {
+    upstreamRequests.push({ url: request.url, body: await bodyJson(request) });
+    json(response, 200, { choices: [] });
+  });
+  const forwarderPort = await openPort();
+  const forwarder = run("api-forwarder.mjs", {
+    CODEX_ROUTER_API_PORT: String(forwarderPort),
+    OPENCODE_GO_BASE_URL: `http://127.0.0.1:${upstream.port}`,
+    OPENCODE_GO_API_KEY: "TEST_OPENCODE_GO_API_KEY",
+    CODEX_ROUTER_QUIET: "1",
+  });
+  const history = (model) => ({
+    model,
+    messages: [
+      { role: "user", content: "read the probe result" },
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [{
+          id: "call_probe",
+          type: "function",
+          function: { name: "codex_router_probe", arguments: "{\"value\":\"pending\"}" },
+        }],
+      },
+      { role: "tool", tool_call_id: "call_probe", content: "MARKER" },
+      {
+        role: "assistant",
+        content: [{ type: "thinking", text: "kept" }],
+        tool_calls: [{
+          id: "call_two",
+          type: "function",
+          function: { name: "codex_router_probe", arguments: "{}" },
+        }],
+      },
+      { role: "tool", tool_call_id: "call_two", content: "done" },
+    ],
+    tools: [{
+      type: "function",
+      function: { name: "codex_router_probe", parameters: { type: "object", properties: {} } },
+    }],
+  });
+
+  try {
+    await waitFor(`http://127.0.0.1:${forwarderPort}/health`, forwarder, {
+      Authorization: `Bearer ${INTERNAL_KEY}`,
+    });
+    for (const model of ["opencode-go-deepseek-v4-1-flash", "opencode-go-glm-5-3"]) {
+      const response = await fetch(`http://127.0.0.1:${forwarderPort}/v1/chat/completions`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${INTERNAL_KEY}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(history(model)),
+      });
+      assert.equal(response.status, 200, model);
+    }
+    const [deepseek, glm] = upstreamRequests.map((entry) => entry.body.messages);
+    assert.equal(deepseek[1].reasoning_content, "");
+    assert.equal(deepseek[1].content, null);
+    assert.equal(deepseek[1].tool_calls.length, 1);
+    assert.equal(deepseek[3].reasoning_content, "kept");
+    assert.equal(deepseek[0].reasoning_content, undefined);
+    // Only the DeepSeek contract needs the field on every tool call.
+    assert.equal(glm[1].reasoning_content, undefined);
+    assert.equal(glm[3].reasoning_content, "kept");
+  } finally {
+    await stopChild(forwarder);
+    await closeServer(upstream.server);
+  }
+});
+
 test("API forwarder preserves Z.ai cached-token telemetry before the LiteLLM bridge", async () => {
   const upstream = await mockServer(async (request, response) => {
     await bodyJson(request);
@@ -6724,47 +7535,6 @@ test("API forwarder routes opencode Go chat, Messages, and Responses surfaces", 
     );
     assert.equal(upstreamRequests[1].headers.authorization, undefined);
 
-    const unionAlpha = await fetch(
-      `http://127.0.0.1:${forwarderPort}/v1/messages`,
-      {
-        method: "POST",
-        headers: {
-          "x-api-key": INTERNAL_KEY,
-          "anthropic-version": "2023-06-01",
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          model: "opencode-go-messages-union-alpha",
-          max_tokens: 131_072,
-          messages: [{ role: "user", content: "test" }],
-        }),
-      },
-    );
-    assert.equal(unionAlpha.status, 200);
-    assert.equal(upstreamRequests[2].url, "/v1/messages");
-    assert.equal(upstreamRequests[2].body.model, "union-alpha");
-    assert.equal(upstreamRequests[2].body.max_tokens, 32_768);
-
-    const unionAlphaOmitted = await fetch(
-      `http://127.0.0.1:${forwarderPort}/v1/messages`,
-      {
-        method: "POST",
-        headers: {
-          "x-api-key": INTERNAL_KEY,
-          "anthropic-version": "2023-06-01",
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          model: "opencode-go-messages-union-alpha",
-          messages: [{ role: "user", content: "test" }],
-        }),
-      },
-    );
-    assert.equal(unionAlphaOmitted.status, 200);
-    assert.equal(upstreamRequests[3].url, "/v1/messages");
-    assert.equal(upstreamRequests[3].body.model, "union-alpha");
-    assert.equal(upstreamRequests[3].body.max_tokens, 32_768);
-
     const responses = await fetch(
       `http://127.0.0.1:${forwarderPort}/v1/responses`,
       {
@@ -6781,10 +7551,10 @@ test("API forwarder routes opencode Go chat, Messages, and Responses surfaces", 
       },
     );
     assert.equal(responses.status, 200);
-    assert.equal(upstreamRequests[4].url, "/v1/responses");
-    assert.equal(upstreamRequests[4].body.model, "gpt-5.6-luna");
+    assert.equal(upstreamRequests[2].url, "/v1/responses");
+    assert.equal(upstreamRequests[2].body.model, "gpt-5.6-luna");
     assert.equal(
-      upstreamRequests[4].headers.authorization,
+      upstreamRequests[2].headers.authorization,
       "Bearer TEST_OPENCODE_GO_API_KEY",
     );
   } finally {
@@ -7187,6 +7957,7 @@ test("router preserves orphan Codex app outputs as readable history", async () =
     { type: "function_call", call_id: "call-valid", name: "lookup", arguments: "{}" },
     { type: "function_call_output", call_id: "call-valid", output: "kept byte-for-byte" },
   ];
+
   try {
     await waitFor(`${routerBase(routerPort)}/models`, router);
     for (const endpoint of ["/responses", "/responses/compact"]) {
@@ -7230,10 +8001,108 @@ test("router preserves orphan Codex app outputs as readable history", async () =
       /Codex app tool result: codex_app\.send_message_to_thread/u,
     );
     assert.match(JSON.stringify(gatewayRequests[1].input), /child finished/u);
-    const catalog = gatewayRequests[1].input.at(-2).content[0].text;
+    const catalog = gatewayRequests[1].input.at(-1).content[0].text;
     assert.match(catalog, /"kind":"tool_result"/u);
     assert.match(catalog, /"tool":"send_message_to_thread"/u);
     assert.doesNotMatch(catalog, /"kind":"user_message"/u);
+
+    const pageResponse = await fetch(`${routerBase(routerPort)}/responses`, {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer CHATGPT_SESSION_TOKEN",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        model: "kimi-oauth/k3",
+        stream: false,
+        input: [
+          {
+            type: "function_call_output",
+            id: "fco_open_page",
+            name: "codex_apps_open_page",
+            namespace: "agent",
+            output: "open page",
+          },
+          {
+            type: "function_call_output",
+            id: "fco_open_page_part",
+            name: "codex_apps_open_page_part_2_of_3",
+            namespace: "agent",
+            output: "open page part",
+          },
+          {
+            type: "function_call_output",
+            id: "fco_selected_page",
+            name: "codex_apps_selected_page_part_1_of_1",
+            namespace: "agent",
+            output: "selected page",
+          },
+          {
+            type: "function_call_output",
+            id: "fco_selected_page_whole",
+            name: "codex_apps_selected_page",
+            namespace: "agent",
+            output: "selected page whole",
+          },
+          {
+            type: "function_call_output",
+            id: "fco_browser_tabs",
+            name: "browser_tabs",
+            namespace: "agent",
+            output: "one browser tab",
+          },
+          {
+            type: "function_call_output",
+            id: "fco_future_ambient",
+            name: "future_ambient_state",
+            namespace: "agent",
+            output: "future ambient state",
+          },
+          {
+            type: "function_call_output",
+            id: "fco_other_namespace",
+            name: "broken_tool",
+            namespace: "mcp__other",
+            output: "must stay",
+          },
+          {
+            type: "function_call_output",
+            id: "fco_no_namespace",
+            name: "broken_plain_tool",
+            output: "must also stay",
+          },
+          {
+            type: "function_call_output",
+            call_id: "call-agent",
+            name: "codex_apps_open_page",
+            namespace: "agent",
+            output: "paired page result",
+          },
+        ],
+      }),
+    });
+    assert.equal(pageResponse.status, 200, await pageResponse.text());
+    const pageInput = gatewayRequests.at(-1).input;
+    assert.deepEqual(
+      pageInput.slice(0, 6).map((item) => item.content?.[0]?.text),
+      [
+        "[Codex app tool result: agent.codex_apps_open_page]\nopen page",
+        "[Codex app tool result: agent.codex_apps_open_page_part_2_of_3]\nopen page part",
+        "[Codex app tool result: agent.codex_apps_selected_page_part_1_of_1]\nselected page",
+        "[Codex app tool result: agent.codex_apps_selected_page]\nselected page whole",
+        "[Codex app tool result: agent.browser_tabs]\none browser tab",
+        "[Codex app tool result: agent.future_ambient_state]\nfuture ambient state",
+      ],
+    );
+    assert.equal(pageInput[6].type, "function_call_output");
+    assert.equal(pageInput[6].namespace, "mcp__other");
+    assert.equal(pageInput[6].output, "must stay");
+    assert.equal(pageInput[7].type, "function_call_output");
+    assert.equal(pageInput[7].name, "broken_plain_tool");
+    assert.equal(pageInput[7].output, "must also stay");
+    assert.equal(pageInput[8].type, "function_call_output");
+    assert.equal(pageInput[8].call_id, "call-agent");
+    assert.equal(pageInput[8].output, "paired page result");
   } finally {
     await stopChild(router);
     await closeServer(gateway.server);
@@ -7537,6 +8406,15 @@ test("router replays verified search history without exposing a new search tool"
     id: "completed-search-history",
     status: "completed",
     action: { type: "search", query: "router contract" },
+  }, {
+    type: "web_search_call", id: "batched-history", status: "completed",
+    action: { type: "search", queries: ["router defaults", "router overrides"] },
+  }, {
+    type: "web_search_call", id: "opened-history", status: "completed",
+    action: { type: "open_page", url: "https://example.com/router" },
+  }, {
+    type: "web_search_call", id: "find-history", status: "failed",
+    action: { type: "find_in_page", url: "https://example.com/router", pattern: "override" },
   }];
 
   try {
@@ -7554,6 +8432,16 @@ test("router replays verified search history without exposing a new search tool"
       request.model === fixture.historyCompatible.gatewayModel &&
       (!Array.isArray(request.tools) || request.tools.every((tool) => tool.type !== "web_search"))
     )));
+    const markers = gatewayRequests[0].input.filter((item) => item.type === "message" && item.role === "assistant");
+    assert.deepEqual(markers.map((item) => item.content[0].text), [
+      "[completed web search: router contract]",
+      '[completed web search: queries=["router defaults","router overrides"]]',
+      "[completed web page open: https://example.com/router]",
+      '[web page find (failed): url="https://example.com/router", pattern="override"]',
+    ]);
+    // Compaction has its own quoted source catalog, which already preserves
+    // action details. Its original structured history remains unchanged.
+    assert.deepEqual(gatewayRequests[1].input.slice(0, history.length), history);
   } finally {
     await stopChild(router);
     await closeServer(gateway.server);
@@ -7701,6 +8589,7 @@ test("API forwarder strips web_search_options for OpenCode Go chat models", asyn
         body: JSON.stringify({
           model: "opencode-go-glm-5-3",
           web_search_options: { search_context_size: "medium" },
+          access_programs: { cyber: "standard" },
           messages: [{ role: "user", content: "test" }],
         }),
       },
@@ -7708,6 +8597,7 @@ test("API forwarder strips web_search_options for OpenCode Go chat models", asyn
     assert.equal(response.status, 200, forwarder.testErrors());
     assert.equal(upstreamRequests[0].model, "glm-5.3");
     assert.equal(upstreamRequests[0].web_search_options, undefined);
+    assert.equal(upstreamRequests[0].access_programs, undefined);
   } finally {
     await stopChild(forwarder);
     await closeServer(upstream.server);
@@ -7896,12 +8786,14 @@ test("router strips Fireworks web_search_options on routed and compaction reques
         input: "routed test",
         web_search_options: { search_context_size: "medium" },
         client_metadata: { workspace: "caller-owned" },
+        access_programs: { cyber: "standard" },
       }),
     });
     assert.equal(routed.status, 200, router.testErrors());
     assert.equal(gatewayRequests[0].model, curated.gatewayModel);
     assert.equal(gatewayRequests[0].web_search_options, undefined);
     assert.equal(gatewayRequests[0].client_metadata, undefined);
+    assert.equal(gatewayRequests[0].access_programs, undefined);
 
     const compact = await fetch(`${routerBase(routerPort)}/responses/compact`, {
       method: "POST",
@@ -7917,12 +8809,14 @@ test("router strips Fireworks web_search_options on routed and compaction reques
         ],
         web_search_options: { search_context_size: "medium" },
         client_metadata: { workspace: "caller-owned" },
+        access_programs: { cyber: "standard" },
       }),
     });
     assert.equal(compact.status, 200, router.testErrors());
     assert.equal(gatewayRequests[1].model, curated.gatewayModel);
     assert.equal(gatewayRequests[1].web_search_options, undefined);
     assert.equal(gatewayRequests[1].client_metadata, undefined);
+    assert.equal(gatewayRequests[1].access_programs, undefined);
   } finally {
     await stopChild(router);
     await closeServer(gateway.server);
@@ -8029,7 +8923,6 @@ test("router normalizes forced tool choices before LiteLLM for auto-tool-choice 
     for (const [slug, gatewayModel] of [
       ["opencode-go/deepseek-v4.1-flash", "opencode-go-deepseek-v4-1-flash"],
       ["openrouter/deepseek-v4.1-flash", "openrouter-deepseek-v4-1-flash"],
-      ["openrouter/union-alpha", "openrouter-union-alpha"],
       ["ollama-cloud/minimax-m3", "ollama-cloud-minimax-m3"],
       ["commandcode/muse-spark-1.2", "commandcode-muse-spark-1-2"],
       [
@@ -8394,6 +9287,41 @@ test("an exhausted native reviewer moves later approvals to the configured revie
     await closeServer(native.server);
     await closeServer(gateway.server);
     rmSync(testRoot, { recursive: true, force: true });
+  }
+});
+
+test("an oversized native-review error survives a bounded classifier peek", async () => {
+  const diagnostic = JSON.stringify({ error: { message: "synthetic diagnostic ".repeat(64) } });
+  let submissions = 0;
+  const native = await mockServer(async (request, response) => {
+    await bodyJson(request);
+    submissions += 1;
+    response.writeHead(400, { "Content-Type": "application/json", "X-Original-Error": "preserved" });
+    response.end(diagnostic);
+  });
+  const routerPort = await openPort();
+  const router = run("router.mjs", {
+    CODEX_ROUTER_PORT: String(routerPort),
+    CODEX_NATIVE_BASE_URL: `http://127.0.0.1:${native.port}/backend-api/codex`,
+    CODEX_ROUTER_MAX_BUFFERED_RESPONSE_BYTES: "16",
+    CODEX_ROUTER_QUIET: "1",
+  });
+  try {
+    await waitFor(`${routerBase(routerPort)}/models`, router);
+    const response = await fetch(`${routerBase(routerPort)}/responses`, {
+      method: "POST",
+      headers: { Authorization: "Bearer CODEX_CALLER_SECRET", "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "codex-auto-review", input: "review synthetic command" }),
+      signal: AbortSignal.timeout(3_000),
+    });
+    const actual = await response.text();
+    assert.equal(response.status, 400, actual);
+    assert.equal(response.headers.get("x-original-error"), "preserved");
+    assert.equal(actual, diagnostic);
+    assert.equal(submissions, 1);
+  } finally {
+    await stopChild(router);
+    await closeServer(native.server);
   }
 });
 
@@ -8786,6 +9714,7 @@ test("routed compaction resolves subagent handoffs before summarizing", async ()
         item_id: "fc_relay",
         arguments: relayArguments,
       },
+      { type: "response.completed", response: { status: "completed", output: [] } },
     ];
     response.writeHead(200, { "Content-Type": "text/event-stream" });
     response.end(
@@ -9114,10 +10043,6 @@ test("reasoning ciphertext is not billed to the prompt-token estimate", async ()
   const router = run("router.mjs", {
     CODEX_ROUTER_PORT: String(routerPort),
     CODEX_ROUTER_GATEWAY_BASE_URL: `http://127.0.0.1:${gateway.port}/v1`,
-    // This test measures the prompt-token estimate against a full replay, so
-    // it states the conversation window it is exercising instead of inheriting
-    // a default that trims the transcript the estimate is meant to cover.
-    CODEX_ROUTER_CONVERSATION_WINDOW: "0",
     MODEL_ROUTER_STATE_DIR: stateDir,
   });
   const headers = {
@@ -9274,10 +10199,6 @@ test("router ages consumed large tool results but preserves the newest result fr
     CODEX_ROUTER_PORT: String(routerPort),
     CODEX_ROUTER_GATEWAY_BASE_URL: `http://127.0.0.1:${gateway.port}/v1`,
     CODEX_ROUTER_QUIET: "1",
-    // Aging and the conversation window are separate passes, and this test
-    // pins the aging one. The window would drop the aged result it inspects,
-    // so the test states the window it exercises instead of a default.
-    CODEX_ROUTER_CONVERSATION_WINDOW: "0",
     MODEL_ROUTER_STATE_DIR: stateDir,
   });
   const large = `old-head\n${"old-middle\n".repeat(4_000)}old-tail`;
@@ -9298,25 +10219,42 @@ test("router ages consumed large tool results but preserves the newest result fr
 
   try {
     await waitFor(`${routerBase(routerPort)}/models`, router);
+    const tools = [{ type: "function", name: "exec_command", parameters: { type: "object", properties: {} } }];
     const response = await fetch(`${routerBase(routerPort)}/responses`, {
       method: "POST",
       headers: {
         Authorization: "Bearer CODEX_CALLER_SECRET",
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({ model: "deepseek/deepseek-v4-pro", stream: false, input }),
+      body: JSON.stringify({ model: "deepseek/deepseek-v4-pro", stream: false, tools, input }),
     });
     assert.equal(response.status, 200, await response.text());
-    const forwarded = gatewayBodies[0].input;
+    const unverified = gatewayBodies[0].input;
+    assert.ok(unverified[1].output.startsWith(large));
+    assert.match(unverified[1].output, /Router archive readback pending/u);
+    for (let index = 0; index < 4; index += 1) {
+      assert.equal(unverified.find(item => item.call_id === `new-${index}` && item.output).output,
+        `${index}:${"n".repeat(34_000)}`);
+    }
+    const proof = readbackHistory(stateDir, "old");
+    const verifiedInput = [...input, ...proof];
+    const verified = await fetch(`${routerBase(routerPort)}/responses`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "deepseek/deepseek-v4-pro", stream: false, tools, input: verifiedInput }),
+    });
+    assert.equal(verified.status, 200, await verified.text());
+    const forwarded = gatewayBodies[1].input;
     assert.match(forwarded[1].output, /Older tool result compacted by Codex Router/);
     assert.match(forwarded[1].output, /old-head/);
     assert.match(forwarded[1].output, /old-tail/);
-    for (let index = 0; index < 4; index += 1) {
-      const result = forwarded.find((item) => item.call_id === `new-${index}` && item.type === "function_call_output");
-      assert.equal(result.output, `${index}:${"n".repeat(34_000)}`);
+    for (const expected of verifiedInput.filter(item => item.type === "function_call_output").slice(-4)) {
+      const result = forwarded.find(item => item.call_id === expected.call_id && item.type === "function_call_output");
+      assert.equal(result.output, expected.output);
     }
-    const [event] = await waitForUsageEvents(stateDir, 1, router);
-    assert.equal(event.toolResultsAged, 1);
+    const events = await waitForUsageEvents(stateDir, 2, router);
+    assert.equal(events[0].toolResultsAged ?? 0, 0);
+    const event = events[1];
+    assert.equal(event.toolResultsAged, 2, "the probe advanced the frontier past old and new-0");
     assert.ok(event.toolResultBytesSaved > 30_000);
 
     // Settings are read for each routed request, so a UI toggle takes effect
@@ -9332,10 +10270,10 @@ test("router ages consumed large tool results but preserves the newest result fr
         Authorization: "Bearer CODEX_CALLER_SECRET",
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({ model: "deepseek/deepseek-v4-pro", stream: false, input }),
+      body: JSON.stringify({ model: "deepseek/deepseek-v4-pro", stream: false, tools, input }),
     });
     assert.equal(exactResponse.status, 200, await exactResponse.text());
-    assert.equal(gatewayBodies[1].input[1].output, large);
+    assert.equal(gatewayBodies[2].input[1].output, large);
   } finally {
     await stopChild(router);
     await closeServer(gateway.server);
@@ -9343,67 +10281,64 @@ test("router ages consumed large tool results but preserves the newest result fr
   }
 });
 
-// The router cannot send "just the request": routed turns are stateless, so
-// the client replays the whole conversation on every turn. The window is what
-// stops that replay from being billed at full size, so this pins the effect
-// end-to-end rather than only through the helper's own unit tests.
-test("a long routed conversation is replayed as a window instead of in full", async () => {
-  const gatewayBodies = [];
+test("per-model 16KiB policy recognizes Desktop wrapped readback and leaves other routes unchanged", async () => {
+  const bodies = [];
   const gateway = await mockServer(async (request, response) => {
-    gatewayBodies.push(await bodyJson(request));
+    if (request.url === "/health") return json(response, 200, { ok: true });
+    bodies.push(await bodyJson(request));
     json(response, 200, { output: [{ type: "message", role: "assistant", content: "ok" }] });
   });
-  const stateDir = mkdtempSync(path.join(os.tmpdir(), "routing-conversation-window-"));
-  const routerPort = await openPort();
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), "routing-model-history-policy-"));
+  const model = "deepseek/deepseek-v4-pro";
+  writeFileSync(path.join(stateDir, "tool-result-aging.json"), JSON.stringify({
+    version: 1, enabled: true, nativeEnabled: false,
+    modelMinBytes: { [model]: 16384 }, readbackHintModels: [model],
+  }));
+  const port = await openPort();
+  const base = `http://127.0.0.1:${gateway.port}`;
   const router = run("router.mjs", {
-    CODEX_ROUTER_PORT: String(routerPort),
-    CODEX_ROUTER_GATEWAY_BASE_URL: `http://127.0.0.1:${gateway.port}/v1`,
+    CODEX_ROUTER_PORT: String(port), MODEL_ROUTER_STATE_DIR: stateDir,
+    CODEX_ROUTER_GATEWAY_BASE_URL: `${base}/v1`, CODEX_ROUTER_API_BASE_URL: `${base}/v1`,
+    CODEX_ROUTER_OAUTH_HEALTH_URL: `${base}/health`, CODEX_ROUTER_API_HEALTH_URL: `${base}/health`,
+    CODEX_ROUTER_GROK_OAUTH_HEALTH_URL: `${base}/health`, CODEX_ROUTER_GATEWAY_HEALTH_URL: `${base}/health`,
+    MODEL_ROUTER_ANTIGRAVITY_OAUTH_PORT: String(gateway.port), MODEL_ROUTER_DEVIN_CLI_PORT: String(gateway.port),
     CODEX_ROUTER_QUIET: "1",
-    MODEL_ROUTER_STATE_DIR: stateDir,
   });
-  const filler = "z".repeat(6_000);
-  const input = [
-    { type: "message", role: "system", content: "Operator rules." },
-    ...Array.from({ length: 20 }, (_, index) => [
-      { type: "message", role: "user", content: `question ${index}` },
-      { type: "message", role: "assistant", content: `answer ${index} ${filler}` },
-    ]).flat(),
-    { type: "message", role: "user", content: "and now the follow-up?" },
+  const text = "head\n" + "real evidence row\n".repeat(1300) + "tail";
+  const consumed = (id, output, args = "{}") => [
+    { type: "function_call", name: "exec_command", call_id: id, arguments: args },
+    { type: "function_call_output", call_id: id, output },
+    { type: "message", role: "assistant", content: "processed" },
   ];
-  const forwardedIncludes = (forwarded, item) =>
-    forwarded.some((candidate) => JSON.stringify(candidate) === JSON.stringify(item));
-
-  try {
-    await waitFor(`${routerBase(routerPort)}/models`, router);
-    const response = await fetch(`${routerBase(routerPort)}/responses`, {
-      method: "POST",
-      headers: {
-        Authorization: "Bearer CODEX_CALLER_SECRET",
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ model: "deepseek/deepseek-v4-pro", stream: false, input }),
+  const input = [
+    ...consumed("old16", text, '{"cmd":"original-command"}'),
+    ...Array.from({ length: 7 }, (_, i) => consumed(`medium-${i}`, text)).flat(),
+    ...Array.from({ length: 4 }, (_, i) => consumed(`new16-${i}`, "small")).flat(),
+  ];
+  const tools = [{ type: "function", name: "exec_command", parameters: { type: "object", properties: {} } }];
+  const send = async (items, selected = model) => {
+    const response = await fetch(`${routerBase(port)}/responses`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: selected, stream: false, tools, input: items }),
     });
     assert.equal(response.status, 200, await response.text());
-
-    const forwarded = gatewayBodies[0].input;
-    assert.ok(forwarded.length < input.length, "the router replayed the whole conversation");
-    // The rules the operator wrote survive whatever their age.
-    assert.equal(forwardedIncludes(forwarded, input[0]), true, "the instructions were dropped");
-    // The request being answered is still the last thing the model reads, and
-    // the turn it follows is kept with it.
-    assert.deepEqual(forwarded.at(-1), input.at(-1));
-    assert.equal(forwardedIncludes(forwarded, input.at(-2)), true, "the follow-up lost its turn");
-    // The oldest consumed turn is gone.
-    assert.equal(forwardedIncludes(forwarded, input[1]), false);
-    // Nothing was rewritten behind the operator's back: what survives is a
-    // suffix of the original conversation.
-    const tail = forwarded.slice(-4);
-    assert.deepEqual(tail, input.slice(-4));
-
-    const [event] = await waitForUsageEvents(stateDir, 1, router);
-    assert.equal(event.conversationWindowRan, true);
-    assert.ok(event.conversationWindowBytesSaved > 0, "the saving was not recorded");
-    assert.ok(event.conversationWindowItemsDropped > 0);
+    return bodies.at(-1).input;
+  };
+  try {
+    await waitFor(`${routerBase(port)}/models`, router);
+    const pending = await send(input);
+    assert.ok(pending[1].output.startsWith(text));
+    assert.equal(pending.at(-1).role, "developer");
+    assert.match(pending.at(-1).content[0].text, /--limit 1/u);
+    const proof = readbackHistory(stateDir, "old16");
+    proof[1].output = [{ type: "input_text", text: JSON.stringify({ exit_code: 0, output: proof[1].output }) }];
+    const aged = await send([...input, ...proof]);
+    assert.match(aged[1].output, /Older tool result compacted/u);
+    assert.equal(aged[0].arguments, input[0].arguments);
+    assert.equal(aged.filter(item => item.role === "developer").length, 0);
+    const unaffected = await send(input, "deepseek/deepseek-v4-flash");
+    assert.equal(unaffected[1].output, text);
+    assert.equal(unaffected.some(item => item.role === "developer"), false);
   } finally {
     await stopChild(router);
     await closeServer(gateway.server);
@@ -9411,293 +10346,7 @@ test("a long routed conversation is replayed as a window instead of in full", as
   }
 });
 
-test("jev/auto receives the complete canonical replay for its executing model", async () => {
-  const gatewayBodies = [];
-  const gateway = await mockServer(async (request, response) => {
-    gatewayBodies.push(await bodyJson(request));
-    json(response, 200, { output: [{ type: "message", role: "assistant", content: "ok" }] });
-  });
-  const testRoot = mkdtempSync(path.join(os.tmpdir(), "routing-jev-canonical-"));
-  const stateDir = path.join(testRoot, "state");
-  mkdirSync(stateDir, { recursive: true });
-  writeFileSync(
-    path.join(stateDir, "tool-result-aging.json"),
-    `${JSON.stringify({ version: 1, enabled: true, nativeEnabled: false })}\n`,
-    { mode: 0o600 },
-  );
-  const providersFile = path.join(testRoot, "generic-providers.json");
-  writeFileSync(providersFile, `${JSON.stringify({
-    version: 1,
-    providers: [{
-      id: "jev",
-      displayName: "Jev Router",
-      baseUrl: "http://127.0.0.1:4319/v1",
-      adapter: "openai-responses",
-      headers: {},
-      allowPrivate: true,
-      enabled: true,
-    }],
-  })}\n`);
-  const userModelsFile = path.join(testRoot, "user-models.json");
-  writeFileSync(userModelsFile, `${JSON.stringify({
-    version: 1,
-    models: [{
-      slug: "jev/auto",
-      gatewayModel: "jev-auto",
-      upstreamModel: "auto",
-      provider: "jev",
-      listed: true,
-      displayName: "Jev Codex Router",
-      description: "Test decision router.",
-      priority: 95,
-      defaultEffort: "medium",
-      reasoningLevels: [{ effort: "medium", description: "Balanced reasoning" }],
-      contextWindow: 258400,
-      autoCompact: 219640,
-      inputModalities: ["text", "image"],
-      compHash: "jev-auto-test-v1",
-    }],
-  })}\n`);
-  const routerPort = await openPort();
-  const router = run("router.mjs", {
-    CODEX_ROUTER_PORT: String(routerPort),
-    CODEX_ROUTER_GATEWAY_BASE_URL: `http://127.0.0.1:${gateway.port}/v1`,
-    CODEX_ROUTER_CONVERSATION_WINDOW: "1",
-    CODEX_ROUTER_CONVERSATION_WINDOW_KB: "64",
-    CODEX_ROUTER_QUIET: "1",
-    MODEL_ROUTER_STATE_DIR: stateDir,
-    MODEL_ROUTER_GENERIC_PROVIDERS: providersFile,
-    MODEL_ROUTER_USER_MODELS: userModelsFile,
-  });
-  const oldToolOutput = `XMESH result: ${"x".repeat(40_000)}`;
-  const input = [
-    { type: "message", role: "system", content: "Operator rules." },
-    { type: "message", role: "user", content: "The original tweet to inspect." },
-    { type: "message", role: "assistant", content: "Earlier analysis." },
-    { type: "function_call", call_id: "xmesh-old", name: "xmesh_inspect", arguments: "{}" },
-    { type: "function_call_output", call_id: "xmesh-old", output: oldToolOutput },
-    { type: "message", role: "assistant", content: "I used the XMESH result." },
-    ...Array.from({ length: 5 }, (_, index) => [
-      { type: "function_call", call_id: `later-${index}`, name: "exec_command", arguments: "{}" },
-      { type: "function_call_output", call_id: `later-${index}`, output: `later ${index}` },
-      { type: "message", role: "assistant", content: `Progress ${index}: ${"p".repeat(15_000)}` },
-    ]).flat(),
-    { type: "message", role: "user", content: "Continue from the existing evidence." },
-  ];
-  const promptCacheKey = "stable-jev-session-cache-key";
-
-  try {
-    await waitFor(`${routerBase(routerPort)}/models`, router);
-    const response = await fetch(`${routerBase(routerPort)}/responses`, {
-      method: "POST",
-      headers: {
-        Authorization: "Bearer CODEX_CALLER_SECRET",
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        model: "jev/auto",
-        stream: false,
-        prompt_cache_key: promptCacheKey,
-        input,
-      }),
-    });
-    assert.equal(response.status, 200, await response.text());
-    assert.equal(gatewayBodies.length, 1);
-    assert.equal(gatewayBodies[0].model, "jev-auto");
-    assert.equal(gatewayBodies[0].prompt_cache_key, promptCacheKey);
-    assert.deepEqual(gatewayBodies[0].input, input);
-
-    const [event] = await waitForUsageEvents(stateDir, 1, router);
-    assert.equal(event.toolResultsAged ?? 0, 0);
-    assert.equal(event.toolResultBytesSaved ?? 0, 0);
-    assert.equal(event.conversationWindowItemsDropped ?? 0, 0);
-    assert.equal(event.conversationWindowBytesSaved ?? 0, 0);
-  } finally {
-    await stopChild(router);
-    await closeServer(gateway.server);
-    rmSync(testRoot, { recursive: true, force: true });
-  }
-});
-
-test("native and Responses routes keep tool-search pairs across the conversation window", async () => {
-  const forwarded = [];
-  const upstream = await mockServer(async (request, response) => {
-    const body = await bodyJson(request);
-    forwarded.push(body);
-    const calls = new Set(body.input
-      .filter((item) => item.type === "tool_search_call")
-      .map((item) => item.call_id));
-    const orphan = body.input.find((item) =>
-      item.type === "tool_search_output" && !calls.has(item.call_id));
-    json(response, orphan ? 400 : 200, orphan
-      ? { error: { message: `No tool call found for tool search output with call_id ${orphan.call_id}.` } }
-      : { output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] }] });
-  });
-  const stateDir = mkdtempSync(path.join(os.tmpdir(), "routing-window-search-"));
-  const routerPort = await openPort();
-  const router = run("router.mjs", {
-    CODEX_ROUTER_PORT: String(routerPort),
-    CODEX_NATIVE_BASE_URL: `http://127.0.0.1:${upstream.port}/backend-api/codex`,
-    CODEX_ROUTER_GATEWAY_BASE_URL: `http://127.0.0.1:${upstream.port}/v1`,
-    CODEX_ROUTER_CONVERSATION_WINDOW: "1",
-    // Native turns keep their whole conversation by default, so this case opts
-    // the native side back in to exercise the cut itself.
-    CODEX_ROUTER_NATIVE_CONVERSATION_WINDOW: "1",
-    CODEX_ROUTER_CONVERSATION_WINDOW_KB: "64",
-    CODEX_ROUTER_QUIET: "1",
-    MODEL_ROUTER_STATE_DIR: stateDir,
-  });
-  const search = {
-    type: "tool_search_call", execution: "client", status: "completed",
-    call_id: "window-search", arguments: { query: "a tool" },
-  };
-  const discovery = {
-    type: "tool_search_output", execution: "client", status: "completed",
-    call_id: search.call_id,
-    tools: [{ type: "function", name: "discovered", parameters: { type: "object" } }],
-  };
-  const input = [
-    { type: "message", role: "system", content: "Operator rules." },
-    { type: "message", role: "assistant", content: "old".repeat(40_000) },
-    search, discovery,
-    ...Array.from({ length: 3 }, () => ({
-      type: "message", role: "assistant", content: "Progress.",
-    })),
-    // The byte cut lands here; the default four-item slack lands on discovery.
-    { type: "message", role: "user", content: "u".repeat(66_000) },
-  ];
-  try {
-    await waitFor(`${routerBase(routerPort)}/models`, router);
-    for (const model of ["gpt-5.6-sol", "meta/muse-spark-1.2"]) {
-      const response = await fetch(`${routerBase(routerPort)}/responses`, {
-        method: "POST",
-        headers: { Authorization: "Bearer CODEX_CALLER_SECRET", "Content-Type": "application/json" },
-        body: JSON.stringify({ model, stream: false, input }),
-      });
-      assert.equal(response.status, 200, await response.text());
-      const kept = forwarded.at(-1).input;
-      assert.deepEqual(kept.filter((item) => item.call_id === search.call_id), [search, discovery]);
-      assert.equal(kept.some((item) => item.content === input[1].content), false);
-    }
-    const events = await waitForUsageEvents(stateDir, 2, router);
-    assert.equal(events.every((event) => event.conversationWindowItemsDropped > 0), true);
-  } finally {
-    await stopChild(router);
-    await closeServer(upstream.server);
-    rmSync(stateDir, { recursive: true, force: true });
-  }
-});
-
-test("native turns keep their whole conversation unless the native window is opted in", async () => {
-  const forwarded = [];
-  const upstream = await mockServer(async (request, response) => {
-    const body = await bodyJson(request);
-    forwarded.push(body);
-    json(response, 200, {
-      output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] }],
-    });
-  });
-  const stateDir = mkdtempSync(path.join(os.tmpdir(), "routing-native-window-"));
-  const routerPort = await openPort();
-  const router = run("router.mjs", {
-    CODEX_ROUTER_PORT: String(routerPort),
-    CODEX_NATIVE_BASE_URL: `http://127.0.0.1:${upstream.port}/backend-api/codex`,
-    CODEX_ROUTER_GATEWAY_BASE_URL: `http://127.0.0.1:${upstream.port}/v1`,
-    // The global pass is on; only the native exemption decides here.
-    CODEX_ROUTER_CONVERSATION_WINDOW: "1",
-    CODEX_ROUTER_CONVERSATION_WINDOW_KB: "64",
-    CODEX_ROUTER_QUIET: "1",
-    MODEL_ROUTER_STATE_DIR: stateDir,
-  });
-  const input = [
-    { type: "message", role: "system", content: "Operator rules." },
-    { type: "message", role: "assistant", content: "old".repeat(40_000) },
-    ...Array.from({ length: 3 }, () => ({ type: "message", role: "assistant", content: "Progress." })),
-    { type: "message", role: "user", content: "u".repeat(66_000) },
-  ];
-  try {
-    await waitFor(`${routerBase(routerPort)}/models`, router);
-    const response = await fetch(`${routerBase(routerPort)}/responses`, {
-      method: "POST",
-      headers: { Authorization: "Bearer CODEX_CALLER_SECRET", "Content-Type": "application/json" },
-      body: JSON.stringify({ model: "gpt-5.6-sol", stream: false, input }),
-    });
-    assert.equal(response.status, 200, await response.text());
-    // Dropping items from a native turn is what made the upstream model re-emit
-    // its calls as text, so every item travels, including the bulky middle.
-    assert.deepEqual(forwarded.at(-1).input, input);
-    const events = await waitForUsageEvents(stateDir, 1, router);
-    assert.equal((events.at(-1).conversationWindowItemsDropped ?? 0), 0);
-    assert.equal(events.at(-1).conversationWindowBytesSaved ?? 0, 0);
-  } finally {
-    await stopChild(router);
-    await closeServer(upstream.server);
-    rmSync(stateDir, { recursive: true, force: true });
-  }
-});
-
-test("an internal canonical replay bypasses opted-in native context reduction", async () => {
-  const forwarded = [];
-  const upstreamHeaders = [];
-  const upstream = await mockServer(async (request, response) => {
-    upstreamHeaders.push(request.headers);
-    forwarded.push(await bodyJson(request));
-    json(response, 200, {
-      output: [{ type: "message", role: "assistant", content: [
-        { type: "output_text", text: "ok" },
-      ] }],
-    });
-  });
-  const stateDir = mkdtempSync(path.join(os.tmpdir(), "routing-canonical-reentry-"));
-  mkdirSync(stateDir, { recursive: true });
-  writeFileSync(
-    path.join(stateDir, "tool-result-aging.json"),
-    `${JSON.stringify({ version: 1, enabled: true, nativeEnabled: true })}\n`,
-    { mode: 0o600 },
-  );
-  const routerPort = await openPort();
-  const router = run("router.mjs", {
-    CODEX_ROUTER_PORT: String(routerPort),
-    CODEX_NATIVE_BASE_URL: `http://127.0.0.1:${upstream.port}/backend-api/codex`,
-    CODEX_ROUTER_CONVERSATION_WINDOW: "1",
-    CODEX_ROUTER_NATIVE_CONVERSATION_WINDOW: "1",
-    CODEX_ROUTER_CONVERSATION_WINDOW_KB: "1",
-    CODEX_ROUTER_QUIET: "1",
-    MODEL_ROUTER_STATE_DIR: stateDir,
-  });
-  const input = [
-    { type: "message", role: "system", content: "Operator rules." },
-    { type: "message", role: "user", content: "Original task." },
-    { type: "function_call", call_id: "old", name: "inspect", arguments: "{}" },
-    { type: "function_call_output", call_id: "old", output: "x".repeat(40_000) },
-    { type: "message", role: "assistant", content: "Evidence consumed." },
-    { type: "message", role: "user", content: "Continue." },
-  ];
-  try {
-    await waitFor(`${routerBase(routerPort)}/models`, router);
-    const response = await fetch(`${routerBase(routerPort)}/responses`, {
-      method: "POST",
-      headers: {
-        Authorization: "Bearer CODEX_CALLER_SECRET",
-        "Content-Type": "application/json",
-        "x-codex-router-canonical-replay": "1",
-      },
-      body: JSON.stringify({ model: "gpt-5.6-sol", stream: false, input }),
-    });
-    assert.equal(response.status, 200, await response.text());
-    assert.deepEqual(forwarded.at(-1).input, input);
-    assert.equal(upstreamHeaders.at(-1)["x-codex-router-canonical-replay"], undefined);
-    const [event] = await waitForUsageEvents(stateDir, 1, router);
-    assert.equal(event.toolResultsAged ?? 0, 0);
-    assert.equal(event.conversationWindowItemsDropped ?? 0, 0);
-  } finally {
-    await stopChild(router);
-    await closeServer(upstream.server);
-    rmSync(stateDir, { recursive: true, force: true });
-  }
-});
-
-test("RTK shaping is reserved for routed compaction and ordinary turns keep newest results exact", async () => {
+test("tool-less routed compaction and ordinary turns keep newest tool results exact", async () => {
   const gatewayBodies = [];
   const gateway = await mockServer(async (request, response) => {
     gatewayBodies.push(await bodyJson(request));
@@ -9760,22 +10409,179 @@ test("RTK shaping is reserved for routed compaction and ordinary turns keep newe
     assert.equal(gatewayBodies[0].input[1].output, value);
     assert.equal(gatewayBodies[0].instructions, "Base instructions.");
     assert.doesNotMatch(gatewayBodies[0].instructions, /Token maxxing pressure|decision packet|Be terse/u);
-    assert.match(gatewayBodies[1].input[1].output, /Tool result shaped by Codex Router RTK-style compaction/u);
-    assert.match(gatewayBodies[1].input[1].output, /same line repeated 109999 more times/u);
-    assert.match(gatewayBodies[1].input[1].output, /ERROR final link failed/u);
-    assert.match(gatewayBodies[1].input[1].output, /Repeat the preceding exec_command call/u);
+    assert.equal(gatewayBodies[1].input.find(item => item.type === "function_call_output" && item.call_id === "latest")?.output, value,
+      "a tool-less summarizer cannot recover omitted text and must see the original");
+    assert.deepEqual(gatewayBodies[1].tools, []);
     assert.doesNotMatch(gatewayBodies[1].instructions, /Token maxxing pressure|decision packet|Be terse/u);
 
     const events = await waitForUsageEvents(stateDir, 2, router);
     assert.equal(events[0].toolResultsShaped, undefined);
-    assert.equal(events[1].toolResultsShaped, 1);
-    assert.ok(events[1].toolResultShapeBytesSaved > 2_000_000);
+    assert.equal(events[1].toolResultsShaped ?? 0, 0);
+    assert.equal(events[1].toolResultShapeBytesSaved ?? 0, 0);
   } finally {
     await stopChild(router);
     await closeServer(gateway.server);
     rmSync(stateDir, { recursive: true, force: true });
   }
 });
+
+// Compaction runs when a conversation is at its largest and replays every
+// image it holds. Unbounded, a screenshot-heavy session's compaction hit
+// OpenRouter's 413 ("Downloaded image content cannot exceed 30MB") on every
+// retry and the session could never take another turn.
+test("routed compaction bounds the image payload like a routed turn", async () => {
+  const gatewayBodies = [];
+  const gateway = await mockServer(async (request, response) => {
+    gatewayBodies.push(await bodyJson(request));
+    json(response, 200, {
+      output: [
+        {
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text: "compact summary" }],
+        },
+      ],
+    });
+  });
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), "routing-compaction-images-"));
+  const routerPort = await openPort();
+  const router = run("router.mjs", {
+    CODEX_ROUTER_PORT: String(routerPort),
+    CODEX_ROUTER_GATEWAY_BASE_URL: `http://127.0.0.1:${gateway.port}/v1`,
+    CODEX_ROUTER_QUIET: "1",
+    MODEL_ROUTER_STATE_DIR: stateDir,
+  });
+  // 40 images at the resold 4096-token bound is 160K image tokens, over the
+  // 128K budget, so the oldest 8 have to become receipts.
+  const images = Array.from({ length: 40 }, (_, index) => ({
+    type: "message",
+    role: "user",
+    content: [
+      { type: "input_text", text: `screenshot ${index}` },
+      { type: "input_image", image_url: `data:image/png;base64,${"A".repeat(64)}${index}` },
+    ],
+  }));
+  images.push({ type: "message", role: "assistant", content: [{ type: "output_text", text: "Earlier screenshots were examined." }] });
+
+  try {
+    await waitFor(`${routerBase(routerPort)}/models`, router);
+    const compact = await fetch(`${routerBase(routerPort)}/responses/compact`, {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer CODEX_CALLER_SECRET",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ model: "kimi-oauth/k3", input: images }),
+    });
+    assert.equal(compact.status, 200, await compact.text());
+
+    assert.equal(gatewayBodies.length, 1);
+    const parts = gatewayBodies[0].input.flatMap((item) =>
+      Array.isArray(item.content) ? item.content : []);
+    const sent = parts.filter((part) => part.type === "input_image");
+    const receipts = parts.filter((part) => /image omitted by Codex Router/u.test(part.text ?? ""));
+    assert.equal(sent.length, 32);
+    assert.equal(receipts.length, 8);
+    // Oldest first: the newest screenshot is still the one the model sees.
+    assert.match(sent.at(-1).image_url, /39$/u);
+    assert.match(sent[0].image_url, /8$/u);
+
+    const [event] = await waitForUsageEvents(stateDir, 1, router);
+    assert.equal(event.imageReferencesSeen, 40);
+    assert.equal(event.imageReferencesDropped, 8);
+    assert.equal(event.imageTokensSaved, 8 * 4096);
+  } finally {
+    await stopChild(router);
+    await closeServer(gateway.server);
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+// The byte budget is a measurement of one provider on one day. A provider that
+// still refuses the image content must get the same model again with fewer
+// images - on a turn and on compaction - rather than a refusal the session can
+// never get past.
+for (const endpoint of ["responses", "responses/compact"]) {
+  test(`a refused image payload is resent with fewer images on /${endpoint}`, async () => {
+    const gatewayImageCounts = [];
+    const gateway = await mockServer(async (request, response) => {
+      const body = await bodyJson(request);
+      const count = body.input
+        .flatMap((item) => (Array.isArray(item.content) ? item.content : []))
+        .filter((part) => part.type === "input_image").length;
+      gatewayImageCounts.push(count);
+      if (count > 5) {
+        // What LiteLLM relays for OpenRouter's ceiling.
+        json(response, 413, {
+          error: {
+            message:
+              "litellm.APIError: APIError: OpenAIException - Downloaded image content cannot exceed 30MB",
+            type: null,
+            param: null,
+            code: "413",
+          },
+        });
+        return;
+      }
+      json(response, 200, {
+        output: [
+          {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: "ok" }],
+          },
+        ],
+      });
+    });
+    const stateDir = mkdtempSync(path.join(os.tmpdir(), "routing-image-rejection-"));
+    const routerPort = await openPort();
+    const router = run("router.mjs", {
+      CODEX_ROUTER_PORT: String(routerPort),
+      CODEX_ROUTER_GATEWAY_BASE_URL: `http://127.0.0.1:${gateway.port}/v1`,
+      CODEX_ROUTER_QUIET: "1",
+      MODEL_ROUTER_STATE_DIR: stateDir,
+    });
+    // Ten equal images, each far under both budgets, so the first attempt goes
+    // out whole and only the provider's refusal can trim it.
+    const input = Array.from({ length: 10 }, (_, index) => ({
+      type: "message",
+      role: "user",
+      content: [
+        { type: "input_text", text: `screenshot ${index}` },
+        {
+          type: "input_image",
+          image_url: `data:image/png;base64,${"A".repeat(62)}${String(index).padStart(2, "0")}`,
+        },
+      ],
+    }));
+    input.push({ type: "message", role: "assistant", content: [{ type: "output_text", text: "Earlier screenshots were examined." }] });
+
+    try {
+      await waitFor(`${routerBase(routerPort)}/models`, router);
+      const result = await fetch(`${routerBase(routerPort)}/${endpoint}`, {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer CODEX_CALLER_SECRET",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ model: "kimi-oauth/k3", stream: false, input }),
+      });
+      assert.equal(result.status, 200, await result.text());
+      assert.deepEqual(gatewayImageCounts, [10, 5]);
+      await waitForStderr(router, /image payload refused, resending with fewer images 1\/2/u);
+
+      const events = await waitForUsageEvents(stateDir, 1, router);
+      const served = events.at(-1);
+      assert.equal(served.status, 200);
+      assert.equal(served.imageReferencesSeen, 10);
+      assert.equal(served.imageReferencesDropped, 5);
+    } finally {
+      await stopChild(router);
+      await closeServer(gateway.server);
+      rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+}
 
 test("tool-result aging kill switch forwards the same large output", async () => {
   const gatewayBodies = [];
@@ -10091,6 +10897,7 @@ test("a live child turn refines a legacy experimental subagent diagnostic", asyn
     }
     json(response, 200, {
       id: "resp_child",
+      status: "completed",
       output: [
         { type: "message", content: [{ type: "output_text", text: "child done" }] },
       ],
@@ -10368,7 +11175,8 @@ test("a subagent effort reaches child turns and leaves parent turns alone", asyn
 // provider sees it -- measured against the real LiteLLM adapter, where the
 // child turn reached the provider at the parent's effort. Drive the authentic
 // client shape so the override has to survive the same precedence.
-test("a subagent effort overrides the effort Codex nested in the reasoning object", async () => {
+for (const model of ["deepseek/deepseek-v4-pro", "grok-oauth/grok-4.7"]) {
+test(`a subagent effort overrides the effort Codex nested in the reasoning object (${model})`, async () => {
   const stateDir = mkdtempSync(path.join(os.tmpdir(), "subagent-effort-nested-"));
   // Written directly rather than through setSubagentEffort: paths.mjs resolves
   // the state directory once per process, so a second in-process import lands
@@ -10380,7 +11188,7 @@ test("a subagent effort overrides the effort Codex nested in the reasoning objec
       mode: "all",
       enabled: [],
       disabled: [],
-      efforts: { "deepseek/deepseek-v4-pro": "max" },
+      efforts: { [model]: "max" },
     })}\n`,
     { mode: 0o600 },
   );
@@ -10392,7 +11200,7 @@ test("a subagent effort overrides the effort Codex nested in the reasoning objec
       return;
     }
     const body = await bodyJson(request);
-    seen.push({ reasoning: body.reasoning, effort: body.reasoning_effort });
+    seen.push({ reasoning: body.reasoning, effort: body.reasoning_effort, bridge: body.extra_body });
     json(response, 200, {
       id: "resp_effort_nested",
       output: [{ type: "message", content: [{ type: "output_text", text: "ok" }] }],
@@ -10417,7 +11225,7 @@ test("a subagent effort overrides the effort Codex nested in the reasoning objec
       method: "POST",
       headers: { "Content-Type": "application/json", ...headers },
       body: JSON.stringify({
-        model: "deepseek/deepseek-v4-pro",
+        model,
         input: "go",
         reasoning: { effort: "low", summary: "auto" },
       }),
@@ -10449,6 +11257,15 @@ test("a subagent effort overrides the effort Codex nested in the reasoning objec
       "the parent turn was re-tuned by a subagent setting",
     );
     assert.equal(seen[1].effort, undefined, "the parent turn grew a flat effort field");
+    if (model.startsWith("grok-oauth/")) {
+      assert.deepEqual(seen[0].bridge.reasoning_effort, { effort: "max", summary: "auto" },
+        "the Chat bridge retained the parent effort before the child override");
+      assert.deepEqual(seen[1].bridge.reasoning_effort, { effort: "low", summary: "auto" },
+        "the Chat bridge changed the parent effort");
+    } else {
+      assert.equal(seen[0].bridge?.reasoning_effort, undefined,
+        "Grok's bridge changed another provider");
+    }
   } finally {
     // See the sibling test above: removing the state directory out from under
     // a router that has been signalled but not awaited is what produced the
@@ -10458,6 +11275,8 @@ test("a subagent effort overrides the effort Codex nested in the reasoning objec
     rmSync(stateDir, { recursive: true, force: true });
   }
 });
+
+}
 
 // #256: spawning a subagent on opencode-go/deepseek-v4-flash made every
 // following parent request 400 with "The `reasoning_content` in the thinking
@@ -10514,16 +11333,26 @@ test("reasoning survives the replay onto tool-call and prose assistant turns ali
 
   try {
     await waitFor(`${routerBase(routerPort)}/models`, router);
+    const tools = [{ type: "function", name: "exec_command", parameters: { type: "object", properties: {} } }];
     const response = await fetch(`${routerBase(routerPort)}/responses`, {
       method: "POST",
       headers: {
         Authorization: "Bearer CODEX_CALLER_SECRET",
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({ model: "deepseek/deepseek-v4-pro", stream: false, input }),
+      body: JSON.stringify({ model: "deepseek/deepseek-v4-pro", stream: false, tools, input }),
     });
     assert.equal(response.status, 200, await response.text());
-    const forwarded = gatewayBodies[0].input;
+    const pending = gatewayBodies[0].input.find(item => item.call_id === "old" && item.output);
+    assert.ok(pending.output.startsWith("x".repeat(40_000)));
+    assert.match(pending.output, /Router archive readback pending/u);
+    const verified = await fetch(`${routerBase(routerPort)}/responses`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "deepseek/deepseek-v4-pro", stream: false, tools,
+        input: [...input, ...readbackHistory(stateDir, "old")] }),
+    });
+    assert.equal(verified.status, 200, await verified.text());
+    const forwarded = gatewayBodies[1].input;
     const text = (item) =>
       (Array.isArray(item?.content) ? item.content : [])
         .map((part) => (typeof part?.text === "string" ? part.text : ""))
@@ -11839,8 +12668,9 @@ test("router response pipelines preserve ambiguous provider bytes exactly", asyn
     );
     const failureText = failed.toString("utf8");
     assert.match(failureText, /"namespace":"collaboration"/u);
-    assert.match(failureText, /event: error/u);
-    assert.match(failureText, /local_router_stream_failed/u);
+    assert.match(failureText, /event: response.failed/u);
+    assert.match(failureText, /ERR_NAMESPACE_RELAY_COMMITTED_STREAM/u);
+    assert.match(failureText, /"code":"invalid_prompt"/u);
     assert.doesNotMatch(failureText, new RegExp(postCommitMarker, "u"));
     const lifecycleFailed = await turn(
       "special-lifecycle-failure",
@@ -11849,8 +12679,9 @@ test("router response pipelines preserve ambiguous provider bytes exactly", asyn
     );
     const lifecycleFailureText = lifecycleFailed.toString("utf8");
     assert.match(lifecycleFailureText, /"type":"custom_tool_call"/u);
-    assert.match(lifecycleFailureText, /event: error/u);
-    assert.match(lifecycleFailureText, /local_router_stream_failed/u);
+    assert.match(lifecycleFailureText, /event: response.failed/u);
+    assert.match(lifecycleFailureText, /ERR_NAMESPACE_RELAY_COMMITTED_STREAM/u);
+    assert.match(lifecycleFailureText, /"code":"invalid_prompt"/u);
     assert.doesNotMatch(lifecycleFailureText, new RegExp(lifecycleMarker, "u"));
   } finally {
     await stopChild(router);
@@ -12132,6 +12963,273 @@ test("router repairs malformed Z.ai message envelopes after LiteLLM Responses tr
     const partDone = events.find((event) => event.type === "response.content_part.done");
     assert.deepEqual(partDone?.part, { type: "output_text", text: "ROUTER_OK", annotations: [] });
     assert.ok(!text.includes("private reasoning"));
+  } finally {
+    await stopChild(router);
+    await closeServer(gateway.server);
+    rmSync(testRoot, { recursive: true, force: true });
+  }
+});
+
+// Every text or part event must belong to an item the client already saw
+// open, and every open item needs its own output index. Codex logs
+// `OutputTextDelta without active item` for each delta that breaks the first.
+function assertSequentialMessageEnvelopes(events) {
+  const opened = new Map();
+  const parts = new Set();
+  const indexes = new Set();
+  for (const event of events) {
+    if (event.type === "response.output_item.added") {
+      assert.equal(indexes.has(event.output_index), false, `output_index ${event.output_index} reused`);
+      indexes.add(event.output_index);
+      opened.set(event.item.id, event.output_index);
+    } else if (event.type === "response.content_part.added") {
+      assert.ok(opened.has(event.item_id), `${event.type} before its item opened`);
+      parts.add(`${event.item_id}:${event.content_index}`);
+    } else if (
+      event.type === "response.output_text.delta"
+      || event.type === "response.output_text.done"
+      || event.type === "response.content_part.done"
+    ) {
+      assert.ok(parts.has(`${event.item_id}:${event.content_index}`), `${event.type} without an active item`);
+      assert.equal(event.output_index, opened.get(event.item_id), `${event.type} on a foreign output_index`);
+      if (event.type === "response.content_part.done") assert.equal(event.part?.type, "output_text");
+    } else if (event.type === "response.output_item.done") {
+      assert.equal(event.output_index, opened.get(event.item?.id), `${event.item?.type} closed without opening`);
+    }
+  }
+}
+
+test("router gives OpenRouter Chat Completions text a message envelope after reasoning", async () => {
+  // The exact event shape the pinned LiteLLM (1.96) emits for an
+  // OpenAI-compatible Chat Completions stream whose first chunk carries
+  // reasoning, reproduced live on openrouter/mimo-v2.6-flash: a reasoning item
+  // with hashed per-delta summary ids, then assistant text on the reasoning's
+  // output index with no output_item.added / content_part.added, closed as
+  // reasoning_text. The tool turn closes an empty, never-opened message after
+  // the function call.
+  const testRoot = mkdtempSync(path.join(os.tmpdir(), "openrouter-message-envelope-router-"));
+  const stateDir = path.join(testRoot, "state");
+  mkdirSync(stateDir, { recursive: true });
+  writeFileSync(
+    path.join(stateDir, "enabled-providers.json"),
+    `${JSON.stringify({ version: 1, providers: ["openrouter"] })}\n`,
+  );
+  const reasoning = [
+    { type: "response.created", response: { id: "resp_or", status: "in_progress", output: [] } },
+    { type: "response.in_progress", response: { id: "resp_or", status: "in_progress", output: [] } },
+    { type: "response.output_item.added", output_index: 0, item: { id: "rs_or", type: "reasoning", status: "in_progress" } },
+    { type: "response.reasoning_summary_text.delta", item_id: "rs_-6069218895868931452", output_index: 0, summary_index: 0, delta: "Need exact" },
+    { type: "response.reasoning_summary_text.delta", item_id: "rs_-8666647028025905637", output_index: 0, summary_index: 0, delta: " requested." },
+    { type: "response.reasoning_summary_text.done", item_id: "rs_or", output_index: 0, sequence_number: 4, summary_index: 0, text: "Need exact requested." },
+    { type: "response.reasoning_summary_part.done", item_id: "rs_or", output_index: 0, sequence_number: 5, summary_index: 0, part: { type: "summary_text", text: "Need exact requested." } },
+    { type: "response.output_item.done", output_index: 0, sequence_number: 6, item: { id: "rs_or", type: "reasoning", summary: [{ type: "summary_text", text: "Need exact requested." }] } },
+  ];
+  const answerTurn = [
+    ...reasoning,
+    { type: "response.output_text.delta", item_id: "gen-or", output_index: 0, content_index: 0, delta: "M" },
+    { type: "response.output_text.delta", item_id: "gen-or", output_index: 0, content_index: 0, delta: "IMO-OK PAPAYA" },
+    { type: "response.output_text.done", item_id: "gen-or", output_index: 0, content_index: 0, text: "MIMO-OK PAPAYA" },
+    { type: "response.content_part.done", item_id: "gen-or", output_index: 0, content_index: 0, part: { type: "reasoning_text", reasoning: "Need exact requested." } },
+    { type: "response.output_item.done", output_index: 0, sequence_number: 1, item: { id: "gen-or", status: "completed", type: "message", role: "assistant", content: [{ type: "output_text", text: "MIMO-OK PAPAYA", annotations: [] }] } },
+    { type: "response.completed", response: { id: "resp_or", status: "completed", output: [], usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 } } },
+  ];
+  const toolTurn = [
+    ...reasoning,
+    { type: "response.output_item.added", output_index: 1, item: { type: "function_call", id: "call_or", call_id: "call_or", name: "exec_command", status: "in_progress", arguments: "" } },
+    { type: "response.function_call_arguments.delta", item_id: "call_or", output_index: 1, delta: "{\"cmd\":\"cat note.txt\"}" },
+    { type: "response.function_call_arguments.done", item_id: "call_or", output_index: 1, arguments: "{\"cmd\":\"cat note.txt\"}" },
+    { type: "response.output_item.done", output_index: 1, sequence_number: 12, item: { type: "function_call", id: "call_or", call_id: "call_or", name: "exec_command", status: "completed", arguments: "{\"cmd\":\"cat note.txt\"}" } },
+    { type: "response.output_text.done", item_id: "gen-or", output_index: 0, content_index: 0, text: "" },
+    { type: "response.content_part.done", item_id: "gen-or", output_index: 0, content_index: 0, part: { type: "reasoning_text", reasoning: "Need exact requested." } },
+    { type: "response.output_item.done", output_index: 0, sequence_number: 1, item: { id: "gen-or", status: "completed", type: "message", role: "assistant", content: [{ type: "output_text", text: "", annotations: [] }] } },
+    { type: "response.completed", response: { id: "resp_or", status: "completed", output: [], usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 } } },
+  ];
+  let upstreamEvents;
+  const gateway = await mockServer(async (request, response) => {
+    if (request.method === "GET") {
+      json(response, 200, { ok: true, credential_present: true, credential_source: "test" });
+      return;
+    }
+    await bodyJson(request);
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.end(`${upstreamEvents.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join("")}data: [DONE]\n\n`);
+  });
+  const routerPort = await openPort();
+  const router = run("router.mjs", {
+    CODEX_ROUTER_PORT: String(routerPort),
+    CODEX_ROUTER_STATE_DIR: stateDir,
+    CODEX_ROUTER_SHOW_ALL_MODELS: "0",
+    CODEX_ROUTER_GATEWAY_BASE_URL: `http://127.0.0.1:${gateway.port}/v1`,
+    CODEX_ROUTER_GATEWAY_HEALTH_URL: `http://127.0.0.1:${gateway.port}/health`,
+    CODEX_ROUTER_API_HEALTH_URL: `http://127.0.0.1:${gateway.port}/health`,
+    CODEX_ROUTER_GROK_OAUTH_HEALTH_URL: `http://127.0.0.1:${gateway.port}/health`,
+    CODEX_ROUTER_QUIET: "1",
+  });
+  const relay = async (events) => {
+    upstreamEvents = events;
+    const response = await fetch(`${routerBase(routerPort)}/responses`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "openrouter/mimo-v2.6-flash",
+        input: "Read note.txt",
+        stream: true,
+        tools: [{ type: "function", name: "exec_command", parameters: { type: "object", properties: { cmd: { type: "string" } } } }],
+      }),
+    });
+    const text = await response.text();
+    assert.equal(response.status, 200, text);
+    return {
+      text,
+      events: text.split(/\r?\n/)
+        .filter((line) => line.startsWith("data: {"))
+        .map((line) => JSON.parse(line.slice(5).trim())),
+    };
+  };
+  try {
+    await waitFor(`${routerBase(routerPort)}/models`, router);
+
+    const answer = await relay(answerTurn);
+    assertSequentialMessageEnvelopes(answer.events);
+    const messageAdded = answer.events.find((event) => event.type === "response.output_item.added" && event.item?.type === "message");
+    assert.equal(messageAdded?.item?.id, "gen-or");
+    assert.equal(messageAdded?.output_index, 1);
+    const messageDone = answer.events.find((event) => event.type === "response.output_item.done" && event.item?.type === "message");
+    assert.deepEqual(messageDone?.item?.content, [{ type: "output_text", text: "MIMO-OK PAPAYA", annotations: [] }]);
+    assert.equal(messageDone?.item?.phase, "final_answer");
+    assert.ok(answer.events.some((event) => event.type === "response.output_item.done" && event.item?.type === "reasoning"));
+
+    const tool = await relay(toolTurn);
+    assertSequentialMessageEnvelopes(tool.events);
+    assert.ok(tool.events.some((event) => event.type === "response.output_item.done" && event.item?.type === "function_call"));
+    assert.equal(tool.events.at(-1)?.type, "response.completed");
+    assert.ok(!tool.text.includes("\"reasoning_text\""));
+  } finally {
+    await stopChild(router);
+    await closeServer(gateway.server);
+    rmSync(testRoot, { recursive: true, force: true });
+  }
+});
+
+test("Z.ai Flash forwards the client-deferred app surface when tool_search is available", async () => {
+  const testRoot = mkdtempSync(path.join(os.tmpdir(), "zai-flash-deferred-tools-router-"));
+  const stateDir = path.join(testRoot, "state");
+  mkdirSync(stateDir, { recursive: true });
+  writeFileSync(
+    path.join(stateDir, "enabled-providers.json"),
+    `${JSON.stringify({ version: 1, providers: ["zai-coding"] })}\n`,
+  );
+  let expectedProviderToolSchemaBytes;
+  const gateway = await mockServer(async (request, response) => {
+    if (request.method === "GET") {
+      json(response, 200, { ok: true, credential_present: true, credential_source: "test" });
+      return;
+    }
+    const outgoing = await bodyJson(request);
+    assert.equal(outgoing.model, "zai-coding-glm-5-3-flash");
+    assert.equal(outgoing.reasoning?.effort, "high");
+    assert.deepEqual(outgoing.tool_choice, { type: "function", name: "tool_search" });
+    expectedProviderToolSchemaBytes = Buffer.byteLength(JSON.stringify(outgoing.tools), "utf8");
+    const names = new Set(
+      (outgoing.tools || [])
+        .map((tool) => tool?.name ?? tool?.function?.name)
+        .filter(Boolean),
+    );
+    assert.equal(names.has("tool_search"), true);
+    assert.equal(names.has("exec_command"), true);
+    assert.equal(names.has("codex_app__load_workspace_dependencies"), true);
+    assert.equal(names.has("codex_app__navigate_to_codex_page"), true);
+    assert.equal(names.has("codex_app__read_thread_terminal"), true);
+    assert.equal(names.has("codex_app__create_thread"), false);
+    assert.equal(names.has("codex_app__automation_update"), false);
+    assert.equal(names.has("plugin_management__uninstall_plugin"), false);
+
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.end([
+      {
+        type: "response.output_text.delta",
+        output_index: 0,
+        content_index: 0,
+        item_id: "msg_tools",
+        model: "zai-coding-glm-5-3-flash",
+        delta: "OK",
+      },
+      {
+        type: "response.output_text.done",
+        output_index: 0,
+        content_index: 0,
+        item_id: "msg_tools",
+        model: "zai-coding-glm-5-3-flash",
+        text: "OK",
+      },
+      {
+        type: "response.completed",
+        response: {
+          id: "resp_tools",
+          status: "completed",
+          output: [],
+          usage: { input_tokens: 5, output_tokens: 1, total_tokens: 6 },
+        },
+      },
+    ].map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""));
+  });
+  const routerPort = await openPort();
+  const router = run("router.mjs", {
+    CODEX_ROUTER_PORT: String(routerPort),
+    CODEX_ROUTER_STATE_DIR: stateDir,
+    CODEX_ROUTER_SHOW_ALL_MODELS: "0",
+    CODEX_ROUTER_GATEWAY_BASE_URL: `http://127.0.0.1:${gateway.port}/v1`,
+    CODEX_ROUTER_GATEWAY_HEALTH_URL: `http://127.0.0.1:${gateway.port}/health`,
+    CODEX_ROUTER_API_HEALTH_URL: `http://127.0.0.1:${gateway.port}/health`,
+    CODEX_ROUTER_GROK_OAUTH_HEALTH_URL: `http://127.0.0.1:${gateway.port}/health`,
+    CODEX_ROUTER_QUIET: "1",
+  });
+  try {
+    await waitFor(`${routerBase(routerPort)}/models`, router);
+    const response = await fetch(`${routerBase(routerPort)}/responses`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "zai-coding/glm-5.3-flash",
+        input: "test deferred tools",
+        stream: true,
+        reasoning: { effort: "high" },
+        tool_choice: { type: "tool_search", execution: "client" },
+        tools: [
+          {
+            type: "tool_search",
+            execution: "client",
+            description: "Search deferred tools.",
+            parameters: {
+              type: "object",
+              properties: { query: { type: "string" } },
+              required: ["query"],
+              additionalProperties: false,
+            },
+          },
+          { type: "function", name: "exec_command", parameters: { type: "object" } },
+          {
+            type: "namespace",
+            name: "codex_app",
+            tools: [
+              { type: "function", name: "load_workspace_dependencies" },
+              { type: "function", name: "navigate_to_codex_page" },
+              { type: "function", name: "read_thread_terminal" },
+            ],
+          },
+        ],
+      }),
+    });
+    assert.equal(response.status, 200);
+    await response.text();
+    const usage = await waitForUsageEvent(
+      stateDir,
+      (event) => event.model === "zai-coding/glm-5.3-flash",
+      router,
+    );
+    assert.equal(usage.reasoningEffort, "high");
+    assert.equal(usage?.providerToolCount, 5);
+    assert.equal(usage?.providerToolSchemaBytes, expectedProviderToolSchemaBytes);
   } finally {
     await stopChild(router);
     await closeServer(gateway.server);
@@ -12486,7 +13584,7 @@ test("Zen Free Muse bridges custom tools across JSON, history, and errors", asyn
       });
       return;
     }
-    if (inputText.includes("lossy continuation checkpoint")) {
+    if (body.instructions?.includes("lossy continuation checkpoint")) {
       if (
         body.input.some((item) =>
           ["custom_tool_call", "custom_tool_call_output"].includes(item?.type),
@@ -13483,6 +14581,84 @@ test("an oversize zstd body is refused with 413 before decoding and the router s
   }
 });
 
+test("Command Code Gemini repairs nullable schemas after namespace and search expansion only on the affected route", async () => {
+  const captured = [];
+  const gateway = await mockServer(async (request, response) => {
+    captured.push(await bodyJson(request));
+    json(response, 200, {
+      id: "resp-gemini-schema", object: "response",
+      output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] }],
+    });
+  });
+  const scratch = mkdtempSync(path.join(os.tmpdir(), "gemini-tool-schemas-"));
+  const routerPort = await openPort();
+  const router = run("router.mjs", {
+    CODEX_HOME: path.join(scratch, "codex"),
+    MODEL_ROUTER_STATE_DIR: path.join(scratch, "state"),
+    CODEX_ROUTER_STATE_DIR: path.join(scratch, "state"),
+    CODEX_ROUTER_PORT: String(routerPort),
+    CODEX_ROUTER_GATEWAY_BASE_URL: `http://127.0.0.1:${gateway.port}/v1`,
+    CODEX_ROUTER_QUIET: "1",
+  });
+  const parameters = {
+    type: "object",
+    properties: {
+      prompt: { type: "string" },
+      referenced_image_paths: { type: ["array", "null"], items: { type: "string" } },
+      num_last_images_to_include: { type: ["number", "null"] },
+    },
+    required: ["prompt"],
+  };
+  const namespace = { type: "namespace", name: "image_gen", tools: [
+    { type: "function", name: "imagegen", inputSchema: parameters },
+  ] };
+  const plain = { type: "function", name: "plain", parameters: { type: "object", properties: { value: {type: "string"} } } };
+  try {
+    await waitFor(`${routerBase(routerPort)}/models`, router);
+    for (const model of ["commandcode/gemini-3.8-flash", "commandcode/gemini-3.7-flash", "openrouter/gemini-3.8-flash"]) {
+      for (const deferred of [false, true]) {
+        const input = [{ role: "user", content: "Schema compatibility check." }];
+        if (deferred) input.push(
+          { type: "tool_search_call", call_id: "search-schema", execution: "client", arguments: {query: "imagegen"} },
+          { type: "tool_search_output", call_id: "search-schema", execution: "client", status: "completed", tools: [namespace] },
+          { role: "user", content: "Use the discovered tools." },
+        );
+        const response = await fetch(`${routerBase(routerPort)}/responses`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${CALLER_KEY}` },
+          body: JSON.stringify({ model, input, tools: deferred ? [plain, {type: "tool_search", execution: "client"}] : [plain, namespace] }),
+        });
+        assert.equal(response.status, 200, router.testErrors());
+        await response.arrayBuffer();
+        const sent = captured.at(-1).tools;
+        assert.ok(sent.some(tool => tool.name === "plain"));
+        const imagegen = sent.find(tool => tool.name === "image_gen__imagegen");
+        assert.ok(imagegen, `${model}: image tool must be retained (deferred=${deferred})`);
+        for (const field of ["parameters", "inputSchema"]) {
+          const schema = imagegen[field];
+          assert.ok(schema, `${model}: ${field} must be retained`);
+          assert.deepEqual(schema.required, ["prompt"]);
+          assert.deepEqual(schema.properties.prompt, {type: "string"});
+          if (model === "commandcode/gemini-3.8-flash") {
+            assert.deepEqual(schema.properties.referenced_image_paths, {
+              anyOf: [{ type: "array", items: { type: "string" } }, { type: "null" }],
+            });
+            assert.deepEqual(schema.properties.num_last_images_to_include, {
+              anyOf: [{ type: "number" }, { type: "null" }],
+            });
+          } else {
+            assert.deepEqual(schema, parameters, `${model} must keep its existing schema`);
+          }
+        }
+      }
+    }
+  } finally {
+    await stopChild(router);
+    await closeServer(gateway.server);
+    rmSync(scratch, {recursive: true, force: true});
+  }
+});
+
 // #755. #708 widened the reasoning-lifecycle repair from grok-oauth to every
 // `openai`-protocol provider, so Codex now stores a reasoning item for turns on
 // Chat resellers like Command Code. Most of their thinking models are outside
@@ -13626,6 +14802,417 @@ test("an in-contract Chat route still carries its reasoning as thinking", async 
       false,
       "in-contract reasoning must not also appear as visible prose",
     );
+  } finally {
+    await stopChild(router);
+    await closeServer(gateway.server);
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+// #840. The Chat carry is not a no-op with its flags off: on a Responses-native
+// route it rewrote reasoning before a tool call into assistant `output_text`
+// and copied reasoning before an answer into the visible message as well. A
+// thinking model then reads its own past progress note as something it said
+// and repeats it. A Responses route must receive reasoning items unchanged.
+function genericResponsesReasoningFixture() {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "routing-generic-responses-reasoning-"));
+  const providersFile = path.join(dir, "generic-providers.json");
+  const userModelsFile = path.join(dir, "user-models.json");
+  writeFileSync(providersFile, `${JSON.stringify({
+    version: 1,
+    providers: [{
+      id: "responses-gateway",
+      displayName: "Responses Gateway",
+      baseUrl: "https://responses.example.test/v1",
+      adapter: "openai-responses",
+      headers: {},
+      allowPrivate: false,
+      enabled: true,
+    }],
+  })}\n`);
+  writeFileSync(userModelsFile, `${JSON.stringify({
+    version: 1,
+    models: [{
+      slug: "responses-gateway/thinker",
+      gatewayModel: "responses-gateway-thinker",
+      compHash: "responses-gateway-thinker-user-v1",
+      upstreamModel: "thinker",
+      provider: "responses-gateway",
+      listed: true,
+      displayName: "Thinker (curated)",
+      description: "Generic Responses reasoning replay fixture.",
+      priority: 100,
+      defaultEffort: "high",
+      reasoningLevels: [{ effort: "high", description: "Adaptive reasoning" }],
+      contextWindow: 131_072,
+      autoCompact: 110_000,
+      inputModalities: ["text"],
+    }],
+  })}\n`);
+  return { dir, providersFile, userModelsFile };
+}
+
+test("Responses child effort overrides survive the real API forwarder without a flat alias", async () => {
+  const upstreamBodies = [];
+  const upstream = await mockServer(async (request, response) => {
+    const body = await bodyJson(request);
+    upstreamBodies.push(body);
+    const answer = {
+      id: "resp_child_effort",
+      object: "response",
+      status: "completed",
+      model: body.model,
+      output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "child ok" }] }],
+    };
+    if (body.stream) {
+      response.writeHead(200, { "Content-Type": "text/event-stream" });
+      response.end(`data: ${JSON.stringify({ type: "response.completed", response: answer })}\n\n`);
+    } else json(response, 200, answer);
+  });
+  const fixture = genericResponsesReasoningFixture();
+  const providers = JSON.parse(readFileSync(fixture.providersFile, "utf8"));
+  providers.providers[0].baseUrl = `http://127.0.0.1:${upstream.port}/v1`;
+  providers.providers[0].allowPrivate = true;
+  writeFileSync(fixture.providersFile, JSON.stringify(providers));
+  const settingsPath = path.join(fixture.dir, "multi-agent-settings.json");
+  const settings = { version: 2, mode: "all", enabled: [], disabled: [], efforts: { "responses-gateway/thinker": "max" } };
+  writeFileSync(settingsPath, JSON.stringify(settings));
+  const forwarderPort = await openPort();
+  const env = {
+    MODEL_ROUTER_STATE_DIR: fixture.dir,
+    MODEL_ROUTER_GENERIC_PROVIDERS: fixture.providersFile,
+    MODEL_ROUTER_USER_MODELS: fixture.userModelsFile,
+    CODEX_ROUTER_QUIET: "1",
+  };
+  const forwarder = run("api-forwarder.mjs", { ...env, CODEX_ROUTER_API_PORT: String(forwarderPort) });
+  const routerPort = await openPort();
+  const router = run("router.mjs", {
+    ...env,
+    CODEX_ROUTER_PORT: String(routerPort),
+    CODEX_ROUTER_GATEWAY_BASE_URL: `http://127.0.0.1:${forwarderPort}/v1`,
+  });
+  const turn = (fields, { child = true, stream = false } = {}) => fetch(`${routerBase(routerPort)}/responses`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...(child ? { "x-openai-subagent": "fixture-child" } : {}),
+    },
+    body: JSON.stringify({
+      model: "responses-gateway/thinker",
+      stream,
+      input: [{ type: "agent_message", author: "/root", recipient: "/root/worker", content: [
+        { type: "input_text", text: "Message Type: NEW_TASK\nPayload:\n" },
+        { type: "encrypted_content", encrypted_content: "Review the fixture." },
+      ] }],
+      ...fields,
+    }),
+  });
+
+  try {
+    await waitFor(`http://127.0.0.1:${forwarderPort}/health`, forwarder, { Authorization: `Bearer ${INTERNAL_KEY}` });
+    await waitFor(`${routerBase(routerPort)}/models`, router);
+    for (const [fields, options, expected] of [
+      [{ reasoning: { effort: "low", summary: "auto" } }, { stream: true }, { effort: "max", summary: "auto" }],
+      [{ reasoning_effort: "low" }, {}, { effort: "max" }],
+      [{ reasoning: { effort: "low", summary: "auto" }, reasoning_effort: "high" }, {}, { effort: "max", summary: "auto" }],
+      [{ reasoning: { effort: "low", summary: "auto" } }, { child: false }, { effort: "low", summary: "auto" }],
+    ]) {
+      const response = await turn(fields, options);
+      const text = await response.text();
+      assert.equal(response.status, 200, `${text}\n${router.testErrors()}\n${forwarder.testErrors()}`);
+      assert.match(text, /child ok/);
+      assert.deepEqual(upstreamBodies.at(-1).reasoning, expected);
+      assert.equal(Object.hasOwn(upstreamBodies.at(-1), "reasoning_effort"), false);
+      assert.equal(upstreamBodies.at(-1).model, "thinker");
+      assert.equal(upstreamBodies.at(-1).input[0].type, "message");
+      assert.deepEqual(upstreamBodies.at(-1).input[0].content.at(-1), { type: "input_text", text: "Review the fixture." });
+    }
+    writeFileSync(settingsPath, JSON.stringify({ ...settings, efforts: {} }));
+    const unconfigured = await turn({ reasoning: { effort: "low", summary: "auto" } });
+    assert.equal(unconfigured.status, 200, await unconfigured.text());
+    assert.deepEqual(upstreamBodies.at(-1).reasoning, { effort: "low", summary: "auto" });
+
+    // The fix is on the child override, not a relaxation of the public adapter:
+    // an ordinary request with conflicting aliases must still fail locally.
+    const seen = upstreamBodies.length;
+    const invalidParent = await turn({ reasoning: { effort: "low" }, reasoning_effort: "high" }, { child: false });
+    assert.equal(invalidParent.status, 400, await invalidParent.text());
+    assert.equal(upstreamBodies.length, seen);
+  } finally {
+    await stopChild(router);
+    await stopChild(forwarder);
+    await closeServer(upstream.server);
+    rmSync(fixture.dir, { recursive: true, force: true });
+  }
+});
+
+test("built-in Responses child overrides also omit inherited flat effort aliases", async () => {
+  const models = ["meta/muse-spark-1.3", "opencode-go-responses/muse-spark-1.3-contributor"];
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), "responses-child-effort-"));
+  writeFileSync(path.join(stateDir, "multi-agent-settings.json"), JSON.stringify({
+    version: 2, mode: "all", enabled: [], disabled: [],
+    efforts: Object.fromEntries(models.map((model) => [model, "max"])),
+  }));
+  const bodies = [];
+  const gateway = await mockServer(async (request, response) => {
+    bodies.push(await bodyJson(request));
+    json(response, 200, {
+      id: "resp_builtin_child_effort", object: "response", status: "completed",
+      output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] }],
+    });
+  });
+  const routerPort = await openPort();
+  const router = run("router.mjs", {
+    MODEL_ROUTER_STATE_DIR: stateDir,
+    CODEX_ROUTER_PORT: String(routerPort),
+    CODEX_ROUTER_GATEWAY_BASE_URL: `http://127.0.0.1:${gateway.port}/v1`,
+    CODEX_ROUTER_QUIET: "1",
+  });
+  try {
+    await waitFor(`${routerBase(routerPort)}/models`, router);
+    for (const model of models) {
+      const response = await fetch(`${routerBase(routerPort)}/responses`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-openai-subagent": "fixture-child" },
+        body: JSON.stringify({ model, stream: false, input: "Review the fixture.",
+          reasoning: { effort: "low", summary: "auto" }, reasoning_effort: "low" }),
+      });
+      assert.equal(response.status, 200, `${model}: ${await response.text()}`);
+      assert.deepEqual(bodies.at(-1).reasoning, { effort: "max", summary: "auto" });
+      assert.equal(Object.hasOwn(bodies.at(-1), "reasoning_effort"), false);
+    }
+  } finally {
+    await stopChild(router);
+    await closeServer(gateway.server);
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("generic openai-responses routes downgrade Codex agent handoffs on turns and compaction", async () => {
+  const gatewayBodies = [];
+  const gateway = await mockServer(async (request, response) => {
+    gatewayBodies.push(await bodyJson(request));
+    json(response, 200, {
+      id: "resp-generic-agent-message",
+      object: "response",
+      status: "completed",
+      output: [
+        {
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text: "ok" }],
+        },
+      ],
+    });
+  });
+  const fixture = genericResponsesReasoningFixture();
+  const routerPort = await openPort();
+  const router = run("router.mjs", {
+    CODEX_ROUTER_PORT: String(routerPort),
+    CODEX_ROUTER_GATEWAY_BASE_URL: `http://127.0.0.1:${gateway.port}/v1`,
+    MODEL_ROUTER_STATE_DIR: fixture.dir,
+    MODEL_ROUTER_GENERIC_PROVIDERS: fixture.providersFile,
+    MODEL_ROUTER_USER_MODELS: fixture.userModelsFile,
+    CODEX_ROUTER_QUIET: "1",
+  });
+  const content = [
+    {
+      type: "input_text",
+      text: "Message Type: NEW_TASK\nTask name: /root/worker\nSender: /root\nPayload:\n",
+    },
+    {
+      type: "encrypted_content",
+      encrypted_content: "Inspect the generic Responses route.",
+    },
+  ];
+
+  try {
+    await waitFor(`${routerBase(routerPort)}/models`, router);
+    for (const endpoint of ["/responses", "/responses/compact"]) {
+      const response = await fetch(`${routerBase(routerPort)}${endpoint}`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${CALLER_KEY}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          model: "responses-gateway/thinker",
+          stream: false,
+          input: [
+            {
+              type: "agent_message",
+              id: "amsg_generic",
+              author: "/root",
+              recipient: "/root/worker",
+              content,
+            },
+          ],
+        }),
+      });
+      assert.equal(response.status, 200, `${endpoint}: ${await response.text()}\n${router.testErrors()}`);
+    }
+
+    assert.equal(gatewayBodies.length, 2);
+    for (const [index, body] of gatewayBodies.entries()) {
+      assert.deepEqual(body.input[0], {
+        type: "message",
+        role: "user",
+        content: [
+          content[0],
+          { type: "input_text", text: "Inspect the generic Responses route." },
+        ],
+      });
+      assert.equal(
+        body.input.some((item) => item?.type === "agent_message"),
+        false,
+        index === 0 ? "ordinary turn retained agent_message" : "compaction retained agent_message",
+      );
+    }
+  } finally {
+    await stopChild(router);
+    await closeServer(gateway.server);
+    rmSync(fixture.dir, { recursive: true, force: true });
+  }
+});
+
+for (const [label, model, generic] of [
+  ["a generic openai-responses route", "responses-gateway/thinker", true],
+  ["a built-in openai-responses route", "meta/muse-spark-1.3", false],
+]) {
+  test(`${label} replays reasoning items unchanged, never as visible text (#840)`, async () => {
+    const gatewayBodies = [];
+    const gateway = await mockServer(async (request, response) => {
+      gatewayBodies.push(await bodyJson(request));
+      json(response, 200, {
+        id: "resp-840",
+        object: "response",
+        status: "completed",
+        output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] }],
+      });
+    });
+    const fixture = generic ? genericResponsesReasoningFixture() : undefined;
+    const stateDir = fixture?.dir ?? mkdtempSync(path.join(os.tmpdir(), "responses-reasoning-"));
+    const routerPort = await openPort();
+    const router = run("router.mjs", {
+      CODEX_ROUTER_PORT: String(routerPort),
+      CODEX_ROUTER_GATEWAY_BASE_URL: `http://127.0.0.1:${gateway.port}/v1`,
+      MODEL_ROUTER_STATE_DIR: stateDir,
+      ...(fixture
+        ? {
+            MODEL_ROUTER_GENERIC_PROVIDERS: fixture.providersFile,
+            MODEL_ROUTER_USER_MODELS: fixture.userModelsFile,
+          }
+        : {}),
+      CODEX_ROUTER_QUIET: "1",
+    });
+    const reasoning = (id, text) => ({
+      type: "reasoning",
+      id,
+      summary: [{ type: "summary_text", text }],
+      content: null,
+    });
+    const TOOL_THOUGHT = "I will list the directory first.";
+    const PROSE_THOUGHT = "prior reasoning summary unavailable";
+    const SECOND_THOUGHT = "One file is present.";
+    const input = [
+      { type: "message", role: "user", content: [{ type: "input_text", text: "inspect it" }] },
+      // Reasoning, then a tool call.
+      reasoning("rs_tool", TOOL_THOUGHT),
+      { type: "function_call", call_id: "call_1", name: "shell", arguments: "{\"cmd\":\"ls\"}" },
+      { type: "function_call_output", call_id: "call_1", output: "a.txt" },
+      // Two consecutive reasoning items, then prose.
+      reasoning("rs_prose_a", PROSE_THOUGHT),
+      reasoning("rs_prose_b", SECOND_THOUGHT),
+      { type: "message", role: "assistant", content: [{ type: "output_text", text: "There is a.txt." }] },
+      { type: "message", role: "user", content: [{ type: "input_text", text: "and now?" }] },
+      // Trailing reasoning with nothing after it.
+      reasoning("rs_trailing", "Nothing follows this."),
+    ];
+
+    try {
+      await waitFor(`${routerBase(routerPort)}/models`, router);
+      const response = await fetch(`${routerBase(routerPort)}/responses`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${CALLER_KEY}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ model, stream: false, input }),
+      });
+      assert.equal(response.status, 200, `${await response.text()}\n${router.testErrors()}`);
+      const forwarded = gatewayBodies[0].input;
+
+      // Every reasoning item survives, in place, as a reasoning item.
+      assert.deepEqual(
+        forwarded.filter((item) => item?.type === "reasoning").map((item) => item.id),
+        ["rs_tool", "rs_prose_a", "rs_prose_b", "rs_trailing"],
+      );
+      assert.deepEqual(
+        forwarded.map((item) => item?.type),
+        input.map((item) => item.type),
+        "no item was inserted, merged away, or replaced",
+      );
+      // And no reasoning text leaked into a visible assistant message.
+      const visible = JSON.stringify(
+        forwarded.filter((item) => item?.type === "message" && item.role === "assistant"),
+      );
+      for (const thought of [TOOL_THOUGHT, PROSE_THOUGHT, SECOND_THOUGHT]) {
+        assert.equal(visible.includes(thought), false, `reasoning became visible text: ${visible}`);
+      }
+      assert.match(visible, /There is a\.txt\./);
+    } finally {
+      await stopChild(router);
+      await closeServer(gateway.server);
+      rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+}
+
+test("Meta Muse reasoning matrix preserves effort, summaries, tools and opaque replay", async () => {
+  const { MODEL_BY_SLUG } = await import("../src/model-registry.mjs");
+  const slugs = ["muse-wonder-1.0", "muse-ember-1.0", "muse-spark-1.3", "muse-spark-1.3-contributor",
+    "muse-spark-1.2", "muse-spark-1.2-contributor", "muse-spark-1.1"];
+  const bodies = [];
+  const output = [{ type: "reasoning", id: "rs_mock", summary: [{ type: "summary_text", text: "Checked fixture." }],
+    encrypted_content: "opaque-fixture-only" },
+    { type: "function_call", id: "fc_mock", call_id: "call_next", name: "inspect", arguments: "{}", status: "completed" }];
+  const gateway = await mockServer(async (request, response) => {
+    bodies.push(await bodyJson(request));
+    json(response, 200, { id: "resp_meta_matrix", object: "response", status: "completed", output });
+  });
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), "meta-reasoning-matrix-"));
+  const port = await openPort();
+  const router = run("router.mjs", { MODEL_ROUTER_STATE_DIR: stateDir,
+    CODEX_ROUTER_PORT: String(port), CODEX_ROUTER_GATEWAY_BASE_URL: `http://127.0.0.1:${gateway.port}/v1`,
+    CODEX_ROUTER_QUIET: "1" });
+  const replay = { type: "reasoning", id: "rs_previous", encrypted_content: "opaque-previous-fixture",
+    summary: [{ type: "summary_text", text: "Private fixture summary." }] };
+  try {
+    await waitForNodeFixture(`${routerBase(port)}/models`, router, { warmupMs: 120_000, timeoutMs: 30_000 });
+    for (const id of slugs) {
+      const model = MODEL_BY_SLUG.get(`meta/${id}`);
+      for (const { effort } of model.reasoningLevels) {
+        for (const summary of ["auto", "concise", "detailed"]) {
+          const response = await fetch(`${routerBase(port)}/responses`, {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ model: model.slug, stream: false,
+              reasoning: { effort, summary }, include: ["reasoning.encrypted_content"],
+              tools: [{ type: "function", name: "inspect", parameters: { type: "object", properties: {} } }],
+              tool_choice: "required",
+              input: [{ role: "user", content: "Inspect the fixture." }, replay,
+                { type: "function_call", call_id: "call_previous", name: "inspect", arguments: "{}" },
+                { type: "function_call_output", call_id: "call_previous", output: "fixture result" }],
+            }),
+          });
+          assert.equal(response.status, 200, `${id}/${effort}/${summary}: ${await response.clone().text()}`);
+          const forwarded = bodies.at(-1);
+          assert.deepEqual(forwarded.reasoning, { effort, summary });
+          assert.deepEqual(forwarded.include, ["reasoning.encrypted_content"]);
+          assert.deepEqual(forwarded.input.find(item => item.type === "reasoning"), replay);
+          assert.equal(forwarded.input.at(-1).output, "fixture result");
+          assert.equal(forwarded.tools[0].name, "inspect");
+          assert.equal(forwarded.tool_choice, model.requestProfile === "auto-tool-choice" ? "auto" : "required");
+          assert.deepEqual((await response.json()).output, output);
+        }
+      }
+    }
   } finally {
     await stopChild(router);
     await closeServer(gateway.server);

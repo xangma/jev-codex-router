@@ -1,19 +1,17 @@
+import { COMPATIBILITY_LAYER } from "./model-registry.mjs";
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
-  renameSync,
-  unlinkSync,
-  writeFileSync,
 } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { discoveryDisabled } from "./discovery-mode.mjs";
-import { protectPrivateFile } from "./file-security.mjs";
+import { writePrivateFile } from "./file-security.mjs";
 import { genericProviderConfigured } from "./generic-provider-readiness.mjs";
-import { isLoopbackGenericProviderEndpoint } from "./generic-provider-state.mjs";
 import { PROVIDER_SELECTION_PATH, STATE_DIR, TARGET } from "./paths.mjs";
 import {
   LISTED_MODELS,
@@ -35,24 +33,6 @@ const RETIRED_PROVIDER_ALIASES = new Map([["chatgpt-oauth", "grok-oauth"]]);
 
 function providerIds() {
   return [...PROVIDERS.keys()];
-}
-
-// A deliberate loopback bridge is different from discovering credentials or
-// remote providers. In no-discovery mode, inspect readiness only for these
-// explicitly registered, enabled routes; never touch other credential stores.
-export function explicitLoopbackGenericProviderIds(
-  providers = [...RUNTIME_PROVIDERS.values()],
-  isConfigured = genericProviderConfigured,
-) {
-  return providers
-    .filter((provider) => (
-      provider.generic === true &&
-      provider.enabled === true &&
-      provider.allowPrivate === true &&
-      isLoopbackGenericProviderEndpoint(provider.baseUrl)
-    ))
-    .filter((provider) => isConfigured(provider.id))
-    .map((provider) => provider.id);
 }
 
 // Protocol variants (registry `variantOf`) share their parent's credential and
@@ -111,10 +91,11 @@ function filterKnownProviderIds(values) {
 }
 
 export function configuredProviderIds() {
-  // No-discovery suppresses every account, keychain, CLI, and remote-provider
-  // probe. An explicitly enabled loopback bridge may check only its own local
-  // router-managed credential so a deliberate local integration can publish.
-  if (discoveryDisabled()) return explicitLoopbackGenericProviderIds();
+  // Under --no-discovery nothing counts as configured, not even keyless local
+  // backends that read no credential: "configured" feeds the default
+  // selection, the catalog, and the enable gate, and an idle install promises
+  // all of those stay empty until the operator re-runs setup.
+  if (discoveryDisabled()) return [];
   const poolAuthoritySnapshot = providerApiKeyAuthoritySnapshot();
   const configured = [];
   for (const provider of RUNTIME_PROVIDERS.values()) {
@@ -178,44 +159,47 @@ export function readProviderSelectionDetail() {
   ) {
     return { providers: providerIds(), ignored: [], degraded: undefined };
   }
-  if (!existsSync(PROVIDER_SELECTION_PATH)) {
-    return { providers: providerIds(), ignored: [], degraded: undefined };
-  }
   let parsed;
   try {
     parsed = JSON.parse(readFileSync(PROVIDER_SELECTION_PATH, "utf8"));
   } catch (error) {
+    if (error?.code === "ENOENT") {
+      try {
+        lstatSync(PROVIDER_SELECTION_PATH);
+      } catch (entryError) {
+        if (entryError?.code === "ENOENT") {
+          return { providers: providerIds(), ignored: [], degraded: undefined };
+        }
+      }
+    }
     return {
-      providers: providerIds(),
+      providers: [],
       ignored: [],
       degraded: `Unreadable provider selection ${PROVIDER_SELECTION_PATH}: ${
         error instanceof Error ? error.message : String(error)
       }`,
     };
   }
-  if (parsed?.version !== 1 || !Array.isArray(parsed.providers)) {
+  if (
+    parsed?.version !== 1 || !Array.isArray(parsed.providers)
+    || parsed.providers.some((id) => typeof id !== "string")
+  ) {
     return {
-      providers: providerIds(),
+      providers: [],
       ignored: [],
       degraded: `Invalid provider selection ${PROVIDER_SELECTION_PATH}: version/providers are invalid`,
     };
   }
   const { known, unknown } = filterKnownProviderIds(parsed.providers);
-  // An explicitly empty list is a real choice -- disabling the last provider
-  // writes `[]`, and hiding everything is supported -- so it stays empty.
-  // A non-empty list that filters down to nothing is different: this build
-  // recognizes none of the operator's choices, so their file says nothing
-  // about the providers it does have. Falling back to the no-file default
-  // leaves the install in the same coherent state as a fresh one instead of
-  // stranding it with zero routable models, and the credential-aware catalog
-  // still hides anything that cannot authenticate.
+  // A present policy grants only the known providers it actually names.
+  // Unknown choices cannot authorize unrelated routes, even if credentialed.
   if (known.length === 0 && unknown.length > 0) {
     return {
-      providers: providerIds(),
+      providers: [],
       ignored: unknown,
       degraded: `Provider selection ${PROVIDER_SELECTION_PATH} names no provider this build knows (${
         unknown.join(", ")
-      }); showing all providers until it is rewritten.`,
+      }); no built-in provider is selected until it is rewritten.`,
     };
   }
   return {
@@ -235,15 +219,10 @@ export function writeProviderSelection(values) {
   const providers = validateProviderIds(values);
   mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
   chmodSync(STATE_DIR, 0o700);
-  const temporary = `${PROVIDER_SELECTION_PATH}.tmp.${process.pid}`;
-  writeFileSync(
-    temporary,
+  writePrivateFile(
+    PROVIDER_SELECTION_PATH,
     `${JSON.stringify({ version: 1, providers }, null, 2)}\n`,
-    { encoding: "utf8", mode: 0o600 },
   );
-  protectPrivateFile(temporary);
-  renameSync(temporary, PROVIDER_SELECTION_PATH);
-  protectPrivateFile(PROVIDER_SELECTION_PATH);
   return providers;
 }
 
@@ -268,8 +247,8 @@ export function disableProvider(providerId) {
 
 // Reconcile the on-disk enable list with what this build can authenticate.
 // Reads the file directly rather than readProviderSelectionDetail(): that
-// helper falls back to "every provider" when the file is missing, when
-// SHOW_ALL_MODELS is set, or when every stored id is unknown, and feeding
+// helper falls back to "every provider" when the file is missing or when
+// SHOW_ALL_MODELS is set, and feeding
 // those virtual lists into disableProvider would create or rewrite policy
 // the operator never wrote. Discovery-disabled installs are left alone so
 // the kill-switch does not empty a stored selection by reporting nothing
@@ -290,7 +269,10 @@ export function pruneUnconfiguredProviders() {
   } catch {
     return [];
   }
-  if (parsed?.version !== 1 || !Array.isArray(parsed.providers)) return [];
+  if (
+    parsed?.version !== 1 || !Array.isArray(parsed.providers)
+    || parsed.providers.some((id) => typeof id !== "string")
+  ) return [];
 
   const { known, unknown } = filterKnownProviderIds(parsed.providers);
   const configured = new Set(configuredProviderIds());
@@ -302,13 +284,6 @@ export function pruneUnconfiguredProviders() {
       .map((id) => ({ id, reason: "no credential" })),
   ];
   if (removed.length === 0) return [];
-
-  // Only-unknown files currently read as the no-file default (show all).
-  // Deleting the file preserves that; writing [] would idle the install.
-  if (keep.length === 0 && known.length === 0) {
-    unlinkSync(PROVIDER_SELECTION_PATH);
-    return removed;
-  }
 
   writeProviderSelection(keep);
   return removed;
@@ -374,7 +349,9 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
         );
       }
       const configured = new Set(configuredProviderIds());
-      const missing = providers.filter((provider) => !configured.has(provider));
+      const active = new Set(LISTED_MODELS.map((model) => model.provider));
+      const missing = providers.filter((provider) =>
+        (COMPATIBILITY_LAYER.enabled || active.has(provider)) && !configured.has(provider));
       if (missing.length) {
         throw new Error(
           `Selected providers need persistent authentication: ${missing.join(", ")}. Run ${

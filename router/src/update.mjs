@@ -1,3 +1,4 @@
+import { readCompatibilityLayerSettings } from "./compatibility-layer-state.mjs";
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import os from "node:os";
@@ -12,22 +13,8 @@ import {
   traySupervisionPreferencePath,
 } from "./tray-supervision-preference.mjs";
 
-function embeddedMonorepoRoot(sourceRoot = SOURCE_ROOT) {
-  const candidate = path.dirname(sourceRoot);
-  return (
-    path.basename(sourceRoot) === "router" &&
-    existsSync(path.join(candidate, "ROUTER_FORK.md")) &&
-    existsSync(path.join(candidate, ".git"))
-  )
-    ? candidate
-    : undefined;
-}
-
-export const EMBEDDED_MONOREPO_ROOT = embeddedMonorepoRoot();
-export const CHECKOUT_ROOT = EMBEDDED_MONOREPO_ROOT || SOURCE_ROOT;
-
 function git(args, options = {}) {
-  const output = execFileSync("git", ["-C", CHECKOUT_ROOT, ...args], {
+  const output = execFileSync("git", ["-C", SOURCE_ROOT, ...args], {
     encoding: "utf8",
     stdio: options.inherit ? "inherit" : ["ignore", "pipe", "pipe"],
   });
@@ -40,13 +27,12 @@ function requireManagedCheckout() {
       "This installation is managed by Homebrew. Upgrade it with `brew upgrade codex-router`.",
     );
   }
-  if (!existsSync(path.join(CHECKOUT_ROOT, ".git"))) {
+  if (!existsSync(path.join(SOURCE_ROOT, ".git"))) {
     throw new Error(
       "This release is not a Git checkout. Re-run the installation command to upgrade it.",
     );
   }
   const origin = git(["remote", "get-url", "origin"]);
-  if (EMBEDDED_MONOREPO_ROOT) return;
   const configured = process.env.CODEX_ROUTER_REPOSITORY_URL;
   const allowed = new Set([
     configured,
@@ -75,7 +61,7 @@ export function localModifications() {
     .filter(Boolean);
 }
 
-export function localModificationsMessage(changes, sourceRoot = CHECKOUT_ROOT) {
+export function localModificationsMessage(changes, sourceRoot = SOURCE_ROOT) {
   const preview = changes
     .slice(0, DIRTY_PREVIEW_LIMIT)
     .map((line) => `  ${line}`)
@@ -128,20 +114,13 @@ export function currentCheckoutInstaller(
           target,
         ],
       }
-    : {
-        command: (
-          EMBEDDED_MONOREPO_ROOT && posixScript === "install"
-            ? path.join(EMBEDDED_MONOREPO_ROOT, "install.sh")
-            : path.join(SOURCE_ROOT, "bin", posixScript)
-        ),
-        args: [],
-      };
+    : { command: path.join(SOURCE_ROOT, "bin", posixScript), args: [] };
 }
 
 function installCurrentCheckout() {
   const installer = currentCheckoutInstaller();
   const result = spawnSync(installer.command, installer.args, {
-    cwd: EMBEDDED_MONOREPO_ROOT || SOURCE_ROOT,
+    cwd: SOURCE_ROOT,
     stdio: "inherit",
     env: { ...process.env, MODEL_ROUTER_TARGET: TARGET },
   });
@@ -240,6 +219,18 @@ export function installationNeedsRefresh(manifest, revision) {
   return manifest?.current?.commit !== revision;
 }
 
+// A downgrade/alternate update must not silently forget an explicit opt-out
+// and run an older installer which always provisions the Python gateway.
+export function requireCompatibilityPolicySupport(revision) {
+  if (readCompatibilityLayerSettings().enabled) return;
+  try {
+    git(["cat-file", "-e", `${revision}:src/compatibility-layer-state.mjs`]);
+  } catch {
+    throw new Error("The candidate revision cannot honor the disabled compatibility layer. " +
+      "The current checkout and service were left unchanged.");
+  }
+}
+
 export function updateCheckout({ force = false } = {}) {
   const status = checkForUpdate();
   if (!status.updateAvailable) {
@@ -250,6 +241,7 @@ export function updateCheckout({ force = false } = {}) {
     refreshTrayCompanion();
     return { ...status, updated: false, reinstalled: true };
   }
+  requireCompatibilityPolicySupport(status.available);
   requireReplaceableCheckout(force);
   let branch = git(["branch", "--show-current"]);
   if (!branch) {
@@ -285,7 +277,6 @@ export function rollbackCheckout({ force = false } = {}) {
   requireManagedCheckout();
   // A rollback checks out a different revision, so it overwrites tracked edits
   // exactly the way an update does.
-  requireReplaceableCheckout(force);
   const current = git(["rev-parse", "HEAD"]);
   let target;
   try {
@@ -297,6 +288,8 @@ export function rollbackCheckout({ force = false } = {}) {
     throw new Error("No locally cached working revision is available to roll back to.");
   }
   if (target === current) throw new Error("The rollback revision is already installed.");
+  requireCompatibilityPolicySupport(target);
+  requireReplaceableCheckout(force);
   git(["update-ref", "refs/codex-router/rollback", current]);
   try {
     restoreRevision(target);

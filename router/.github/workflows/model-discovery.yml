@@ -53,8 +53,11 @@ jobs:
           # Only secrets present in repository settings become configured
           # provider credentials. Scope them to this step so checkout, setup,
           # and npm lifecycle scripts never receive provider keys.
+          ABLITERATEDLLM_API_KEY: ${{ secrets.ABLITERATEDLLM_API_KEY }}
           AINETCAFE_API_KEY: ${{ secrets.AINETCAFE_API_KEY }}
+          AIMLAPI_API_KEY: ${{ secrets.AIMLAPI_API_KEY }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          ATLASCLOUD_API_KEY: ${{ secrets.ATLASCLOUD_API_KEY }}
           CEREBRAS_API_KEY: ${{ secrets.CEREBRAS_API_KEY }}
           CHUTES_API_KEY: ${{ secrets.CHUTES_API_KEY }}
           CLINE_API_KEY: ${{ secrets.CLINE_API_KEY }}
@@ -79,7 +82,11 @@ jobs:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           ORCAROUTER_API_KEY: ${{ secrets.ORCAROUTER_API_KEY }}
           QWEN_PLAN_API_KEY: ${{ secrets.QWEN_PLAN_API_KEY }}
+          RUNCRATE_API_KEY: ${{ secrets.RUNCRATE_API_KEY }}
           SILICONFLOW_API_KEY: ${{ secrets.SILICONFLOW_API_KEY }}
+          STANDARDCOMPUTE_API_KEY: ${{ secrets.STANDARDCOMPUTE_API_KEY }}
+          STEPFUN_API_KEY: ${{ secrets.STEPFUN_API_KEY }}
+          STEPFUN_API_CN_KEY: ${{ secrets.STEPFUN_API_CN_KEY }}
           TOGETHER_API_KEY: ${{ secrets.TOGETHER_API_KEY }}
           VENICE_API_KEY: ${{ secrets.VENICE_API_KEY }}
           XAI_API_KEY: ${{ secrets.XAI_API_KEY }}

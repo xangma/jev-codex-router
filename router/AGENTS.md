@@ -8,6 +8,22 @@
 - Use its impact analysis and risk-proportional verification before calling such
   work complete. Skip it for factual replies and obviously isolated trivial
   edits.
+- Record a user-visible change as a **changelog fragment**, not as an edit to
+  `CHANGELOG.md`: write the bullet to `changelog.d/<short-slug>.md` and leave
+  `CHANGELOG.md` alone. `node scripts/assemble-changelog.mjs` folds every
+  fragment into `## Unreleased` at release; `npm run check` validates them.
+  `changelog.d/README.md` has the format and the reasoning.
+
+  This is not a style preference. Editing `CHANGELOG.md` directly puts every
+  pull request on the same line of the same file, and while `.gitattributes`
+  carries `CHANGELOG.md merge=union` to resolve that, **GitHub's server-side
+  merge does not run `.gitattributes` merge drivers**. A pull request that
+  collides only on `CHANGELOG.md` therefore reports CONFLICTING on github.com
+  while merging cleanly on a maintainer's machine, and every merge to `main`
+  re-conflicts every other open pull request. Never read that status as
+  evidence of a substantive conflict without checking which files both sides
+  actually touched. The union driver stays for pull requests opened before
+  fragments landed.
 
 These instructions apply when a user asks an agent to install this repository.
 
@@ -76,9 +92,9 @@ user.
    shares its stored key and is enabled and disabled with it automatically;
    never select or toggle it separately. Command Code uses its stored or
    environment API key; it has no router-managed CLI sign-in path. The
-   catalog-only providers `groq`, `together`, `fireworks`,
-   `cerebras`, `mistral`, `nvidia-nim`, `siliconflow`, `huggingface`,
-   `gemini-api`, `github-copilot`, `chutes`, `orca`, and `vertex` are also selectable, but they ship no
+   catalog-only providers `abliteratedllm`, `aimlapi`, `atlascloud`, `groq`, `together`, `fireworks`,
+   `cerebras`, `mistral`, `nvidia-nim`, `obscurify`, `runcrate`, `siliconflow`, `huggingface`,
+   `gemini-api`, `github-copilot`, `chutes`, `orca`, `standardcompute`, `llmtr`, and `vertex` are also selectable, but they ship no
    preselected models: after
    the credential is stored, the user must run `bin/curate-models PROVIDER` in an
    interactive terminal to choose models. Vertex uses Application Default
@@ -628,6 +644,10 @@ The service definition still looked correct at every glance.
    That keeps caller-capability rotation/recovery from swapping generations
    underneath an unmanaged foreground router. Direct `src/start.mjs` remains the
    OS-service payload; do not route the managed service through the lifetime lock.
+   Being unmanaged, the foreground supervisor never claims the Windows
+   service-process record: `src/foreground-start.mjs` calls
+   `markForegroundSupervisor()` before it imports `src/start.mjs`, because that
+   record only accepts a command line that names `src/start.mjs`.
 3. **A silent environment adopts the recorded proxy.**
    `inheritedProxyEnvironment()` in `src/proxy-environment.mjs` reads the
    install manifest, and `src/start.mjs` applies it to `process.env` before it
@@ -645,7 +665,8 @@ The service definition still looked correct at every glance.
    normal start reaches the managed service layer, Windows matches POSIX, and
    explicit foreground startup cannot boot while another service lifecycle
    operation owns the shared lock. The same file keeps the silent-environment
-   proxy restore regression.
+   proxy restore regression. `test/startup-cleanup.test.mjs` boots the
+   foreground entry past the Windows service-process record.
 
 ## The gateway is restarted in place; the router is not taken down with it
 
@@ -717,19 +738,33 @@ and every client saw a bare "Connection error" naming nothing.
    wheel-availability floor. `scripts/verify-zai-litellm-usage.mjs` exercises
    the pinned LiteLLM bridge with synthetic authoritative usage on every Python
    lock job.
-9. **Z.ai Responses streams need a post-LiteLLM message-envelope repair.**
-   Live GLM-5.3 traffic through LiteLLM 1.96 can finish a reasoning item and
-   then emit `response.output_text.delta` for the assistant message without the
-   required `response.output_item.added` / `response.content_part.added`
-   envelope. The same malformed stream can reuse reasoning's `output_index=0`
-   for the message and close the message with a `reasoning_text` content part.
-   `src/zai-responses-compat.mjs` repairs only that Z.ai event-stream shape
-   after LiteLLM translation: valid streams remain byte-identical, native
-   OpenAI traffic is never attached to the transform, and provider reasoning
-   must never be copied into assistant-visible message content. A real Codex
-   live probe is the regression oracle: no `OutputTextDelta without active
-   item` warnings and the message occupies the next output index after
-   reasoning.
+9. **Chat Completions Responses streams need a post-LiteLLM message-envelope
+   repair.** When the first upstream chunk carries reasoning, LiteLLM 1.96
+   finishes a reasoning item and then emits `response.output_text.delta` for
+   the assistant message without the required `response.output_item.added` /
+   `response.content_part.added` envelope. It reuses the reasoning item's
+   `output_index=0` for the message and closes it with a `reasoning_text`
+   content part. In a tool turn it also closes an empty message that it never
+   opened, after the function call. First seen on Z.ai GLM-5.3. It was
+   reproduced live on OpenRouter (`mimo-v2.6-flash`,
+   `stealth/space-bunny-alpha`, 2026-09-24) and offline against the pinned
+   LiteLLM with a synthetic upstream, so the shape comes from the bridge and
+   not from any one provider.
+   `messageEnvelopeCompatTransform` in `src/zai-responses-compat.mjs` therefore
+   attaches to every `protocol: "openai"` (default) route. Exclusions: direct
+   DeepSeek, which has its own bridge repair; `openai-responses` providers,
+   which skip the bridge; and native traffic. Anthropic Messages routes are
+   excluded too, because they arrive message-first and no capture shows this
+   shape there, so widening to them needs one. Rules: an unchanged block is
+   relayed as the exact bytes that arrived. A frame that is not valid UTF-8
+   switches the stage off for the rest of the response. Content parts of an
+   item opened as something other than a message are never adopted. Provider
+   reasoning must never be copied into assistant-visible message content. The
+   regression oracle is a real Codex live probe: no `OutputTextDelta without
+   active item` errors, and the message takes the next output index after the
+   reasoning item. The router case is "router gives OpenRouter Chat
+   Completions text a message envelope after reasoning" in
+   `test/routing.test.mjs`.
 10. **LiteLLM custom-tool streaming uses a mixed lifecycle.** LiteLLM 1.96
    converts Responses `type: "custom"` tools into Chat Completions functions
    whose one required string property is `content`. On the return stream it can
@@ -760,6 +795,39 @@ and every client saw a bare "Connection error" naming nothing.
    loop, the bound, the window, the backoff) and `test/gateway-restart.test.mjs`
    (end to end: a stand-in gateway exits 1 mid-request, the service does not,
    and the router is still serving afterwards).
+
+## The router port opens before the gateway is healthy
+
+`src/start.mjs` used to spawn the router only after LiteLLM passed its health
+check, so every service restart closed the client-facing port for the whole cold
+start. Codex's own retries ran out inside that window and it reported
+`stream disconnected before completion: Connection refused`.
+
+1. **The router is spawned with the forwarders, before any dependency wait.**
+   Do not move it back behind the gateway to simplify startup; that reintroduces
+   the outage on every restart.
+2. **`ready` still means the whole stack is healthy.** The router's `/health`
+   answers 503 with `degraded` until its dependencies are reachable, so startup,
+   Antigravity promotion, and `waitForRouterHealth` keep their meaning. An open
+   port is not readiness.
+3. **A router that dies during startup ends startup at once.** The dependency
+   waits do not watch it, so they race its exit. Without that, a router that
+   cannot bind leaves the service waiting out the gateway's allowance.
+4. **Native turns are never held, and a routed request waits only for what its
+   route uses.** Routed requests wait in `src/startup-dependency-gate.mjs` for
+   the services `routeExecution` names, so a direct Responses provider never
+   waits on LiteLLM. Embeddings and decisions wait for the API forwarder they
+   call. The gate is off unless the supervisor sets
+   `CODEX_ROUTER_STARTUP_HOLD_MS`, because a router started on its own has
+   nothing bringing those dependencies up.
+5. **The gate covers startup only.** Each dependency latches open on its first
+   healthy probe or when the bound runs out, and never closes again. A caller
+   must recheck its abort signal after the wait. A later gateway crash
+   belongs to the gateway supervisor. Do not reuse the gate to ride out crashes:
+   Codex retries on its own and the holds would multiply.
+6. **Coverage.** `test/startup-restart-gap.test.mjs` drives the real `start.mjs`
+   against a stand-in gateway whose cold start the test controls, and
+   `test/startup-dependency-gate.test.mjs` holds the gate's contract.
 
 ## Requests to install or expose more models
 
@@ -795,7 +863,20 @@ to ship tested support to every installer.
 5. Local curation writes protected `user-models.json` state and survives router
    updates. Never edit the checked-in `config/` registry tree merely to
    satisfy one machine's
-   request. The provider's own `/v1/models` endpoint alone decides which
+   request. To delete a locally curated model, run
+   `./bin/curate-models PROVIDER --remove ID1,ID2 --apply`, which prunes the
+   overlay and republishes every installed client. Removal only ever touches
+   `user-models.json`: a checked-in route cannot be deleted this way, and an
+   entry the registry merge skipped is still removable by its upstream id.
+   Pass `--dry-run` to see which entries a run would add or remove without
+   writing anything. `--no-apply` is *not* a rehearsal — it persists the
+   overlay and defers only publication, so a removal under it really deletes.
+   The Control Center offers the same removal per route: a locally curated
+   route is tagged `Local` and carries a delete control, which asks the router
+   to resolve the slug against the overlay rather than deriving an upstream id
+   in the renderer. The snapshot marks those routes with `local: true`, from
+   `LOCAL_MODEL_SLUGS` in `src/model-registry.mjs` — the merge is the only
+   place that still knows which side a route came from. The provider's own `/v1/models` endpoint alone decides which
    models exist. Interactive curation asks for each new model's context
    window, image support, and reasoning efforts (so the user can switch
    effort in the picker); the deterministic `--models` form takes
@@ -871,23 +952,23 @@ so the unit of evidence is always the slug, never the model name.
    failure, and a stale `checking` record is retryable. Explicit registry-v1
    routes are settled decisions and are never re-opened by this local probe;
    registry-v2 routes need no compatibility probe.
-2. `multi-agent-proofs.json` is diagnostic application evidence only. Local
-   `candidate`, and legacy `experimental` / `proven`, records cannot change the
-   catalog's `multi_agent_version`, managed agent definitions, or any client
-   route. `applySubagentProofs` deliberately returns the registry capabilities
-   unchanged. An unreadable proofs file therefore authorizes and promotes
-   nothing.
+2. `multi-agent-proofs.json` is diagnostic history only. Local records,
+   including `candidate`, `experimental`, `proven`, and historical `verified`,
+   never grant or revoke subagent capabilities. Publication uses registry
+   capabilities and explicit operator selection through
+   `applyMultiAgentCapabilities`; unreadable diagnostic history changes
+   neither.
 3. The compatibility probe is not the native collaboration proof. It does not
    exercise Codex's encrypted child payload relay, a marker-return spawn, or a
    same-thread follow-up. A successful ordinary chat/tool request must never be
    presented as evidence that the model can hold the native v2 child role.
-4. Only the exact checked-in registry route may assert v2. The route's slug,
-   provider, and upstream model must match an accepted artifact under
-   `v2_agent/`, and the accepted artifact and `multiAgentVersion: "v2"` change
-   land in the same pull request. CI enforces the implication in both
-   directions for every post-workflow promotion. Six exact Kimi/Grok route
-   identities certified before the artifact gate are grandfathered; changing
-   any part of one identity loses that exception.
+4. Only the exact checked-in registry route may assert shipped v2
+   certification. The route's slug, provider, and upstream model must match an
+   accepted artifact under `v2_agent/`, and the accepted artifact and
+   `multiAgentVersion: "v2"` change land in the same pull request. CI enforces
+   the implication in both directions for every post-workflow promotion.
+   Six exact Kimi/Grok route identities certified before the artifact gate
+   are grandfathered; changing any part of one identity loses that exception.
 5. `control subagents verify [SLUG ...]` re-researches explicitly (foreground,
    about two requests per unknown candidate); with no slugs it sweeps the
    enabled list. Select-all and mode changes never trigger probes. Provider,
@@ -937,16 +1018,14 @@ so the unit of evidence is always the slug, never the model name.
    Codex collaboration: tool calls work, encrypted subagent payload relay works
    without disclosure, a marker-return spawn succeeds, and a same-thread
    follow-up succeeds. Otherwise omit it and retain conservative v1 behavior.
-   The registry is not the only way a route reaches v2. The operator's own
-   selection promotes it — `subagents mode selected` plus `subagents set <slug>
-   on`, or `mode all` — and so does a completed local verification of all five
-   checks recorded in `multi-agent-proofs.json`. Selection is the ordinary path
-   and the one the Control Center switch uses; the registry exists so nobody
-   has to select a proven route by hand. None of this loosens the gate: an
-   explicit `off` beats every mode, a hidden model is never promoted, a partial
-   verification or a mismatched slug promotes nothing, the legacy diagnostic
-   statuses promote nothing, and only the pull request that moves the registry
-   entry may accept a `v2_agent/` application. Read
+   The operator's own selection can also offer a route as v2 — `subagents mode
+   selected` plus `subagents set <slug> on`, or `mode all`. Selection is intent,
+   not certification, and is the ordinary path the Control Center switch uses.
+   The registry exists so nobody has to select a proven route by hand. An
+   explicit `off` beats every mode and a hidden model is never promoted. Local
+   diagnostic records, including historical `verified` records, never grant or
+   revoke this role. Only the pull request that moves the registry entry may
+   accept a `v2_agent/` application. Read
    `docs/SUBAGENT-CERTIFICATION.md` in full before changing
    `src/subagent-*.mjs`, `src/multi-agent-state.mjs`, `v2_agent/`, or the
    Subagents column — it records which questions have already been answered at
@@ -1354,6 +1433,11 @@ route a free model, but `defaultProviderIds()`, the no-argument setup path,
 operator did not ask. Never check in a paid model ID or silently turn on an
 anonymous endpoint during installation.
 
+A present provider-selection file that cannot be read or interpreted selects
+no built-in providers and reports the existing repair diagnostic. Unknown IDs
+grant no additional routes; pruning must retain an explicit empty selection
+rather than deleting it into the older no-file compatibility default.
+
 Which free IDs a reseller gateway serves is decided by `anonymousModelAllowed`
 in `src/model-registry.mjs`, never by the registry fragment alone, and the
 `ANONYMOUS_ENDPOINTS` table beside it is the reason a fragment edit cannot
@@ -1361,6 +1445,54 @@ point a credential-free provider at a model somebody would be billed for.
 `opencode-free` and `kilo-free` each expose a large free subset picked out by a
 naming rule that changes without notice, so neither ships that subset: discovery
 filters the provider's live `/models` response and the user curates locally.
+
+Being listed in that response does not mean the id will answer. OpenCode serves
+most of its free tier only to its own client and refuses everything else with
+`FreeTierError: OpenCode's free tier can only be used from within OpenCode`,
+whatever headers the caller sends. Those ids are named in
+`OPENCODE_FREE_CLIENT_GATED` in `src/opencode-curation.mjs`, and curation
+refuses them the same way it refuses an unverified protocol -- a route that
+cannot serve its first request must not become a picker entry. Record the gate
+per id against a live probe, never as a blanket provider rule: ids on the same
+endpoint differ, and `deepseek-v4-flash-free` cleared the gate on the run that
+found the rest of them blocked. The refusal reaches only a fresh candidate; an
+id the operator already curated still resolves to its documented route, because
+curation never takes a model out of a user's configuration.
+
+Do not try to get past that gate. The restriction is the provider's access
+policy, stated in its own error, so reproducing whatever identifies OpenCode's
+client would be circumventing it rather than fixing a compatibility problem.
+
+## `free/auto` is one picker entry over a pool of anonymous free models
+
+`config/free/auto.json` publishes exactly one listed model, `free/auto`. Its
+members are generated at registry load by `withFreePoolMembers`
+(`src/model-registry.mjs`) from `src/free-pool-catalog.mjs`. They are unlisted,
+so they must never reach the picker, `/v1/models`, Cursor, DSH or Gemini
+publication. `test/free-pool-router.test.mjs` asserts this.
+
+- **Endpoints.** Members use only the two documented anonymous endpoints
+  pinned in `ANONYMOUS_ENDPOINTS`: Kilo's `:free` gateway and the OpenCode Zen
+  free lane. Do not add a member that needs a key, a borrowed credential, a
+  spoofed client header, or anything else that identifies as another product.
+  OpenCode ids in `OPENCODE_FREE_CLIENT_GATED` or `OPENCODE_FREE_WITHDRAWN` are
+  filtered out of the lane by `openCodeFreeIdRefused`.
+- **Walking the pool.** `src/router.mjs` walks the members under the same rule
+  as model failover: only before the first relayed byte. A member that streamed
+  text keeps the turn. `classifyFreePoolFailure` in `src/free-pool.mjs` decides
+  whether a failure moves the turn on and for how long it drains. An ordinary
+  400 is returned as it is.
+- **Drains.** Drains live in `free-pool-drains.json`, never in
+  `provider-cooldowns.json`. A drained free member must not cool down the
+  user's own `kilo-free` or `opencode-free` routes.
+- **Refresh.** `./bin/control free-pool refresh` and the daily start-up refresh
+  run only once `free` is explicitly enabled and
+  `MODEL_ROUTER_FREE_POOL_REFRESH` is not `0`, so tests make no network calls.
+  A refresh that fails for one lane keeps that lane's last good list.
+- **Usage.** Usage rows carry `freePool` and `freePoolReason` through
+  `usageDiagnosticMetadata`. The Control Center reads them through
+  `control free-pool status` (the `getFreePool` IPC) and never directly from
+  the network.
 
 ## Ox Alpha became GLM-5.3-Flash on OpenCode Go
 
@@ -1492,48 +1624,41 @@ a bridge **engine** for other text-only models as well, so a future Flash route
 on a new reseller is sourced from that reseller's own catalog rather than
 inherited from this paragraph.
 
-## Union Alpha on OpenCode Go Messages must compact above the tool floor
+## OpenCode Go Messages hops must fit Console Go's own limits
 
-OpenCode publishes Union Alpha (`union-alpha` on `/zen/go/v1/messages`) with a
-262,144-token window and a 131,072-token output. Compact-at-window-minus-output
-is 131,072. Console Go also tokenizes independently of Codex and 400s when the
-prompt plus completion does not fit any backend (`Prompt too long … including
-the completion`, later `about 434983 tokens estimated` against 262,144). That
-is not quota and not a truncated tool-call repair. Do not classify it as
-`out_of_usage`. Do not invent effort rungs: OpenCode documents reasoning but
-publishes `reasoning_options=[]`, so the stored ladder stays the conservative
-single `high`.
+Console Go tokenizes independently of Codex and 400s when the prompt plus
+completion does not fit any backend (`Prompt too long … including the
+completion`, later `about 434983 tokens estimated` against 262,144). That is
+not quota and not a truncated tool-call repair. Do not classify it as
+`out_of_usage`.
 
-Do not compact below the unavoidable Desktop prefix. Live Union Alpha turns
-report ~88–108k cached input tokens from the tool list alone. Compact-at-80,000
-therefore fired after every skill read, kcr2 kept a 1,024-byte source excerpt,
-and the model re-read ImageGen in a loop. The checked-in route keeps the
-advertised 262,144 window and compacts at 180,000, above that floor. The
-Messages hop always sends `max_tokens` / `max_output_tokens` at 32,768 —
-OpenCode's own completion reserve — including when Codex omitted the field,
-so a compact request cannot re-reserve the model's advertised 131,072 output.
-The catalog publishes that same 32,768 as `maxOutputTokens` (OpenCode client
-`limit.output`) so a local `rendered + output > window` check cannot refuse a
-prompt the hop would have accepted. Do not copy that cap onto OpenRouter or
-Cline Union Alpha routes without their own evidence.
+Do not compact below the unavoidable Desktop prefix. Live turns report
+~88–108k cached input tokens from the tool list alone, so a compact threshold
+under that floor fires after every skill read, kcr2 keeps a 1,024-byte source
+excerpt, and the model re-reads the file in a loop. A route that measured a
+completion reserve smaller than its advertised output publishes that reserve
+as `maxOutputTokens` (OpenCode client `limit.output`) so a local
+`rendered + output > window` check cannot refuse a prompt the hop would have
+accepted. Do not copy a measured cap onto another provider's route without
+that route's own evidence.
 
-OpenCode's tokenizer can still count a thread above 262,144 when Codex reports
-~90–120k. Compact overflow may retry a larger-window model, including a
-same-family OpenCode Go 1M route such as `opencode-go/glm-5.3-flash`, without
-recording a provider cooldown. Compact failures are translated to
-`context_length_exceeded` rather than echoing LiteLLM's model-group wrapper.
-Ordinary turns still never swap on HTTP 400. If nothing configured can hold
-the prompt, start a new Codex task. Do not copy this hop onto turn failover.
+OpenCode's tokenizer can still count a thread above its advertised window when
+Codex reports far less. Compact overflow may retry a larger-window model,
+including a same-family OpenCode Go 1M route such as
+`opencode-go/glm-5.3-flash`, without recording a provider cooldown. Compact
+failures are translated to `context_length_exceeded` rather than echoing
+LiteLLM's model-group wrapper. Ordinary turns still never swap on HTTP 400. If
+nothing configured can hold the prompt, start a new Codex task. Do not copy
+this hop onto turn failover.
 
 Console Go also 400s when a single `messages[N].content` exceeds 2,500,000
 characters. A live ImageGen function_call_output (1536×1024 PNG, 2.03 MiB,
-2,707,238-character data URL) was stored by Codex, then the next Union Alpha
-turn failed with `messages[9].content exceeds maximum length of 2500000`.
-The Chat Completions image hoist keeps those bytes and still overflows. The
-OpenCode hop replaces an oversized image payload with a labeled stub so the
-turn can finish; it does not invent image bytes and does not copy this cap
-onto OpenRouter or Cline. This is not `context_length_exceeded` and is not
-quota.
+2,707,238-character data URL) was stored by Codex, then the next turn failed
+with `messages[9].content exceeds maximum length of 2500000`. The Chat
+Completions image hoist keeps those bytes and still overflows. The OpenCode
+hop replaces an oversized image payload with a labeled stub so the turn can
+finish; it does not invent image bytes and does not copy this cap onto
+OpenRouter or Cline. This is not `context_length_exceeded` and is not quota.
 
 ## A provider whose models each name their own endpoint
 
@@ -1847,13 +1972,12 @@ runs against the real `CODEX_HOME`, and traffic gets a local
    capture and the doctor's staleness probe use only `debug models --bundled`
    while the switch is set. `test/doctor-idle.test.mjs` proves the bare form
    never spawns.
-5. A corrupt `discovery-mode.json` deliberately reads as discovery **on** —
-   the opposite direction of the vision-bridge precedent, which fails toward
-   off. There the risk is spending quota nobody approved; here the marker
-   only ever exists on a machine that installed with `--no-provider`, where
-   resuming reads finds no credentials to spend, while failing toward "off"
-   on a credentialed install would silently blind every provider over one
-   damaged file. `test/discovery-mode.test.mjs` pins the choice.
+5. An unreadable, corrupt or unrecognized `discovery-mode.json` keeps discovery
+   **off** and reports how to choose the mode again. Other CLIs' credentials
+   and retained router keys may already exist on an idle installation; damage
+   to its policy cannot authorize reading them. A missing marker retains the
+   legacy default, and explicit environment overrides remain authoritative.
+   `test/discovery-mode.test.mjs` pins these distinctions.
 
 ## The `codex` shim is opt-in and must never break `codex`
 
@@ -1920,17 +2044,35 @@ merely failing them.
    bytes, and replaying it appends a second response to a stream the client is
    reading. `test/native-retry.test.mjs` asserts the caller received the partial
    stream exactly once.
-2. Only failures where an intermediary never obtained a response qualify: 502,
-   503, 504, Cloudflare's 520-524, and connect-level socket errors. Do not add
-   429 — it is rate limiting, its `Retry-After` is relayed, and sleeping for the
-   upstream's suggested delay is the hang the bound exists to prevent. Do not
-   add 4xx, and do not add 500, where the origin ran and a repeat risks a second
-   execution.
+2. A generation POST additionally needs positive pre-send evidence. Node's
+   exact pre-TLS `ECONNRESET` is unsent evidence, even without `syscall`, because
+   HTTP bytes cannot cross an unestablished TLS connection. Its `host` field
+   must survive diagnostics. `test/pre-tls-retry.test.mjs` exercises real direct
+   and HTTP CONNECT handshakes, request execution counts, and replay gates.
+   A generic reset,
+   missing response headers, 502/503/504, or Cloudflare 520-524 does not prove
+   the origin never executed the request. The default `at-most-once` policy
+   refuses ambiguous automatic replay; safe methods retain bounded transport
+   retries. `CODEX_ROUTER_NATIVE_RETRY_POLICY=availability` explicitly permits
+   uncertain transport delivery before client output. Every received HTTP
+   response is returned intact without retry, regardless of method or policy.
+   Reject native generation redirects before following one can misclassify a
+   later connect failure as unsent. Recheck delivery, abort and total-budget
+   gates after backoff. See
+   `docs/native-generation-retries.md` and `test/retry-delivery-boundary.test.mjs`.
 3. Keep the bound small. Codex retries roughly five times on its own and the
    two loops multiply, so the router's share (2 retries, 250ms then 750ms) has
    to keep the product a fast failure. A retry is also only *started* while the
-   request has been cheap so far — a five-second budget, because a 504 the edge
-   spent half a minute producing, or a connect timeout, must not be tripled.
+   request has been cheap so far - a transport failure that took half a minute
+   must not be tripled, so the budget refuses it. A connect timeout is the one
+   retryable failure that is *bounded* rather than slow: the dispatcher caps it
+   (`CODEX_ROUTER_CONNECT_TIMEOUT_MS`, 3s by default, see
+   `src/fetch-transport.mjs`), and the default budget is derived from that same
+   bound (`3 x connectTimeout`), so three bounded attempts plus backoff still
+   fit the worst case one undici-default attempt used to cost. Never fix that
+   budget to a constant again: a fixed five-second budget against undici's
+   ten-second connect default made every connect timeout in the retryable set
+   unreachable, and 454 of them were relayed as 502s on 2026-09-21.
    `CODEX_ROUTER_NATIVE_RETRIES`, `CODEX_ROUTER_NATIVE_RETRY_BACKOFF_MS`, and
    `CODEX_ROUTER_NATIVE_RETRY_BUDGET_MS` tune it; `0` disables it.
 4. The request body must stay replayable: encode it into a Buffer once, above
@@ -1965,9 +2107,9 @@ purpose; several of them exist because the obvious wider version is wrong.
    `out_of_usage`, a 402, or a 429 whose `Retry-After` exceeds sixty seconds. Do
    not add 401 or 403 — a swap would hide the rejected credential that is the
    only thing worth telling the operator. Do not add 404 or 400, which are
-   deterministic. Do not add 5xx: `upstream-retry.mjs` already absorbs the
-   transient shapes, and masking a provider outage costs an incident somebody
-   would want to see. Do not lower the 429 threshold; trading a twenty-second
+   deterministic. Do not add generic 5xx: received HTTP responses are returned
+   intact, and masking a provider outage costs an incident somebody would want
+   to see. Do not lower the 429 threshold; trading a twenty-second
    wait for a cold prompt cache is a bad deal for the rest of the session.
    Entitlement failures are classified **before** quota ones and never swap,
    because "upgrade your plan" appears in both vocabularies and no other
@@ -1993,8 +2135,8 @@ purpose; several of them exist because the obvious wider version is wrong.
    Compaction is the one exception: a context-length 400 on
    `/responses/compact` may retry a larger-window model, including a
    same-family sibling, without recording a cooldown. Ordinary turns still
-   never swap on 400 and still never hop inside the family. See "Union Alpha
-   on OpenCode Go Messages compacts below window-minus-output".
+   never swap on 400 and still never hop inside the family. See "OpenCode Go
+   Messages hops must fit Console Go's own limits".
 5. **A cooldown is only ever a window the provider itself named.** Derived from
    `Retry-After`, `cooldownUntil`, or a wall-clock reset the provider stated in
    its own refusal body — Z.ai's Coding Plan sends "Your limit will reset at
@@ -2241,9 +2383,28 @@ retry rules on the shared path.
   `summary`, so visible text can be the only replay that survives there. Weigh
   the two separately rather than making either the house style. Remove only successfully carried
   reasoning runs so plaintext cannot also become a user message. Do not mutate
-  source items or change other native Responses routes. Keep this policy shared
+  source items or change other native Responses routes: the carry runs only on
+  Chat Completions routes, and every `openai-responses` provider, generic ones
+  included, receives its reasoning items unchanged. The helper is not a no-op
+  with its flags off — it turned reasoning into visible `output_text` there
+  (#840). Keep this policy shared
   between hops without applying direct DeepSeek sampling parameters to resellers.
   Command Code's schema-strict `/alpha/generate` fallback remains separate.
+- Grok OAuth is the Responses-native case of the same rule. xAI returns each
+  turn's reasoning as an opaque `encrypted_content` item, and grok-4.7 keeps
+  reasoning through a tool loop only when that item comes back. Without it the
+  model stops reasoning from about the third round, plans in visible text, and
+  can repeat one progress sentence for minutes (live A/B, 23 September 2026:
+  carried 24/24 steps reasoned; dropped or summary-only 0/18 from step 3). The
+  Chat hop through LiteLLM cannot carry the item, so
+  `src/grok-reasoning-carry.mjs` keeps a completed response's certified
+  reasoning items in the forwarder, keyed by the conversation and the call ID
+  of its first tool call, and `toResponsesRequest` puts them back in front of
+  the same calls. They are xAI's own bytes, never router-authored text. A miss
+  (restart, eviction, rewritten history) sends no reasoning, exactly as before;
+  failed or incomplete responses are never remembered.
+  `CODEX_ROUTER_GROK_REASONING_CARRY=0` turns it off. Coverage lives in
+  `test/grok-reasoning-carry.test.mjs`.
 
 Regression coverage lives in `test/deepseek-responses-routing.test.mjs`,
 `test/namespace-relay-custom.test.mjs`, `test/chat-reasoning.test.mjs` and the
@@ -2310,8 +2471,8 @@ xAI and Codex has its own idle limit. The router's post-prologue stall guard
    the forwarder's xAI pool from that one value. Compaction is a hop too: it is
    not streamed, so its headers arrive only after the whole generation, and it
    uses the same pool and deployment bound as a turn. A new hop on the Grok path
-   takes its bound from there. The shared Undici pool keeps its default for
-   every other provider.
+   takes its bound from there. Local Ollama uses its own pool sized from
+   MODEL_ROUTER_LOCAL_TIMEOUT; other providers keep the shared Undici default.
 2. **Codex's idle timer is fed a lifecycle event, never a comment.** Codex
    abandons a stream after five minutes without a parsed data event and sends
    the whole turn again, which bills the provider twice; an SSE comment or a
@@ -2321,9 +2482,16 @@ xAI and Codex has its own idle limit. The router's post-prologue stall guard
    never after a terminal event, and as the last pipeline stage so no router
    transform parses it. It never carries text, reasoning, or a tool item: the
    rule against router-authored transcript content stands.
-3. **Only Grok OAuth routes get either.** Other providers keep their stall bound
-   and receive no heartbeat. Widening either needs the same proof: a router test
-   that a silent stream survives, and one that another route is unchanged.
+3. **Only Grok OAuth gets the heartbeat.** Local Ollama gets long-idle
+   transport sized from its configured timeout without a heartbeat.
+   Z.ai Coding Plan (`zai-coding`) has its own post-reasoning idle deadline:
+   `CODEX_ROUTER_ZAI_CODING_STREAM_STALL_MS`, three minutes, capped at four
+   minutes so shared transport and client idle limits remain longer. Its
+   headers-only prelude and parser bounds are unchanged, and it receives no
+   heartbeat. Other providers keep their stall bound. Widening a route needs
+   a router test that a reasoning pause survives, one that another route is
+   unchanged, and cancellation and deadline coverage without replaying a
+   visible response.
 4. Coverage lives in `test/grok-stream-timeouts.test.mjs`,
    `test/responses-heartbeat.test.mjs`, `test/fetch-transport.test.mjs`, and the
    Grok cases in `test/empty-completion-router.test.mjs`.
@@ -2454,8 +2622,9 @@ every Chat Completions route (measured on `commandcode/hy4-preview` and
    `src/grok-reasoning-summary-compat.mjs` attaches the lifecycle repair to
    every provider whose `protocol` is Chat Completions (`openai`, the default)
    **or Anthropic Messages** (`anthropic`). LiteLLM still sets
-   `use_chat_completions_api: true` for Anthropic routes, so Union Alpha and
-   `commandcode-messages` arrive as the same message-first hashed summary
+   `use_chat_completions_api: true` for Anthropic routes, so
+   `opencode-go-messages` and `commandcode-messages` arrive as the same
+   message-first hashed summary
    stream. Direct `deepseek` is excluded because
    `DeepseekToolMessageCompatTransform` already repairs its bridge, and
    `openai-responses` providers skip this bridge. Widening it to another
@@ -2464,7 +2633,7 @@ every Chat Completions route (measured on `commandcode/hy4-preview` and
    `content_part.done` `reasoning_text` before `output_text.done`. That close
    is thinking leaking onto the message part, not the end of the answer:
    rewriting it to `output_text` while text is still arriving truncates the
-   visible reply (Union Alpha stopped at `Union Alpha (`). Drop the premature
+   visible reply (a live identity answer stopped mid-sentence). Drop the premature
    close and only rewrite one that follows a grown `output_text.done`. The
    drop must still apply when no `reasoning_summary_text.delta` has opened
    the repair — a live ImageGen turn streamed the prefix, closed as
@@ -2477,13 +2646,11 @@ every Chat Completions route (measured on `commandcode/hy4-preview` and
    `The skill is loaded. This is a single concept-sheet generation: a
    GTA-style AAA` as `final_answer`. Hold the done event until the part
    close; if its text is the thinking or a prefix of it, withhold so
-   empty-completion retries. A held done that LiteLLM then closes as
-   `output_text` is still truncated when the snapshot is a mid-clause cut
-   (`I'll use the image generation` after the 14:12 empty-completion retry).
-   Punctuated answers stay answers. A single token with no whitespace
-   (`CODEX_ROUTER_STREAM_OK`) is a finished marker, not a mid-clause cut.
-   If the stream completes without a grown done, withhold the message so
-   empty-completion retries or fails rather than succeeding.
+   empty-completion retries. Only that structural `reasoning_text` conflict
+   authorizes withholding: canonical `output_text` stays byte-identical,
+   regardless of language, punctuation, length, or whether it sounds like a
+   plan. If a structural conflict completes without a grown done, withhold
+   the message so empty-completion retries or fails rather than succeeding.
 2. **Grok's gateway-error wording stays on Grok OAuth.** Only `grok-oauth`
    replaces an untyped LiteLLM error envelope with the fixed local error. Other
    routes relay that envelope byte-identical, after closing the reasoning item
@@ -2783,7 +2950,12 @@ the same OS user to sign in or authorize once per harness buys nothing.
   substituted — a Codex turn is never rewritten. `reasoning`, `tool_choice`,
   `parallel_tool_calls`, and `instructions` are accepted and must survive; the
   strip is a denylist for that reason, not a whitelist. Measure any change to
-  that list against the live endpoint rather than guessing.
+  that list against the live endpoint rather than guessing. For the same
+  caller, a string `input` ("Input must be a list") is wrapped into one user
+  message, and a non-streaming request ("Stream must be set to true") is sent
+  with `stream: true` and its SSE folded back into one JSON response — the
+  `response.completed` snapshot, with its `output` filled from the
+  `output_item.done` events when the backend leaves it empty (#862).
 - **Publishable exactly while spendable.** `dshRoutedModels()` includes native
   models only while `nativeSessionAvailable()` is true, so the harness is never
   offered a model that would 401. `visibility: "hide"` entries stay unpublished:
