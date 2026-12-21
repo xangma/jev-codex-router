@@ -107,7 +107,7 @@ trusted-user configuration and receives the same token, so it must be protected
 like every other provider override. Validated account routing is cached briefly
 in process memory and refreshed once after an upstream 401.
 
-An install made with `--no-provider --no-discovery` (see
+An idle install made with `--no-provider --no-discovery` (see
 [docs/INSTALL.md](docs/INSTALL.md)) is verifiable in this frame: zero provider
 credential reads or writes, zero Keychain lookups, zero reads of other CLIs'
 OAuth or session files, zero reads of Codex's `auth.json`, no `codex login
@@ -117,6 +117,12 @@ credential reader funnels through the persisted `discovery-mode.json`
 kill-switch. The one Codex spawn that remains during install is `codex debug
 models --bundled`, which reads the binary's static model list, not
 credentials.
+
+The Jev installer can subsequently enable a loopback provider and grant it
+access to its own router-managed credential. An explicit ChatGPT sharing grant
+authorizes reading Codex's own session and account catalog. A separate
+caller-auth grant authorizes matching the bearer supplied on that request
+against Codex's login. These grants leave general credential discovery off.
 
 ## Configuration safety
 

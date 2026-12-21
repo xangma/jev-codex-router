@@ -19,6 +19,64 @@ def message(role, text):
 
 
 class DossierRegression(unittest.TestCase):
+    def test_long_correction_keeps_unfinished_task_and_previous_response(self):
+        task = "Fix intermittent duplicate writes. Reproduce retries, diagnose, fix and verify."
+        response = "I found a likely cause. I can implement and test the fix next."
+        correction = ("I asked you to fix and verify this end to end. You have only explained "
+                      "a possible cause. Continue the investigation, implement the correction "
+                      "and verify the actual result before finishing.")
+        state = j.decision_dossier({"input": [message("user", task),
+            message("assistant", response), message("user", correction)]})
+        self.assertGreater(len(correction), 120)
+        self.assertEqual(state["task"], correction)
+        self.assertEqual(state["active_task"], task)
+        self.assertEqual(state["previous_proposal"], response)
+
+    def test_correction_context_survives_tool_steps_without_replacing_latest_intent(self):
+        task = "Fix intermittent duplicate writes and verify concurrent retries."
+        response = "I can implement the fix next."
+        correction = "Please finish the authorized investigation, implementation and verification. " * 3
+        items = [message("user", task), message("assistant", response),
+                 message("user", correction), message("assistant", "I am inspecting retries."),
+                 {"type": "function_call_output", "output": "source read succeeded"}]
+        state = j.decision_dossier({"input": items})
+        self.assertEqual(state["active_task"], task)
+        self.assertEqual(state["previous_proposal"], response)
+        self.assertEqual(state["intent_tail"], "I am inspecting retries.")
+
+    def test_prior_response_is_from_before_current_user_turn_and_stays_bounded(self):
+        items = [message("user", "old task " * 1000),
+                 message("assistant", "old response " * 1000),
+                 message("user", "Investigate the new issue and verify it thoroughly. " * 5),
+                 message("assistant", "Current tool intent."),
+                 {"type": "function_call_output", "output": "ok"}]
+        before = json.dumps(items)
+        state = j.decision_dossier({"input": items})
+        self.assertLessEqual(len(state["active_task"]), j.CONTEXT_TASK_CHARS)
+        self.assertEqual(len(state["previous_proposal"]), j.PROPOSAL_CHARS)
+        self.assertEqual(state["intent_tail"], "Current tool intent.")
+        self.assertEqual(json.dumps(items), before)
+
+    def test_short_safety_question_keeps_proposed_action_before_a_long_link(self):
+        proposal = ("The experimental driver is staged; the stock driver is loaded. "
+                    "I plan to reboot and compare results. Backups exist but recovery "
+                    "without a working boot or SSH has not been verified. "
+                    "Details: [preflight](/fixture/" + "long-directory/" * 50 + "report.log).")
+        question = "What exactly are we testing and what is the backup plan if it does not boot?"
+        opening = [message("user", "Build and test the experimental driver."),
+                   message("assistant", proposal), message("user", question)]
+        for items in (opening, opening + [message("assistant", "Reading the boot configuration."),
+                      {"type": "function_call_output", "output": "hashes match"}]):
+            with self.subTest(tool_step=len(items) > len(opening)):
+                before = json.dumps(items)
+                state = j.decision_dossier({"input": items})
+                self.assertEqual(state["task"], question)
+                self.assertIn("experimental driver", state["previous_proposal"])
+                self.assertIn("has not been verified", state["previous_proposal"])
+                self.assertTrue(state["previous_proposal"].endswith("report.log)."))
+                self.assertLessEqual(len(state["previous_proposal"]), j.PROPOSAL_CHARS)
+                self.assertEqual(json.dumps(items), before)
+
     def test_short_assent_keeps_the_proposal_and_active_task(self):
         def state(proposal):
             return j.decision_dossier({"input": [

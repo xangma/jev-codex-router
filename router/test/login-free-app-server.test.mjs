@@ -413,10 +413,14 @@ test("real Codex app-server completes signed-out turns through fallback and pres
     }
   });
   if (binaries.length === 0) {
+    if (process.env.CODEX_ROUTER_REQUIRE_REAL_CODEX === "1") assert.fail("A runnable Codex binary is required");
     t.skip("a real Codex binary is not installed");
     return;
   }
   for (const { binary, version } of binaries) {
+    if (process.env.CODEX_ROUTER_EXPECT_CODEX_VERSION) {
+      assert.equal(version, process.env.CODEX_ROUTER_EXPECT_CODEX_VERSION);
+    }
     await t.test(`${version} root-openai fallback`, () => verifySignedOutTurn(binary));
     await t.test(`${version} preserved custom provider`, () =>
       verifySignedOutTurn(binary, { initialProvider: "custom" }));

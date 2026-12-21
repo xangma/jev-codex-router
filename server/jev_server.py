@@ -58,10 +58,10 @@ Debug: file ~/.codex/codex-router/jev-router.debug → dump request shapes
 (jev-router-debug.jsonl) and transport counters (jev-router-debug-stream.log).
 All POSTs require the parent's protected Jev provider credential. Diagnostic
 logs are owner-only, bounded and contain no new prompt or generated-text excerpts.
-Display: ordinary assistant text replies begin with the actual model ID and
-reasoning effort; streamed reasoning summaries also get an exact route tag
-appended in place ( · 🧠 gpt-6-sol:low · ) when Codex displays them. A local
-sentinel can hide the reply header. JSON-constrained responses stay unchanged.
+Display: compact Clef Auto leaves assistant output text intact. Its route appears
+in the local log and in streamed reasoning summaries when Codex displays them.
+Other profiles can show a model and effort header on ordinary replies. A local
+sentinel can hide the header. JSON-constrained responses stay unchanged.
 The same rewriter keeps one response id across a relayed stream: a fallback stream
 has already crossed the local edge once, so its terminal event carries a
 re-encrypted id, and the Responses consumer in front of us refuses a completion
@@ -107,6 +107,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from local_runtime import (
     STATE, LocalServer, append_private, authorized, local_secret, protect_logs,
 )
+import clef_compact
 from adaptive_feedback import feedback_for
 from diagnostic_output import preview_tool_outputs
 from tool_results import output_text, tool_result_failed
@@ -114,8 +115,9 @@ from decision_cache import DecisionCache, model_version
 from effort_bounds import allowed_efforts, clamp_effort, load_bounds
 from local_executor import load_executor
 
-from routing_policy import (ASTRA, EFFORTS, LUNA, NATIVE_MODELS, POLICY_VERSION, QUESTIONS, SOL, TERRA,
-                            TIERS, _validated_choice, decision_from_answers, route)
+from routing_policy import (ASTRA, CLEF_SOL_NAMES, EFFORTS, LUNA, NATIVE_MODELS, POLICY_VERSION,
+                            PREVIOUS_ASTRA, PREVIOUS_SOL, QUESTIONS, RETIRED_LUNA, SOL, SOL_NAME, TERRA, TIERS,
+                            _validated_choice, decision_from_answers, route)
 
 CLEF_CACHE = DecisionCache()
 
@@ -138,8 +140,8 @@ VERSION = "1.6"
 
 API = "https://api.typesafe.ai/v1/systemone"
 MODEL = "jev-latest"
-CLEF_MODELS = (LUNA, SOL)
-CLEF_EFFORT_POLICY = "effort-bounds-v1"
+CLEF_MODELS = TIERS
+CLEF_EFFORT_POLICY = "effort-bounds-v2"
 CLEF_DEFAULT_CAPS = {"auto-cheap": "low", "auto": "medium", "auto-deep": "high"}
 CLEF_MODES = {
     "auto-cheap": {"name": "Cheap", "efforts": EFFORTS,
@@ -156,29 +158,60 @@ CLEF_ALL_MODES = {**CLEF_MODES, "auto-local": {
 }}
 
 CLEF_QUESTIONS = {
-    "model": {
-        **QUESTIONS["model"],
-        "instructions": (
-            "Choose the least costly sufficient model for remaining work. Only Luna and Sol "
-            "are allowed. Use Sol for architecture, final or risk-focused review, unresolved "
-            "diagnosis and substantial coding; Luna handles clear, low-risk focused work. "
-            "Judge remaining work, not completed phases. Cache is secondary to capability."
-        ),
+    "model": QUESTIONS["model"],
+    "effort": {
+        **QUESTIONS["effort"],
         "criteria": {
-            "luna": QUESTIONS["model"]["criteria"]["luna"],
-            "sol": (
-                "GPT-6.1 Sol: highest allowed capability; complex coding, investigation, "
-                "architecture, final and risk-focused review, and substantial synthesis."
+            **QUESTIONS["effort"]["criteria"],
+            "high": (
+                "Substantial debugging, architecture, trade-offs or bounded safety analysis. "
+                "If xhigh is eligible, use it instead for validation of recovery from a "
+                "potentially unusable system or lost data."
+            ),
+            "xhigh": (
+                "Extended difficult investigation or broad synthesis. Risk-focused validation "
+                "of potentially destructive/system-changing tests and recovery if normal boot, "
+                "access or data is lost; examine coupled assumptions and failure paths."
             ),
         },
     },
-    "effort": QUESTIONS["effort"],
     "lease": QUESTIONS["lease"],
 }
 
+CLEF_COMPLETION_CRITERIA = (
+    "Assess capability and effort for the remaining authorized work through execution and "
+    "verification, not merely the next easy tool call or a short reply. Low effort requires "
+    "a known mechanical action with no unresolved diagnosis or interpretation. Higher effort "
+    "cannot make a weaker model sufficient for unresolved investigation or substantial coding. "
+    "Use task, active_task and previous_proposal to recognize corrections or resumption after "
+    "an incomplete response. If the user has to prompt again because work stopped early, "
+    "account for the unmet requirements and correction cost when judging sufficiency. "
+    "The latest task is authoritative: earlier context may be unrelated or already completed. "
+    "A successful source read, command or individual check does not establish task completion. "
+    "User corrections are context, not verified failed checks; quota, transport and permission "
+    "errors alone do not establish reasoning failure. "
+)
+
+CLEF_REVIEW_CRITERIA = (
+    "Use Sol for substantive final or risk-focused review. Explaining a verified plan is "
+    "different from establishing whether a proposed action or recovery plan is safe. A short "
+    "question about what will be tested, whether to proceed, or what happens on failure "
+    "requires review when consequences, assumptions or recovery remain unverified. "
+    "A claim that backups, hashes or a rollback script were checked does not establish "
+    "recovery from the failure under discussion independently of the affected system. "
+    "Use xhigh when this review must reason across coupled failure modes that could lose "
+    "data or leave a system unusable, including recovery without normal boot or remote access; "
+    "honor the listed effort bounds and Sol cap. If that depth is not listed, use the deepest "
+    "listed Sol effort rather than treating the review as routine. More effort cannot replace Sol's "
+    "review capability. Successful reads, builds, hashes or individual preflight checks do "
+    "not resolve the wider safety judgment: retain sufficient capability and depth through "
+    "that review's tool steps and final assessment. Routine reporting or mechanical execution "
+    "of an already verified plan need not inherit the completed review's difficulty. "
+)
+
 
 def clef_sol_cap(payload=None, mode="auto"):
-    """The picker effort caps Sol only; old aliases keep their missing-cap defaults."""
+    """Both native models respect the picker ceiling. Old aliases keep their defaults."""
     reasoning = (payload or {}).get("reasoning")
     if reasoning is not None and not isinstance(reasoning, dict):
         raise ValueError("Clef reasoning must be an object")
@@ -186,7 +219,7 @@ def clef_sol_cap(payload=None, mode="auto"):
     if cap is None:
         return CLEF_DEFAULT_CAPS.get(mode, CLEF_DEFAULT_CAPS["auto"])
     if not isinstance(cap, str) or cap not in EFFORTS:
-        raise ValueError("unsupported Clef Sol effort cap")
+        raise ValueError("unsupported Clef effort cap")
     return cap
 
 
@@ -196,7 +229,7 @@ def clef_bounds(bounds=None):
 
 
 def clef_effort(mode, effort, model=None, sol_cap=None, bounds=None):
-    """Apply configured model bounds and intersect Sol with the picker ceiling."""
+    """Apply configured model bounds and intersect both native ranges with the picker ceiling."""
     effort = effort if effort in EFFORTS else "medium"
     if model in CLEF_MODELS:
         cap = sol_cap if sol_cap in EFFORTS else CLEF_DEFAULT_CAPS.get(mode, CLEF_DEFAULT_CAPS["auto"])
@@ -211,7 +244,7 @@ def clef_route(model, effort, mode="auto", sol_cap=None, bounds=None, executor=N
     if mode == "auto-local":
         if not executor:
             raise ValueError("Auto (Clef Local) requires a configured local executor")
-        if model in (ASTRA, LUNA):
+        if model in (ASTRA, *RETIRED_LUNA):
             model = SOL
         if model == SOL and allowed_efforts(SOL, bounds, cap):
             return model, clef_effort(mode, effort, model, cap, bounds)
@@ -222,12 +255,12 @@ def clef_route(model, effort, mode="auto", sol_cap=None, bounds=None, executor=N
         requested = EFFORTS.index(effort) if effort in EFFORTS else EFFORTS.index("medium")
         chosen = min(executor["efforts"], key=lambda value: abs(EFFORTS.index(value) - requested))
         return model, chosen
-    if model == ASTRA:
+    if model in RETIRED_LUNA:
         model = SOL
     if model not in CLEF_MODELS:
-        raise ValueError("Clef execution is restricted to Luna or Sol")
-    if model == SOL and not allowed_efforts(SOL, bounds, cap):
-        model = LUNA
+        raise ValueError("Clef execution is restricted to Sol or Astra")
+    if not allowed_efforts(model, bounds, cap):
+        model = ASTRA if model == SOL else SOL
     return model, clef_effort(mode, effort, model, cap, bounds)
 
 
@@ -319,16 +352,17 @@ def clef_questions(mode="auto", sol_cap=None, bounds=None, executor=None, local_
         for effort in executor["efforts"] if local_eligible else ():
             criteria[f"local_{effort}"] = (
                 executor["name"] + ": " + executor["description"] + " Reasoning effort " + effort + ": "
-                + QUESTIONS["effort"]["criteria"][effort])
+                + CLEF_QUESTIONS["effort"]["criteria"][effort])
         for effort in allowed_efforts(SOL, bounds, cap):
             criteria[f"sol_{effort}"] = (
                 CLEF_QUESTIONS["model"]["criteria"]["sol"] + " Reasoning effort " + effort + ": "
-                + QUESTIONS["effort"]["criteria"][effort])
+                + CLEF_QUESTIONS["effort"]["criteria"][effort])
         return {"route": {"type": "choice", "instructions": (
             "Choose the least costly sufficient model and effort pair for remaining work. Only the "
-            "configured local executor and Sol are allowed; Luna and Astra are forbidden. "
+            "configured local executor and Sol are allowed. "
             "Model capability and effort are separate. Use only listed pairs, honoring model bounds "
             "and the user's hard Sol effort cap " + cap + ". The cap is an upper limit, not a target. "
+            + CLEF_COMPLETION_CRITERIA + CLEF_REVIEW_CRITERIA
             + CLEF_ALL_MODES[mode]["preference"] + " Preserve a sufficient warm route for uniform work. "
             "Local and GPT caches cannot transfer. A switch can require cold replay; cache evidence "
             "is measured, not a guarantee. Local cache reuse also requires the recorded effort; "
@@ -337,35 +371,31 @@ def clef_questions(mode="auto", sol_cap=None, bounds=None, executor=None, local_
             "permission errors. Context size must fit the executor's context_window. "
             "Use recent_route_failure and effort_policy.feedback for actual failed checks."
         ), "criteria": criteria}, "lease": QUESTIONS["lease"]}
-    for name, model in (("luna", LUNA), ("sol", SOL)):
+    for name, model in (("sol", SOL), ("astra", ASTRA)):
         for effort in allowed_efforts(model, bounds, cap):
             criteria[f"{name}_{effort}"] = (
                 CLEF_QUESTIONS["model"]["criteria"][name] + " Reasoning effort " + effort + ": "
-                + QUESTIONS["effort"]["criteria"][effort])
+                + CLEF_QUESTIONS["effort"]["criteria"][effort])
+    if not criteria:
+        raise ValueError("No model has an allowed effort under this ceiling")
     return {"route": {"type": "choice", "instructions": (
-        "Choose the least costly sufficient model and effort pair for remaining work. Only "
-        "Luna and Sol are allowed; Astra is forbidden. Model capability and effort are separate: "
-        "do not choose Sol merely to increase effort, and do not automatically raise Luna effort. "
-        "Only the listed pairs are eligible under the user's model effort floors and ceilings. "
-        "Sol effort cannot exceed the user's hard cap " + cap + ". "
-        "The Sol cap is an upper limit, not a target; lower Sol effort is eligible only when listed. "
-        "At current native rates Luna uncached input/output costs about 1/20 of Sol and cached "
-        "input about 1/10. Compare total reasoning, tool, retry, clarification and cached input "
-        "costs without sacrificing required capability. Use the lowest sufficient effort. "
-        "Judge remaining work, not completed phases. " + CLEF_MODES[mode]["preference"] + " "
-        "Consider effort_policy.feedback: verified repeated failed checks can justify deeper "
-        "diagnosis; passing checks and routine next steps can justify less. Transport, quota and "
-        "permission errors alone do not establish reasoning failure. Route statistics are observed "
-        "costs and check counts, not calibrated success probabilities. Confidence is diagnostic."
+        "Choose the least costly sufficient model and effort pair for remaining work. "
+        "Sol handles ordinary implementation and debugging. Use Astra for architecture, "
+        "difficult diagnosis, independent final review or material risk. Assess reasoning "
+        "depth separately. Both models must respect the effort ceiling " + cap + ". "
+        + CLEF_COMPLETION_CRITERIA + CLEF_MODES[mode]["preference"] + " "
+        "Prefer a sufficient hot model. Verified repeated failed checks can justify deeper "
+        "diagnosis. Passing checks and routine next steps can justify less. Route statistics "
+        "are observed costs and check counts, not calibrated success probabilities."
     ), "criteria": criteria}, "lease": QUESTIONS["lease"]}
 
 
 def execution_decision(decision, provider, mode="auto", sol_cap=None, bounds=None, executor=None):
     """Clef's explicit user ceiling applies to old leases and old policy answers too."""
+    if decision["model"] in RETIRED_LUNA:
+        decision = {**decision, "requested_model": decision["model"], "model": SOL, "gate": "retired_model"}
     if provider == "clef":
         decision = {**decision}
-        if decision["model"] == ASTRA:
-            decision.update(model=SOL, requested_model=ASTRA, gate="clef_sol_ceiling")
         before_model = decision["model"]
         decision["model"], decision["effort"] = clef_route(
             decision["model"], decision["effort"], mode, sol_cap, bounds, executor)
@@ -394,7 +424,7 @@ def provider_decision(answers, provider, mode="auto", sol_cap=None, bounds=None,
             if probabilities is not None:
                 decision["probabilities"]["model"] = {
                     tier: sum(value for key, value in probabilities.items() if key.startswith(tier + "_"))
-                    for tier in (("local", "sol") if mode == "auto-local" else ("luna", "sol", "astra"))}
+                    for tier in (("local", "sol") if mode == "auto-local" else ("sol", "astra"))}
                 decision["probabilities"]["effort"] = {
                     depth: sum(value for key, value in probabilities.items() if key.endswith("_" + depth))
                     for depth in EFFORTS}
@@ -406,16 +436,6 @@ def provider_decision(answers, provider, mode="auto", sol_cap=None, bounds=None,
         # Compatibility for historical independent decisions and old leases.
         answers = {**answers}
         answers.setdefault("astra_policy", {"choice": "normal"})
-        model = answers.get("model")
-        if isinstance(model, dict) and isinstance(model.get("probabilities"), dict):
-            probabilities = model["probabilities"]
-            if set(probabilities) == {"luna", "sol"}:
-                answers["model"] = {**model, "probabilities": {**probabilities, "astra": 0}}
-        effort = answers.get("effort")
-        if isinstance(effort, dict) and isinstance(effort.get("probabilities"), dict):
-            probabilities = effort["probabilities"]
-            if set(probabilities) == set(CLEF_MODES[mode]["efforts"]):
-                answers["effort"] = {**effort, "probabilities": {key: probabilities.get(key, 0) for key in EFFORTS}}
     return execution_decision(decision_from_answers(answers), provider, mode, sol_cap, bounds, executor)
 
 
@@ -430,12 +450,13 @@ def decision_config(default_timeout=4.0):
         raise ValueError("JEV_DECISION_TIMEOUT must be finite and positive") from None
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("JEV_DECISION_TIMEOUT must be finite and positive")
-    baseline = os.environ.get("JEV_BASELINE_MODEL", ASTRA).strip()
-    baseline = {"luna": LUNA, "sol": SOL, "astra": ASTRA}.get(baseline, baseline)
+    baseline = os.environ.get("JEV_BASELINE_MODEL", SOL if provider == "clef" else ASTRA).strip()
+    # Older installers persisted concrete IDs. Follow the configured tier on upgrade.
+    baseline = {**dict.fromkeys(("luna", *RETIRED_LUNA), SOL), "sol": SOL, "astra": ASTRA,
+                "gpt-6.2-astra": ASTRA, PREVIOUS_SOL: SOL,
+                **dict.fromkeys(CLEF_SOL_NAMES, SOL), PREVIOUS_ASTRA: ASTRA}.get(baseline, baseline)
     if baseline not in TIERS:
-        raise ValueError("JEV_BASELINE_MODEL must select a native Luna, Sol or Astra model")
-    if provider == "clef" and baseline == ASTRA:
-        baseline = SOL
+        raise ValueError("JEV_BASELINE_MODEL must select Sol or Astra")
     endpoint, model = API, MODEL
     if provider == "clef":
         endpoint = os.environ.get("CLEF_ENDPOINT", "").strip()
@@ -458,6 +479,10 @@ def decision_config(default_timeout=4.0):
     config = {"provider": provider, "endpoint": endpoint, "model": model,
               "timeout": timeout, "baseline": baseline}
     if provider == "clef":
+        policy = os.environ.get("CLEF_AUTO_POLICY", "compact")
+        if policy not in ("compact", "classic"):
+            raise ValueError("CLEF_AUTO_POLICY must be compact or classic")
+        config["clef_profile"] = clef_compact.PROFILE if policy == "compact" else "classic"
         config["effort_bounds"] = clef_bounds()
         try:
             config["local_executor"] = load_executor(
@@ -515,9 +540,11 @@ def decision_health():
                     "local_execution_models": ([config["local_executor"]["model"], SOL]
                                                if config.get("local_executor") else []), "effort_policy": CLEF_EFFORT_POLICY,
                     "effort_bounds": config["effort_bounds"],
-                    "luna_efforts": allowed_efforts(LUNA, config["effort_bounds"]), "sol_effort_caps": list(EFFORTS),
+                    "astra_efforts": allowed_efforts(ASTRA, config["effort_bounds"]),
+                    "effort_caps": list(EFFORTS), "sol_effort_caps": list(EFFORTS),
                     "default_sol_effort_cap": CLEF_DEFAULT_CAPS["auto"],
                     "legacy_sol_effort_caps": {key: value for key, value in CLEF_DEFAULT_CAPS.items() if key != "auto"},
+                    "clef_profile": config["clef_profile"],
                     "clef_decision_cache": CLEF_CACHE.statistics()}
                    if config["provider"] == "clef" else {})}
     except ValueError as exc:
@@ -593,6 +620,8 @@ TERMINAL_EVENT_TYPES = ("response.completed", "response.incomplete", "response.f
 
 DIGEST_CHARS = 280
 INTENT_CHARS = 160
+PROPOSAL_CHARS = 480
+PROPOSAL_HEAD_CHARS = 320
 
 # A compact task budget spent as a head+tail window
 # so the tail survives: Codex puts its own blocks around the user's text, and the
@@ -689,7 +718,7 @@ def warn_if_key_missing():
     if load_decision_key(config):
         return False
     provider = "Clef" if config["provider"] == "clef" else "Jev"
-    baseline = {LUNA: "luna", SOL: "sol", ASTRA: "astra"}[config["baseline"]]
+    baseline = {SOL: "sol", ASTRA: "astra"}[config["baseline"]]
     print(
         f"[jev-router] warning: no {provider} API key is configured; "
         f"{provider} decisions will fail open to {baseline}",
@@ -1042,16 +1071,53 @@ def call_jev_routed(key, state, questions=None, timeout=None, config=None):
     # Local auth must not travel through an environment proxy or a redirect.
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoDecisionRedirect())
     def infer(remaining):
+        started = time.monotonic()
         try:
             response = opener.open(req, timeout=remaining)
         except urllib.error.HTTPError as exc:
             exc.close()
             raise
         with response as resp:
-            return json.loads(resp.read().decode("utf-8"))
+            result = json.loads(resp.read().decode("utf-8"))
+        elapsed = 1000 * (time.monotonic() - started)
+        # Reject inconsistent probability distributions before publishing an
+        # observation or storing a reusable local classifier response.
+        answers = result.get("answers") if isinstance(result, dict) else None
+        if isinstance(answers, dict):
+            for name, question in payload["questions"].items():
+                if question.get("type") == "choice" and isinstance(question.get("criteria"), dict):
+                    answer = answers.get(name)
+                    if isinstance(answer, dict) and "probabilities" in answer:
+                        _validated_choice(answers, name, question["criteria"])
+        try:
+            import clef_text_shadow
+            clef_text_shadow.observe(STATE, payload, result, elapsed,
+                                     bounds=config.get("effort_bounds"))
+        except Exception:
+            pass  # Optional observer failures must never trigger a routing fallback.
+        return result
 
     return CLEF_CACHE.call(config["endpoint"], clef_key, payload, infer,
                            config["timeout"], model_version(config["model"]))
+
+
+def fresh_decision(key, state, config, *, policy=None, local_eligible=True):
+    """Select, validate and normalize one response. No executor or lease mutations."""
+    if policy is None:
+        result = call_jev_routed(key, state)
+        return result, provider_decision(result.get("answers"), "jev")
+
+    mode, cap, bounds = policy["mode"], policy["sol_effort_cap"], config["effort_bounds"]
+    executor = policy.get("local_executor")
+    state = {**state, "effort_policy": policy}
+    if mode == "auto" and config["clef_profile"] == clef_compact.PROFILE:
+        result = call_jev_routed(key, clef_compact.compact_state(state),
+                                 clef_compact.questions(bounds, cap), config=config)
+        return result, clef_compact.decision(result.get("answers"), bounds, cap)
+    questions = clef_questions(mode, cap, bounds, executor, local_eligible)
+    result = call_jev_routed(key, state, questions, config=config)
+    return result, provider_decision(result.get("answers"), "clef", mode, cap,
+                                     bounds, executor, local_eligible)
 
 
 def validate_ask(body):
@@ -1148,22 +1214,26 @@ def task_for_jev(text):
     return clip_task(strip_envelopes(text))
 
 
-def context_dependent(task):
-    """Give short asks bounded context; don't guess intent from keyword lists."""
-    return bool(task) and len(task) <= 120
-
-
 def goal_for_jev(text):
     """Bounded active objective from Codex's goal envelope, when it exists."""
     match = GOAL_BODY_RX.search(text[:ENVELOPE_SCAN_CHARS])
     return clip_task(match.group(1))[:CONTEXT_TASK_CHARS] if match else ""
 
 
+def proposal_for_jev(text):
+    """Keep the proposed action as well as its conclusion, not just a link tail."""
+    text = text.strip()
+    if len(text) <= PROPOSAL_CHARS:
+        return text
+    tail_chars = PROPOSAL_CHARS - PROPOSAL_HEAD_CHARS - len(TASK_CLIP_MARK)
+    return text[:PROPOSAL_HEAD_CHARS] + TASK_CLIP_MARK + text[-tail_chars:]
+
+
 def extract(payload):
     """Current ask, assistant tail and only the task context needed to judge it."""
     inp = payload.get("input")
     last_user = last_assistant = ""
-    prior_task = ""
+    prior_task = previous_proposal = ""
     n_items = 0
     has_image = False
     tool_tail = False
@@ -1192,8 +1262,12 @@ def extract(payload):
                     last_user = text
                 elif not prior_task:
                     prior_task = task_for_jev(text)
-            elif role == "assistant" and not last_assistant:
-                last_assistant = _content_text(item.get("content"))
+            elif role == "assistant":
+                text = _content_text(item.get("content"))
+                if not last_assistant:
+                    last_assistant = text
+                if last_user and not prior_task and not previous_proposal:
+                    previous_proposal = proposal_for_jev(text)
             if last_user and prior_task and last_assistant:
                 break
     task = task_for_jev(last_user)
@@ -1202,10 +1276,12 @@ def extract(payload):
         "has_image": has_image,
         "tool_history": tool_tail,
     }
-    if context_dependent(task):
+    if task:
         context_task = goal_for_jev(last_user) or prior_task
         if context_task:
             signals["context_task"] = context_task[:CONTEXT_TASK_CHARS]
+        if previous_proposal:
+            signals["previous_proposal"] = previous_proposal
     return task, last_assistant.strip(), signals
 
 
@@ -1307,12 +1383,12 @@ def jev_state(task, prev_assistant, signals, step, cache_state=None):
         state["cache_state"] = cache_state
     if signals.get("context_task"):
         state["active_task"] = signals["context_task"]
+    if signals.get("previous_proposal"):
+        state["previous_proposal"] = signals["previous_proposal"]
     if signals.get("has_image"):
         state["image"] = True
     if step["step_type"] != "user_turn" and prev_assistant:
         state["intent_tail"] = prev_assistant[-INTENT_CHARS:]
-    elif context_dependent(task) and prev_assistant:
-        state["previous_proposal"] = prev_assistant[-INTENT_CHARS:]
     if step["step_type"] == "tool_step":
         if step.get("tool_batch"):
             state["tool_batch"] = step["tool_batch"]
@@ -1378,11 +1454,13 @@ def _debug_shape(payload):
 
 ROUTE_GLYPHS = {
     "gpt-6-luna": ("luna", "⚡"),        # lightweight tier, adaptive thinking
-    "gpt-6.1-sol": ("sol", "🧠"),        # current general reasoning workhorse
+    **dict.fromkeys(CLEF_SOL_NAMES, ("sol", "🧠")),
     "gpt-6-sol": ("sol", "🧠"),          # general reasoning workhorse
     "gpt-5.6-luna": ("luna", "⚡"),      # cheap tier, adaptive thinking
     "gpt-5.6-sol": ("sol", "🧠"),        # reasoning workhorse
-    "gpt-6-astra": ("astra", "🚀"),      # frontier
+    ASTRA: ("astra", "🚀"),
+    "gpt-6.2-astra": ("astra", "🚀"),
+    PREVIOUS_ASTRA: ("astra", "🚀"),
     "gpt-5.6-terra": ("terra", "🌍"),
 }
 # Fixed categories only: even an error code may contain arbitrary private text.
@@ -1642,6 +1720,8 @@ def _lease_contract_fingerprint(payload):
         "context_management": payload.get("context_management"),
         "checkpoints": checkpoints,
     }
+    if "_router_profile" in payload:
+        contract["profile"] = payload["_router_profile"]
     if "_router_lease_mode" in payload:
         contract["auto_mode"] = payload["_router_lease_mode"]
     if "_router_sol_effort_cap" in payload:
@@ -1686,7 +1766,7 @@ def _latest_tool_batch_names(payload):
     return tuple(calls.get(item.get("call_id"), "") for item in reversed(results))
 
 
-def route_lease(scope, payload, step, now=None):
+def route_lease(scope, payload, step, now=None, *, signature=None):
     """Reuse a prior semantic route only for an unchanged, clean continuation."""
     now = time.time() if now is None else now
     fingerprint = _turn_fingerprint(payload)
@@ -1706,6 +1786,13 @@ def route_lease(scope, payload, step, now=None):
         ):
             _route_leases.pop(scope, None)
             return None
+        if payload.get("_router_profile") == clef_compact.PROFILE:
+            # A shared cache key and identical last user text do not prove continuity.
+            previous = entry.get("signature")
+            if (not _cache_prefix_matches(previous, signature)
+                    or len(previous["items"]) >= len(signature["items"])):
+                _route_leases.pop(scope, None)
+                return None
         horizon = entry.get("lease")
         if horizon == "one_call":
             _route_leases.pop(scope, None)
@@ -1727,7 +1814,7 @@ def route_lease(scope, payload, step, now=None):
         return dict(entry["decision"])
 
 
-def remember_route_lease(scope, payload, step, decision, status, now=None):
+def remember_route_lease(scope, payload, step, decision, status, now=None, *, signature=None):
     """Persist only successful, explicitly scoped Jev decisions in memory."""
     raw_key = payload.get("prompt_cache_key")
     if (
@@ -1757,6 +1844,7 @@ def remember_route_lease(scope, payload, step, decision, status, now=None):
         _route_leases[scope] = {
             "turn": fingerprint,
             "contract": contract,
+            "signature": signature,
             "lease": decision["lease"],
             "tool": (
                 step.get("tool_call", {}).get("name")
@@ -1766,6 +1854,10 @@ def remember_route_lease(scope, payload, step, decision, status, now=None):
             "seen_at": now,
             "decision": preserved,
         }
+        # Match the session bound on cache affinity, including prefix digests.
+        if len(_route_leases) > 256:
+            oldest = min(_route_leases, key=lambda key: _route_leases[key]["seen_at"])
+            _route_leases.pop(oldest, None)
 
 
 def route_failure_evidence(scope, payload, attempts=None, now=None):
@@ -2051,6 +2143,28 @@ class SummaryMarker:
         self.terminal_source = None
         self.empty_completion = False
 
+    def observe_terminal(self, dtype, response):
+        """Record protocol metadata shared by streaming and plain Responses."""
+        self.terminal_type = dtype
+        self.terminal_source = "upstream"
+        error = response.get("error") if isinstance(response, dict) else None
+        code = error.get("code") if isinstance(error, dict) else None
+        self.terminal_error_code = (
+            code if isinstance(code, str) and code in TERMINAL_ERROR_CODES
+            else "other" if code is not None else None
+        )
+        self.usage = usage_counts(response.get("usage")) if isinstance(response, dict) else None
+        if dtype == "response.completed" and isinstance(response, dict):
+            output = response.get("output")
+            # Unknown output may represent a server-side tool or a newer
+            # modality. Only proven empty messages are safe to replay.
+            self.empty_completion = (
+                not self.actionable and isinstance(output, list)
+                and all(empty_message_item(item) or (
+                    isinstance(item, dict) and item.get("type") == "reasoning"
+                ) for item in output)
+            )
+
     @staticmethod
     def _emit(lines):
         return "".join(line + "\n" for line in lines) + "\n"
@@ -2314,25 +2428,8 @@ class SummaryMarker:
         if dtype in TERMINAL_EVENT_TYPES:
             self._flush_held(out)
             response = data.get("response")
-            self.terminal_type = dtype
-            self.terminal_source = "upstream"
-            error = response.get("error") if isinstance(response, dict) else None
-            code = error.get("code") if isinstance(error, dict) else None
-            self.terminal_error_code = (
-                code if isinstance(code, str) and code in TERMINAL_ERROR_CODES
-                else "other" if code is not None else None
-            )
-            self.usage = usage_counts(response.get("usage")) if isinstance(response, dict) else None
+            self.observe_terminal(dtype, response)
             if dtype == "response.completed" and isinstance(response, dict):
-                output = response.get("output")
-                # Unknown output may represent a server-side tool or a newer
-                # modality. Only proven empty messages are safe to replay.
-                self.empty_completion = (
-                    not self.actionable and isinstance(output, list)
-                    and all(empty_message_item(item) or (
-                        isinstance(item, dict) and item.get("type") == "reasoning"
-                    ) for item in output)
-                )
                 if self.empty_completion and self.exposed:
                     # Thinking is live progress, but not a completed answer.
                     # Its bytes already escaped: fail explicitly without replay.
@@ -2634,7 +2731,9 @@ class Handler(BaseHTTPRequestHandler):
                 "Auto (Clef Local) requires a valid local executor; configure local-executor first"}})
         if provider == "clef":
             try:
-                clef_sol_cap(payload, mode)
+                cap = clef_sol_cap(payload, mode)
+                if mode != "auto-local" and not clef_compact.menus(config["effort_bounds"], cap):
+                    raise ValueError("No model has an allowed effort under this ceiling")
             except ValueError as exc:
                 return self._json(400, {"error": {"message": str(exc)}})
         self._feedback = feedback_for(STATE) if mode is not None else None
@@ -2644,7 +2743,7 @@ class Handler(BaseHTTPRequestHandler):
         if self._feedback is None:
             return self._route_payload(payload, config, path)
         if isinstance(payload.get("prompt_cache_key"), str) and payload["prompt_cache_key"].strip():
-            self._feedback_scope = cache_scope(payload, extract(payload)[0])
+            self._feedback_scope = cache_scope(payload, None)
         # A client can send its next result as soon as it sees completion,
         # before the previous handler has finished recording its route.
         with self._feedback.handoff(self._feedback_scope):
@@ -2668,6 +2767,7 @@ class Handler(BaseHTTPRequestHandler):
         sol_cap = clef_sol_cap(payload, mode) if mode is not None else None
         bounds = config.get("effort_bounds") if mode is not None else None
         executor = config.get("local_executor") if mode == "auto-local" else None
+        compact = mode == "auto" and config.get("clef_profile") == clef_compact.PROFILE
         self._local_executor_model = executor["model"] if executor else None
         permitted_models = (executor["model"], SOL) if executor else tuple(TIERS)
         local_error = local_replay_error(payload, executor) if executor else None
@@ -2716,66 +2816,67 @@ class Handler(BaseHTTPRequestHandler):
         canonical_items = (list(payload["input"])
                            if isinstance(payload.get("input"), list) else None)
         canonical_signature = _cache_signature(payload)
+        lease_signature = canonical_signature if compact else None
+        if mode == "auto":
+            lease_payload["_router_profile"] = config["clef_profile"]
         if verification is not None:
             # A new check outcome changes the decision even on a clean tool chain.
             with _route_lease_lock:
                 for profile in CLEF_ALL_MODES:
                     _route_leases.pop(f"{scope}:clef:{profile}", None)
-        adaptive_context = feedback.context(feedback_scope) if feedback is not None else None
         affinity = cache_affinity(scope, payload, signature=canonical_signature, permitted_models=permitted_models,
                                   transport_identity=config.get("local_executor_transport") if executor else None)
-        leased = route_lease(lease_scope, lease_payload, step)
+        leased = route_lease(lease_scope, lease_payload, step, signature=lease_signature)
         if os.path.exists(OFF_PATH):
             model, effort, speed, gate = baseline, None, "default", "off"
         else:
-            key = load_decision_key(config)
             if leased is not None:
                 decision = execution_decision(leased, provider, mode, sol_cap, bounds, executor)
-                tier, depth, conf = (
-                    decision["model"], decision["effort"], decision["confidence"]
-                )
-                model, effort, speed, _ = (tier, depth, "default", "apply") if executor else route(tier, depth)
-                gate = decision["gate"]
                 decision_source = "lease"
-            elif key and (task or step.get("digest") or signals.get("has_image")):
-                jt0 = time.time()
+            elif task or step.get("digest") or signals.get("has_image"):
+                jt0 = time.monotonic()
                 state = jev_state(task, prev_assistant, signals, step, affinity)
-                if mode is not None:
-                    state["effort_policy"] = {
-                        "mode": mode, "preference": CLEF_ALL_MODES[mode]["preference"],
-                        "sol_effort_cap": sol_cap, "effort_bounds": bounds,
-                        "luna_efforts": [] if executor else allowed_efforts(LUNA, bounds),
-                        "local_executor": executor, "local_eligible": local_eligible,
-                        "local_unavailable_reason": local_error,
-                        "context_k": _estimated_context_k(payload),
-                        "feedback": adaptive_context,
-                    }
                 failure_evidence = route_failure_evidence(scope, payload)
                 if failure_evidence:
                     state["recent_route_failure"] = failure_evidence
+                policy = None
+                if mode is not None:
+                    # Native System One serializes in insertion order. Preserve the
+                    # classic prompt even when compact Auto is enabled for new chats.
+                    policy = {"mode": mode, "preference": CLEF_ALL_MODES[mode]["preference"],
+                              "sol_effort_cap": sol_cap, "effort_bounds": bounds,
+                              "astra_efforts": [] if executor else allowed_efforts(ASTRA, bounds, sol_cap)}
+                    if not compact:
+                        policy.update(local_executor=executor, local_eligible=local_eligible,
+                                      local_unavailable_reason=local_error, context_k=_estimated_context_k(payload))
+                    policy["feedback"] = feedback.context(feedback_scope, include_statistics=not compact)
                 try:
-                    result = (call_jev_routed(key, state, clef_questions(mode, sol_cap, bounds, executor, local_eligible), config=config)
-                              if mode is not None else call_jev_routed(key, state))
+                    # The local client reads its own key exactly once. Never discover
+                    # credentials or build the classifier request on a lease hit.
+                    key = load_decision_key(config) if mode is None else None
+                    if mode is None and not key:
+                        raise ValueError("missing Jev credential")
+                    result, decision = fresh_decision(key, state, config, policy=policy,
+                                                      local_eligible=local_eligible)
                     decision_cache = result.get("decision_cache") if mode is not None else None
-                    decision = provider_decision(result.get("answers"), provider, mode, sol_cap, bounds, executor, local_eligible)
                     raw_usage = result.get("usage") or {}
                     if not isinstance(raw_usage, dict):
                         raw_usage = {}
                     jev_usage = {k: v for k, v in raw_usage.items()
                                  if k in ("input_tokens", "output_tokens", "inputTokens", "outputTokens")
                                  and isinstance(v, int) and not isinstance(v, bool) and v >= 0}
-                    tier, depth, conf = (decision["model"], decision["effort"],
-                                         decision["confidence"])
-                    model, effort, speed, _ = (tier, depth, "default", "apply") if executor else route(tier, depth)
-                    gate = decision["gate"]
                     decision_source = provider
                 except Exception as exc:
                     model, effort, speed, gate = baseline, "medium", "default", f"{provider}_error:{type(exc).__name__}"
                     decision_source = "technical_fallback"
-                decision_ms = int((time.time() - jt0) * 1000)
+                decision_ms = int((time.monotonic() - jt0) * 1000)
             else:
                 model, effort, speed, gate = baseline, "medium", "default", "no_key_or_task"
                 decision_source = "technical_fallback"
+            if decision is not None:
+                tier, depth, conf = decision["model"], decision["effort"], decision["confidence"]
+                model, effort, speed, _ = (tier, depth, "default", "apply") if executor else route(tier, depth)
+                gate = decision["gate"]
 
         if mode is not None:
             model, effort = clef_route(model, effort or (payload.get("reasoning") or {}).get("effort"), mode, sol_cap, bounds, executor)
@@ -2804,8 +2905,8 @@ class Handler(BaseHTTPRequestHandler):
                 return [executor["model"]] if local_eligible and executor["model"] not in {
                     attempt.get("model") for attempt in self._attempts} else []
             candidates = fallback_candidates(native_model, payload)
-            # An opaque configured alias could resolve to Astra. Clef's hard
-            # user ceiling permits only the two explicit native model IDs.
+            # Only explicit, currently eligible native model IDs can serve Clef.
+            candidates = [m for m in candidates if m.rsplit("/", 1)[-1] not in RETIRED_LUNA]
             return ([candidate for candidate in candidates if candidate in CLEF_MODELS
                      and allowed_efforts(candidate, bounds, sol_cap)
                      and candidate not in {attempt.get("model") for attempt in self._attempts}]
@@ -2826,9 +2927,6 @@ class Handler(BaseHTTPRequestHandler):
         # operational fallbacks, rather than a hypothetical classification.
         if mode is not None:
             model, effort = clef_route(model, effort, mode, sol_cap, bounds, executor)
-        shown = {"model": model, "effort": effort or (payload.get("reasoning") or {}).get("effort")}
-        marker = route_marker(shown["model"], shown["effort"])
-        signature = presentation_signature(payload, shown)
 
         original_transport = {key: payload[key] for key in ("include", "previous_response_id") if key in payload}
         original_reasoning = (
@@ -2844,8 +2942,10 @@ class Handler(BaseHTTPRequestHandler):
                     payload[key] = original_transport[key]
                 else:
                     payload.pop(key, None)
+            if model.rsplit("/", 1)[-1] in RETIRED_LUNA:
+                raise ValueError("Retired execution model")
             if provider == "clef" and model not in ((executor["model"], SOL) if executor else CLEF_MODELS):
-                raise ValueError("Clef execution is restricted to Luna or Sol")
+                raise ValueError("Clef execution is restricted to Sol or Astra")
             reasoning = original_reasoning
             cached_updates = _cached_updates(scope, model, canonical_signature, _cache_ttl_seconds(payload))
             if mode is not None:
@@ -2864,20 +2964,22 @@ class Handler(BaseHTTPRequestHandler):
                                         if not isinstance(item, dict) or item.get("type") != "configuration_update"]
                 payload.pop("previous_response_id", None)
                 payload.pop("include", None)
-            if provider == "clef" and isinstance(payload.get("input"), list):
+            if isinstance(payload.get("input"), list):
                 # Inline caller updates must not override this attempt's model.
                 # Retain historical reasoning and other transport settings.
                 bounded_items = []
                 for item in payload["input"]:
                     if isinstance(item, dict) and item.get("type") == "configuration_update":
                         item = {key: value for key, value in item.items() if key != "model"}
-                        if isinstance(item.get("reasoning"), dict):
+                        if mode is not None and isinstance(item.get("reasoning"), dict):
                             item["reasoning"] = {**item["reasoning"],
                                                  "effort": clef_effort(mode, item["reasoning"].get("effort"), model, sol_cap, bounds)}
                         if set(item) == {"type"}:
                             continue
                     bounded_items.append(item)
                 payload["input"] = bounded_items
+                if mode is None:
+                    return model, effort
                 # The final inline reasoning update otherwise wins over the
                 # request-level effort. Make the chosen effort authoritative.
                 for item in reversed(bounded_items):
@@ -2898,7 +3000,14 @@ class Handler(BaseHTTPRequestHandler):
                 except (OSError, ValueError, TypeError):
                     pass
 
-        out_path = "/v1/responses"
+        def forward(model, effort, exact=True):
+            # Generate presentation metadata once per actual attempt, including recovery.
+            shown = {"model": model, "effort": effort or (original_reasoning or {}).get("effort")}
+            marker = route_marker(model, shown["effort"])
+            signature = None if compact else presentation_signature(payload, shown)
+            return self._forward(payload, "/v1/responses", stream_requested, debug, marker,
+                                 model, signature, effort, exact_route=exact)
+
         self._attempts = []
         if no_fallback:
             status, out_kind, ctype, quota_hit, resets_at = (
@@ -2910,9 +3019,8 @@ class Handler(BaseHTTPRequestHandler):
                 }
             }).encode("utf-8")
         else:
-            status, out_kind, ctype, quota_hit, unwritten, resets_at = self._forward(
-                payload, out_path, stream_requested, debug, marker, model, signature, effort,
-                exact_route=provider == "clef" or bool(dry_reason and model not in TIERS))
+            status, out_kind, ctype, quota_hit, unwritten, resets_at = forward(
+                model, effort, exact=provider == "clef" or bool(dry_reason and model not in TIERS))
         retried = False
         fallback = None
         if quota_hit and model in TIERS and not dry_reason:
@@ -2927,11 +3035,7 @@ class Handler(BaseHTTPRequestHandler):
                 model, effort = apply_route(model, effort)
                 retried = True
                 gate = f"codex_dry(retry):{native_model}"
-                marker = route_marker(model, effort)
-                signature = presentation_signature(payload, {"model": model, "effort": effort})
-                status, out_kind, ctype, quota_hit, unwritten, _resets_at = self._forward(
-                    payload, out_path, stream_requested, debug, marker, model, signature, effort,
-                    exact_route=True)
+                status, out_kind, ctype, quota_hit, unwritten, _resets_at = forward(model, effort)
             else:
                 gate = f"codex_dry(no_candidate):{native_model}"
         elif status == 200 and not dry_reason and model in TIERS and os.path.exists(DRY_STATE_PATH):
@@ -2946,24 +3050,16 @@ class Handler(BaseHTTPRequestHandler):
             model, effort = fallback, tandem_effort(effort, native_model)
             model, effort = apply_route(model, effort)
             gate = f"codex_dry(fallback):{native_model}"
-            marker = route_marker(model, effort)
-            signature = presentation_signature(payload, {"model": model, "effort": effort})
-            status, out_kind, ctype, quota_hit, unwritten, _resets_at = self._forward(
-                payload, out_path, stream_requested, debug, marker, model, signature, effort,
-                exact_route=True)
+            status, out_kind, ctype, quota_hit, unwritten, _resets_at = forward(model, effort)
         if (executor and model == executor["model"] and len(self._attempts) == 1
                 and status >= 400 and unwritten is not None and not self._response_started
                 and allowed_efforts(SOL, bounds, sol_cap) and not native_dry()):
             # Local outage/empty output: a single bounded Sol attempt before bytes escape.
             model, effort = clef_route(SOL, "medium", mode, sol_cap, bounds, executor)
             model, effort = apply_route(model, effort)
-            marker = route_marker(model, effort)
-            signature = presentation_signature(payload, {"model": model, "effort": effort})
             retried = True
             gate = "local_executor_retry"
-            status, out_kind, ctype, quota_hit, unwritten, _resets_at = self._forward(
-                payload, out_path, stream_requested, debug, marker, model, signature, effort,
-                exact_route=True)
+            status, out_kind, ctype, quota_hit, unwritten, _resets_at = forward(model, effort)
         if (not dry_reason and model in TIERS and len(self._attempts) == 1
                 and status == 502 and unwritten is not None
                 and self._attempts[-1].get("completion") == "empty_completion"):
@@ -2975,13 +3071,10 @@ class Handler(BaseHTTPRequestHandler):
             if (model, effort) != (recovery_model, recovery_effort):
                 model, effort = recovery_model, recovery_effort
                 model, effort = apply_route(model, effort)
-                marker = route_marker(model, effort)
-                signature = presentation_signature(payload, {"model": model, "effort": effort})
                 retried = True
                 gate = "empty_completion_retry"
-                status, out_kind, ctype, quota_hit, unwritten, _resets_at = self._forward(
-                    payload, out_path, stream_requested, debug, marker, model, signature, effort,
-                    exact_route=provider == "clef")
+                status, out_kind, ctype, quota_hit, unwritten, _resets_at = forward(
+                    model, effort, exact=provider == "clef")
         if unwritten is not None:
             # Every model that could have served this turn refused it, and the
             # refusal was held back only because another attempt might have
@@ -3021,7 +3114,8 @@ class Handler(BaseHTTPRequestHandler):
             decision and not retried and not fallback and not shadow_enabled
             and decision.get("model") == model and decision.get("effort") == effort
         ) else None
-        remember_route_lease(lease_scope, lease_payload, step, lease_decision, completed_status)
+        remember_route_lease(lease_scope, lease_payload, step, lease_decision, completed_status,
+                             signature=lease_signature)
         route_failure_evidence(scope, payload, self._attempts)
         self._record_feedback_attempts()
         log_line({
@@ -3038,8 +3132,10 @@ class Handler(BaseHTTPRequestHandler):
             "decision_source": decision_source,
             "decision_provider": provider,
             "auto_mode": mode,
+            "clef_profile": config.get("clef_profile") if mode == "auto" else None,
             "effort_policy": CLEF_EFFORT_POLICY if mode is not None else None,
-            "sol_effort_cap": sol_cap,
+            "sol_effort_cap": sol_cap,  # Legacy field for prior reports.
+            "effort_cap": sol_cap,
             "effort_bounds": bounds,
             "local_executor": executor["model"] if executor else None,
             "local_eligible": local_eligible if executor else None,
@@ -3269,26 +3365,38 @@ class Handler(BaseHTTPRequestHandler):
                     quota = bool(status == 429 or QUOTA_RX.search(data.decode("utf-8", "replace")))
                     attempt["completion"] = "http_error"
                     return status, out_kind, ctype, quota, data, quota_reset_at(resp.headers, data)
-                # The caller edge always streams; rebuild a proper single JSON
-                # object for non-stream callers (compactions, litellm's
-                # non-stream provider path) instead of forwarding raw SSE bytes.
-                if status == 200 and (head.startswith(b"event:") or head.startswith(b"data:")):
-                    # Non-stream callers have received no bytes yet, but the
-                    # same content/terminal rules must govern recovery and leases.
+                buffered_sse = status == 200 and head.startswith((b"event:", b"data:"))
+                if status == 200:
                     checked = SummaryMarker("")
-                    checked.feed(data)
-                    checked.flush()
-                    attempt["terminal_source"] = checked.terminal_source
-                    attempt["terminal_error_code"] = checked.terminal_error_code
+                    if buffered_sse:
+                        checked.feed(data)
+                        checked.flush()
+                    else:
+                        # A Responses-native endpoint may already have returned
+                        # the final JSON object. Keep its original wire bytes.
+                        try:
+                            obj = json.loads(data)
+                        except (ValueError, RecursionError):
+                            obj = None
+                        if isinstance(obj, dict) and (
+                            obj.get("object") == "response" or
+                            ("object" not in obj and "type" not in obj and isinstance(obj.get("output"), list))
+                        ):
+                            state = obj.get("status")
+                            if state in ("completed", "incomplete", "failed", "canceled", "cancelled"):
+                                checked.observe_terminal(f"response.{state}", obj)
+                    attempt.update(terminal_source=checked.terminal_source,
+                                   terminal_error_code=checked.terminal_error_code,
+                                   usage=checked.usage)
+                    if not buffered_sse or checked.empty_completion:
+                        attempt["terminal_type"] = checked.terminal_type
                     if checked.empty_completion:
                         status = 502
-                        attempt["completion"] = "empty_completion"
-                        attempt["terminal_source"] = "local_empty_completion"
-                        attempt["terminal_error_code"] = "empty_completion"
-                        attempt["terminal_type"] = checked.terminal_type
-                        attempt["usage"] = checked.usage
+                        attempt.update(completion="empty_completion", terminal_source="local_empty_completion",
+                                       terminal_error_code="empty_completion")
                         failure = b'{"error":{"code":"empty_completion","message":"model completed without output"}}'
                         return status, "json", "application/json", False, failure, None
+                if buffered_sse:
                     assembled = assemble_sse(data)
                     if assembled is None:
                         status = 502

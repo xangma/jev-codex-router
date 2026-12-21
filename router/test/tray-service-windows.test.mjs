@@ -212,7 +212,7 @@ test("graceful update drain is verified and lifecycle failure never authorizes a
   assert.match(drain, /Close it normally and retry; it was not force-stopped/);
   assert.doesNotMatch(endTask, /stopExactUserAction\(\{ execute: (?:registered\.execute|TRAY_BINARY)/);
   assert.match(endTask, /if \(registered\) requireRecognizedCurrentUserTask\(registered, "stopped or replaced"\)/);
-  assert.match(endTask, /const existence = taskExists\(\)[\s\S]*existence !== "missing"[\s\S]*action could not be verified/);
+  assert.match(endTask, /const existence = taskExists\(\)[\s\S]*existence === "exists"[\s\S]*action could not be verified/);
   assert.match(endTask, /stopKnownLegacyProcesses\(registered\)/);
   assert.doesNotMatch(endTask, /path\.resolve|===\s*path\.resolve/);
 });

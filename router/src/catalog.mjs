@@ -61,6 +61,7 @@ import {
   readNativeCatalogSource,
 } from "./native-catalog-source.mjs";
 import { discoveryDisabled } from "./discovery-mode.mjs";
+import { nativeSessionAccessAllowed } from "./codex-native-session.mjs";
 import { withCatalogPublicationLock } from "./catalog-publication-lock.mjs";
 import { routedModelSearchAvailable } from "./search-capability.mjs";
 import {
@@ -246,15 +247,12 @@ function catalogContainsRoutedSlugs(catalog) {
 }
 
 function captureNative(cache) {
-  // A discovery-disabled install promised that nothing account-derived is
-  // read: `debug models` without --bundled reflects the signed-in account's
-  // catalog, and `models_cache.json` is that same catalog written to disk, so
-  // both stay untouched and the bundled static list is the whole capture.
-  // This is the gate SECURITY.md's "the one Codex spawn that remains is
-  // `codex debug models --bundled`" claim rests on.
+  // Native consent permits the dedicated account cache. Keep CLI account
+  // probing disabled under no-discovery; the fixed catalog transport alone
+  // refreshes that cache without discovering other credentials.
   const idle = discoveryDisabled();
   const routedActive = routedCatalogActive();
-  const resolved = cache ?? (idle ? {} : readModelsCache());
+  const resolved = cache ?? (nativeSessionAccessAllowed() ? readModelsCache() : {});
   // This is the account-aware catalog Codex itself cached after signing in.
   // Reading it directly also avoids asking `codex debug models` while the
   // router catalog is active, which would merely return our own merged output.
@@ -371,10 +369,8 @@ function nativeCatalog({ refreshNative = refresh } = {}) {
     }
     return catalog;
   }
-  // `models_cache.json` is the signed-in account's catalog written to disk,
-  // so a discovery-disabled install leaves it unread like every other
-  // account-derived artifact.
-  const cache = discoveryDisabled() ? {} : readModelsCache();
+  // Account cache access has the same explicit native consent boundary.
+  const cache = nativeSessionAccessAllowed() ? readModelsCache() : {};
   const readCachedNative = () => {
     if (!existsSync(NATIVE_CATALOG_PATH)) return undefined;
     try {

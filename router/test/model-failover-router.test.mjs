@@ -2419,3 +2419,73 @@ test("compact overflow without a larger window is a translated context error", a
     await closeServer(gw.server);
   }
 });
+
+test("an exact-route probe records cooldown evidence without serving a nested failover", async () => {
+  const seen = [];
+  const gw = await gateway(async (request, response) => {
+    assert.equal(
+      request.headers["x-codex-router-exact-route"],
+      undefined,
+      "the router leaked its local probe control header to the gateway",
+    );
+    const body = await bodyJson(request);
+    seen.push(body);
+    if (body.model === PRIMARY.gatewayModel) {
+      const payload = Buffer.from(QUOTA_BODY, "utf8");
+      response.writeHead(429, {
+        "Content-Type": "application/json",
+        "Retry-After": "1800",
+        "Content-Length": String(payload.length),
+      });
+      response.end(payload);
+      return;
+    }
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.end(contentSse("fallback-must-not-run"));
+  });
+  const routerPort = await openPort();
+  const child = run(routerEnv(gw.port, routerPort));
+  const exactHeaders = { "x-codex-router-exact-route": "1" };
+  try {
+    await waitFor(`http://127.0.0.1:${routerPort}/health`, child);
+
+    const turn = await readRouted(routerPort, TURN_BODY, { headers: exactHeaders });
+    assert.equal(turn.status, 429);
+    assert.match(turn.body, /quota|usage|billing/i);
+
+    const compact = await readRouted(
+      routerPort,
+      {
+        model: PRIMARY.slug,
+        input: [
+          {
+            type: "message",
+            role: "user",
+            content: [{ type: "input_text", text: "Remember 42." }],
+          },
+        ],
+      },
+      { endpoint: "/responses/compact", headers: exactHeaders },
+    );
+    assert.equal(compact.status, 429);
+    assert.match(compact.body, /quota|usage|billing/i);
+
+    assert.deepEqual(
+      seen.map((body) => body.model),
+      [PRIMARY.gatewayModel, PRIMARY.gatewayModel],
+      "the exact-route marker still contacted a fallback model",
+    );
+    const events = await waitForUsageEvents(child.stateDir, 2, child);
+    assert.equal(events.every((event) => event.model === PRIMARY.slug), true);
+    assert.equal(events.every((event) => event.failoverFrom === undefined), true);
+    assert.doesNotMatch(child.testErrors(), /failover model=/);
+    const cooldowns = JSON.parse(
+      readFileSync(path.join(child.stateDir, "provider-cooldowns.json"), "utf8"),
+    );
+    assert.equal(cooldowns.deepseek.reason, "out_of_usage");
+    assert.ok(Date.parse(cooldowns.deepseek.until) > Date.now());
+  } finally {
+    await stopChild(child);
+    await closeServer(gw.server);
+  }
+});

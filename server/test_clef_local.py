@@ -24,7 +24,7 @@ def answer(choice, lease="one_call"):
 
 class LocalPolicy(unittest.TestCase):
     def test_joint_choices_replace_luna_and_honor_sol_bounds(self):
-        bounds = {"luna": {"min": "medium", "max": "max"},
+        bounds = {"astra": {"min": "medium", "max": "max"},
                   "sol": {"min": "medium", "max": "high"}}
         choices = jev.clef_questions("auto-local", "medium", bounds, EXECUTOR)["route"]["criteria"]
         self.assertEqual(set(choices), {"local_medium", "local_high", "sol_medium"})
@@ -42,7 +42,7 @@ class LocalPolicy(unittest.TestCase):
 
     def test_unoffered_historical_choices_cannot_enter_local_profile(self):
         with self.assertRaises(ValueError):
-            jev.provider_decision(routing.answer(jev.LUNA, "high")["answers"], "clef",
+            jev.provider_decision(routing.answer(jev.ASTRA, "high")["answers"], "clef",
                                  "auto-local", "high", executor=EXECUTOR)
         with self.assertRaises(ValueError):
             jev.clef_route("other/arbitrary", "high", "auto-local", executor=EXECUTOR)
@@ -169,9 +169,9 @@ class LocalWorkflow(unittest.TestCase):
             status, data = self.request(body=self.payload())
             self.assertEqual(status, 400)
             self.assertIn("local executor", data.decode().lower())
-            provider.DecisionEndpoint.answer = provider.clef_answer(jev.LUNA, "medium")
+            provider.DecisionEndpoint.answer = provider.clef_answer(jev.ASTRA, "medium")
             record = self.route(routing.payload_for([routing.message("user", "A native fact")]))
-            self.assertEqual(record["model"], jev.LUNA)
+            self.assertEqual(record["model"], jev.ASTRA)
         self.assertEqual(len(provider.DecisionEndpoint.requests), 2)
 
     def test_same_clef_serving_endpoint_and_disabled_provider_are_rejected(self):

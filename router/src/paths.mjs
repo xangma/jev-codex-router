@@ -225,6 +225,8 @@ export const NATIVE_SESSION_CONSENT_PATH = path.join(
   STATE_DIR,
   "native-session-consent.json",
 );
+// Permission to compare an incoming Codex bearer only; never session sharing.
+export const NATIVE_CALLER_AUTH_CONSENT_PATH = path.join(STATE_DIR, "native-caller-auth-consent.json");
 // The last model list each provider published for itself. It is a convenience
 // cache for the curation surfaces, never an authority: what is registered
 // locally is always recomputed from the live registry.

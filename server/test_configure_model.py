@@ -88,10 +88,11 @@ class ConfigureAutoModes(unittest.TestCase):
                 self.assertEqual([value["effort"] for value in entry["reasoningLevels"]], efforts)
                 self.assertEqual(entry["defaultEffort"], default_effort)
                 self.assertEqual(entry["listed"], entry["slug"] == "jev/auto")
-                self.assertIn("maximum Sol effort", entry["description"])
-                self.assertTrue(all("Luna follows your effort bounds" in level["description"]
+                self.assertIn("maximum effort for both", entry["description"])
+                self.assertTrue(all("Maximum effort:" in level["description"]
                                     for level in entry["reasoningLevels"]))
-                self.assertNotIn("Astra", entry["description"])
+                self.assertNotIn("Luna", json.dumps(entry))
+                self.assertIn("GPT-6.3 Astra", entry["description"])
                 self.assertNotIn("through", entry["description"])
             self.assertEqual(models_path.stat().st_mode & 0o777, 0o600)
             env.pop("JEV_DECISION_PROVIDER")

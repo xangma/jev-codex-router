@@ -4,7 +4,7 @@
 Replays real turns from the last N days:
   - real tokens per turn   (token_usage_record → turn_token_usage)
   - real model per session (thread_settings_applied)
-  - Jev route per turn     (tier + depth → luna/sol/astra policy)
+  - Jev route per turn     (tier + depth → Sol/Astra policy)
 and compares the "API-equivalent" cost of both scenarios at published prices
 (short context, Sep 2026):
 
@@ -21,22 +21,12 @@ _spec = importlib.util.spec_from_file_location("poc", os.path.join(HERE, "route_
 poc = importlib.util.module_from_spec(_spec)
 sys.modules["poc"] = poc
 _spec.loader.exec_module(poc)
+from report_routing import PRICES
+from routing_policy import ASTRA, TIERS
 
 SESS_ROOT = os.path.expanduser("~/.codex/sessions")
 RESULT_PATH = os.path.expanduser("~/.codex/codex-router/jev-backtest.json")
 
-# Prices per 1M tokens from the official OpenAI model pages:
-# developers.openai.com/api/docs/models/gpt-6-{luna,sol,astra}
-PRICES = {
-    "gpt-6-astra":   (10.00, 50.00, 1.00, 12.50),   # (input, output, cached_in, cache_write)
-    "gpt-6-sol":     (2.00, 10.00, 0.20, 2.50),
-    "gpt-6-luna":    (0.10, 0.50, 0.01, 0.125),
-    "gpt-5.6-sol":   (4.00, 20.00, 0.40, 5.00),
-    "gpt-5.6-terra": (2.00, 12.00, 0.20, 2.50),
-    "gpt-5.6-luna":  (0.20, 1.20, 0.02, 0.25),
-    # off-peak, aligned with V4 Flash (cf. router docs)
-    "deepseek/deepseek-v4.1-flash": (0.15, 0.60, 0.015, 0.15),
-}
 TAG_CLEAN = re.compile(r"<[^>]+>")
 
 
@@ -164,7 +154,7 @@ def main():
             routes[k] = {"tier": decision["model"], "conf": decision["confidence"],
                          "depth": decision["effort"], "route": decision["model"]}
         except Exception as e:
-            routes[k] = {"tier": None, "conf": None, "depth": None, "route": "gpt-6-astra"}
+            routes[k] = {"tier": None, "conf": None, "depth": None, "route": ASTRA}
             print(f"  #{i}: Jev error → astra ({e})")
         if i % 25 == 0:
             print(f"  ...{i}/{len(keys)} ({time.time()-t0:.0f}s)")
@@ -185,7 +175,7 @@ def main():
             skipped += 1
             missing_routes += 1
             continue
-        r = ("gpt-6-astra" if r_info.get("tier") is None
+        r = (ASTRA if r_info.get("tier") is None
              else route_policy(r_info["tier"], r_info.get("depth"), r_info.get("conf")))
         try:
             cj = cost(r, tok)
@@ -220,7 +210,7 @@ def main():
     )
     pct = (sum_actual - sum_jev) / sum_actual * 100 if comparison_complete and sum_actual else None
     scen = {name: sum(cost(name, tk["tok"]) for tk in included_turns) for name in PRICES}
-    astra_all = scen["gpt-6-astra"]
+    astra_all = scen.get(ASTRA)
     result = {
         "at": datetime.datetime.now().isoformat(timespec="seconds"),
         "policy_version": poc.POLICY_VERSION,
@@ -230,7 +220,7 @@ def main():
         "savings_pct": round(pct, 1) if pct is not None else None,
         "comparison_status": comparison_status,
         "scenarios_usd": {k: round(v, 2) for k, v in scen.items()},
-        "full_astra_usd": round(astra_all, 2),
+        "full_astra_usd": round(astra_all, 2) if astra_all is not None else None,
         "savings_vs_astra_pct": (
             round((astra_all - sum_jev) / astra_all * 100, 1)
             if comparison_complete and astra_all else None
@@ -271,12 +261,14 @@ def main():
         print("100% scenarios: " + " · ".join(
             f"{k.split('/')[-1]} ${v:.0f}" for k, v in sorted(scen.items(), key=lambda x: x[1]))
             + (" (partial priced sample)" if not comparison_complete else ""))
-        print(f"full-Astra baseline: ${astra_all:.0f} (fixed token volume; not measured quota)"
-              + (" — partial priced sample" if not comparison_complete else ""))
+        if astra_all is None:
+            print(f"Full-Astra baseline unavailable for {ASTRA}")
+        else:
+            print(f"Full-Astra baseline ${astra_all:.0f} for the priced sample at fixed token volume")
     else:
         print("100% scenarios and full-Astra baseline: unknown (no comparable priced turns)")
     print("-" * 72)
-    for k in ("gpt-6-luna", "gpt-6-sol", "gpt-6-astra", "gpt-5.6-luna", "gpt-5.6-sol"):
+    for k in dict.fromkeys((*TIERS, *dist_counts, *unpriced_jev_models)):
         unpriced = unpriced_jev_models.get(k, 0)
         print(f"  {k:<14} {dist_counts.get(k,0):>4} priced turns · "
               f"{unpriced:>4} unpriced · ${dist_costs.get(k,0):.2f}")

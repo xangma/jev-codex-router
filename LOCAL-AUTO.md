@@ -1,8 +1,8 @@
 # Auto (Clef Local)
 
 An optional second Codex picker route, `jev/auto-local`, lets Clef choose a
-configured open-weight executor or GPT-6.1 Sol. The existing `jev/auto` route
-continues choosing Luna or Sol. Neither Clef profile permits Astra.
+configured open-weight executor or GPT-6.2 Sol. The existing `jev/auto` route
+chooses between GPT-6.2 Sol and GPT-6.3 Astra.
 
 The effort picker sets Sol's maximum effort, intersected with the configured
 Sol floor and ceiling. The local executor keeps its independently configured

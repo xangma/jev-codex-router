@@ -17,17 +17,17 @@ on Jev classification errors; there is a kill switch.
 
 For the local **Clef** profile (`JEV_DECISION_PROVIDER=clef`), follow [CLEF.md](CLEF.md).
 The picker publishes one **Auto (Clef)** route (`jev/auto`). The selected effort
-is the maximum GPT-6.1 Sol effort, intersected with user-configured model ranges.
-GPT-6 Luna defaults to medium–max, excluding low. Use `bin/jev-codex-router
-effort-policy show|set|reset` to manage floors and ceilings without a restart.
-Clef jointly selects a permitted model/effort pair. Bounds apply to leases,
-inline updates and operational fallbacks. Astra is excluded from every Clef execution path.
+is a ceiling for both GPT-6.2 Sol and GPT-6.3 Astra, intersected with their
+configured ranges. Use `bin/jev-codex-router effort-policy show|set|reset` to
+manage floors and ceilings without a restart. Clef selects model and effort
+in a single request. Bounds apply to leases, inline updates and operational
+fallbacks. Luna is retired and must not be selected by Auto.
 Hidden `auto-cheap`/`auto-deep` aliases preserve old chats with low/high default
-Sol ceilings. An optional **Auto (Clef Local)** route (`jev/auto-local`) chooses
+ceilings. An optional **Auto (Clef Local)** route (`jev/auto-local`) chooses
 a separately configured open-weight executor or Sol; follow [LOCAL-AUTO.md](LOCAL-AUTO.md).
 Never add that executor to Clef's one-model server. Endpoints and paths belong
 in local state, never repository defaults. Verify with `JEV_DECISION_PROVIDER=clef python3 server/smoke.py
---sol-effort-cap high`; `/health` must report `effort_policy=effort-bounds-v1`.
+--effort-cap high`. Expect `effort_policy=effort-bounds-v2` from `/health`.
 
 ## Hard rules (never violate)
 
@@ -135,7 +135,7 @@ tail -1 ~/.codex/codex-router/jev-router-live.jsonl
   `JEV_FALLBACK_STANDARD` / `JEV_FALLBACK_FRONTIER` remain optional static
   overrides; retries never repeat an identical target.
   Remove the file to return to the
-  luna/sol/astra native model ladder. An automatic flip (429 / usage-limit response) also
+  Sol/Astra native model ladder. An automatic flip (429 / usage-limit response) also
   retries the failed call on the discovered fallback, then expires at the instant the edge
   announced for the window reset (30 minutes when the refusal announces none,
   one week at most). It re-probes native at most once per minute to detect an
@@ -192,7 +192,7 @@ tail -1 ~/.codex/codex-router/jev-router-live.jsonl
 
 ## Latency & cost notes
 
-- The current policy is `split-v17-gpt6-luna-sol-astra`: one System One request asks
+- Hosted Jev uses `split-v19-sol62-astra63`. One System One request asks
   four independent Choice questions with explicit criteria — mandatory Astra
   policy, capability tier, reasoning effort and a bounded route lease. New user
   turns, errors, compactions and changed tool chains are always re-evaluated;
@@ -221,16 +221,16 @@ tail -1 ~/.codex/codex-router/jev-router-live.jsonl
   hits are a cost optimization, never the carrier of conversation continuity:
   reuse is measured per `(hashed session, model)`, while every model swap still
   gets the full replay. All tiers use adaptive effort and standard speed; never
-  force Luna to max or enable Fast mode.
+  force a fixed effort or enable Fast mode.
 - Apart from the explicit mandatory-Astra policy, no scenario override, target
   model share, or confidence threshold may replace a valid Jev choice. Confidence
-  is diagnostic. The native ladder is GPT-6 Luna → GPT-6.1 Sol → GPT-6 Astra.
-  GPT-6.1 Sol's near-Astra ability covers ordinary complex coding, multi-step work
+  is diagnostic. Native Auto selects GPT-6.2 Sol or GPT-6.3 Astra.
+  GPT-6.2 Sol covers ordinary complex coding, multi-step work
   and debugging. Astra handles the hardest ambiguity and substantive failed Sol
   fixes after verifying inputs/access; mandatory Astra categories still win.
   Judge remaining work, not completed phases: administrative follow-through is
-  not review. Luna can handle clear low-risk edits, summaries and explanations; implied intent and autonomous
-  investigation belong to Sol. Optimize total task cost including clarification
+  not review. Sol handles low-risk edits, summaries, explanations and ordinary
+  investigations. Optimize total task cost including clarification
   and correction turns, without scenario regexes or automatic opening floors.
   Every short ask receives one bounded preceding task and assistant proposal.
   The latest tool batch contributes counts and at most three excerpts, errors

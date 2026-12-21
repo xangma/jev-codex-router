@@ -1,17 +1,35 @@
 """Compact Jev contract: model, effort, lease and mandatory-frontier policy."""
 import math
+import os
 
-POLICY_VERSION = "split-v17-gpt6-luna-sol-astra"
-LUNA, SOL, ASTRA = "gpt-6-luna", "gpt-6.1-sol", "gpt-6-astra"
+
+def policy_version_for(provider, sol_model):
+    if provider == "clef":
+        return f"split-v19-clef-{sol_model}-astra63"
+    return "split-v19-sol62-astra63"
+
+
+CLEF_SOL_NAMES = {"gpt-6.1-sol": "GPT-6.1 Sol", "gpt-6.2-sol": "GPT-6.2 Sol"}
+SOL, ASTRA = "gpt-6.2-sol", "gpt-6.3-astra"
+# Historical identities are useful to recognize and exclude stale routes.
+LUNA = "gpt-6-luna"
+RETIRED_LUNA = (LUNA, "gpt-5.6-luna")
+_PROVIDER = os.environ.get("JEV_DECISION_PROVIDER", "jev").strip().lower()
+if _PROVIDER == "clef":
+    SOL = os.environ.get("CLEF_SOL_MODEL", SOL)
+    if SOL not in CLEF_SOL_NAMES:
+        raise ValueError("CLEF_SOL_MODEL must be gpt-6.1-sol or gpt-6.2-sol")
+POLICY_VERSION = policy_version_for(_PROVIDER, SOL)
+SOL_NAME = CLEF_SOL_NAMES[SOL]
 # Compatibility alias: the retired Terra tier resolves to the current Sol.
 TERRA = SOL
-TIERS = (LUNA, SOL, ASTRA)
-PREVIOUS_SOL = "gpt-6-sol"
-NATIVE_MODELS = (*TIERS, PREVIOUS_SOL)
+TIERS = (SOL, ASTRA)
+PREVIOUS_SOL, PREVIOUS_ASTRA = "gpt-6-sol", "gpt-6-astra"
+NATIVE_MODELS = (*RETIRED_LUNA, *CLEF_SOL_NAMES, ASTRA, "gpt-6.2-astra", PREVIOUS_SOL, PREVIOUS_ASTRA)
 EFFORTS = ["low", "medium", "high", "xhigh", "max"]
 LEASES = ("one_call", "tool_chain", "user_turn")
 
-MODEL_IDS = {"luna": LUNA, "sol": SOL, "astra": ASTRA}
+MODEL_IDS = {"sol": SOL, "astra": ASTRA}
 ASTRA_POLICY = {
     "astra": (
         "Remaining work is project architecture, independent final code review, or "
@@ -26,22 +44,14 @@ ASTRA_POLICY = {
     ),
 }
 MODEL_PROFILES = {
-    "luna": (
-        "GPT-6 Luna: focused low-risk work: mechanical edits in one or "
-        "several files, known-pattern bug fixes, simple checks/tests, provided-information "
-        "explanations, short summaries or formatting. New diagnosis or unresolved "
-        "trade-offs need Sol; clear acceptance is not a known fix."
-    ),
     "sol": (
-        "GPT-6.1 Sol: near-Astra capability for complex coding, refactors, multi-step tool work, "
-        "new diagnosis, complex tests and substantial research/synthesis. Prefer when "
-        "sufficient outside mandatory Astra policy. "
-        "File count alone does not require Sol."
+        f"{SOL_NAME} handles routine edits, explanations, implementation, debugging and "
+        "ordinary multi-step work. Prefer Sol when it can complete the task safely."
     ),
     "astra": (
-        "GPT-6 Astra: Intermittent or concurrency failures with material risk, distributed "
-        "consistency, production safety review, hardest ambiguous investigations or unresolved "
-        "substantive Sol fixes after verifying inputs/access."
+        "GPT-6.3 Astra handles architecture, difficult unresolved investigations, "
+        "concurrency or distributed consistency failures, independent final review, "
+        "material risks and recovery after failed substantive fixes."
     ),
 }
 DEPTH_PROFILES = {

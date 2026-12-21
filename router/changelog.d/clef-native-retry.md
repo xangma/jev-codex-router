@@ -1,0 +1,1 @@
+- Native screenshot retries read the bounded error text and preserve the newest image. Incomplete error reads and unrelated failures do not trigger another attempt.

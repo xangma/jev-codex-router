@@ -131,6 +131,21 @@ export function isPrivateGenericProviderHostname(hostname) {
   return host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local");
 }
 
+export function isLoopbackGenericProviderEndpoint(value) {
+  try {
+    const endpoint = new URL(String(value));
+    const hostname = endpoint.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    return (
+      ["http:", "https:"].includes(endpoint.protocol) &&
+      (hostname === "localhost" || hostname.endsWith(".localhost") ||
+        hostname === "::1" ||
+        (isIP(hostname) === 4 && Number(hostname.split(".")[0]) === 127))
+    );
+  } catch {
+    return false;
+  }
+}
+
 function validateEndpoint(urlValue, allowPrivate) {
   const baseUrl = normalizeBaseUrl(urlValue);
   let parsed;

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -2301,6 +2301,70 @@ test("a Grok terminal error after reasoning is not retried", async () => {
     assert.equal(event.status, 502);
     assert.equal(event.emptyCompletionPreludeLimit, undefined);
     assert.equal(event.emptyCompletionRetried, undefined);
+  } finally {
+    await stopChild(router);
+    await closeServer(gw.server);
+  }
+});
+
+test("Jev keeps the stream open while its executor thinks past the prelude", async () => {
+  let posts = 0;
+  const gw = await gateway(delayedAfterReasoning(CONTENT_SSE, 500, () => { posts += 1; }));
+  const routerPort = await openPort();
+  const apiBase = `http://127.0.0.1:${gw.port}/v1`;
+  const router = run({
+    ...routerEnv(gw.port, routerPort),
+    CODEX_ROUTER_API_BASE_URL: apiBase,
+    CODEX_ROUTER_EMPTY_COMPLETION_PRELUDE_MS: "100",
+  }, (stateDir) => {
+    writeFileSync(path.join(stateDir, "generic-providers.json"), JSON.stringify({
+      version: 1,
+      providers: [{ id: "jev", displayName: "Jev", baseUrl: apiBase, enabled: true,
+        allowPrivate: true, adapter: "openai-responses" }],
+    }));
+    execFileSync(process.execPath, [path.join(root, "..", "server", "configure-model.mjs")], {
+      env: { ...process.env, MODEL_ROUTER_STATE_DIR: stateDir, JEV_DECISION_PROVIDER: "jev" },
+    });
+  });
+  try {
+    await waitFor(`${callerBaseUrl(routerPort, CALLER_KEY)}/models`, router);
+    const result = await readRouted(routerPort, { ...TURN_BODY, model: "jev/auto" });
+    assert.match(result.body, /Recovered/);
+    assert.match(result.body, /response\.completed/);
+    assert.equal(posts, 1);
+    const [event] = await waitForUsageEvents(router.stateDir, 1, router);
+    assert.equal(event.status, 200);
+    assert.equal(event.emptyCompletionPreludeLimit, undefined);
+  } finally {
+    await stopChild(router);
+    await closeServer(gw.server);
+  }
+});
+
+test("the post-prologue stall bound stays independently configurable", { timeout: 90_000 }, async () => {
+  let posts = 0;
+  const gw = await gateway((_request, response) => {
+    posts += 1;
+    writeReasoningDelta(response);
+  });
+  const routerPort = await openPort();
+  const router = run({
+    ...routerEnv(gw.port, routerPort),
+    CODEX_ROUTER_EMPTY_COMPLETION_PRELUDE_MS: "30000",
+    CODEX_ROUTER_STREAM_STALL_MS: "2500",
+  });
+  try {
+    await waitFor(`${callerBaseUrl(routerPort, CALLER_KEY)}/models`, router);
+    const started = Date.now();
+    const result = await readRouted(routerPort, TURN_BODY);
+    const elapsed = Date.now() - started;
+    assert.ok(elapsed < 20_000, "an operator-tuned bound still ends a dead stream");
+    assert.match(result.body, /precontent_limit/);
+    assert.doesNotMatch(result.body, /Recovered/);
+    assert.equal(posts, 1);
+    const [event] = await waitForUsageEvents(router.stateDir, 1, router);
+    assert.equal(event.status, 502);
+    assert.equal(event.emptyCompletionPreludeLimit, "time");
   } finally {
     await stopChild(router);
     await closeServer(gw.server);

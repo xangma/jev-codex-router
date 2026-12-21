@@ -310,7 +310,7 @@ class QuotaReset(unittest.TestCase):
 class DryTandem(unittest.TestCase):
     def test_frontier_steps_go_to_glm_and_the_rest_to_deepseek(self):
         self.assertEqual(jev.dry_target(jev.ASTRA, "high")[0], jev.GO_FRONTIER)
-        for tier in (jev.LUNA, jev.TERRA, jev.SOL):
+        for tier in (jev.SOL,):
             self.assertEqual(jev.dry_target(tier, "high")[0], jev.GO_STANDARD)
 
     def test_the_tandem_never_receives_a_rung_its_model_cannot_serve(self):
@@ -440,22 +440,22 @@ class TandemRetry(unittest.TestCase):
 
 class Policy(unittest.TestCase):
     def test_current_sol_has_an_exact_visible_model_and_supported_effort(self):
-        self.assertEqual(jev.SOL, "gpt-6.1-sol")
+        self.assertEqual(jev.SOL, "gpt-6.2-sol")
         self.assertEqual(jev.TERRA, jev.SOL)
         for effort in ("low", "medium", "high", "xhigh", "max"):
-            self.assertEqual(jev.route(jev.SOL, effort)[:2], ("gpt-6.1-sol", effort))
-            self.assertIn("🧠 gpt-6.1-sol", jev.route_marker(jev.SOL, effort))
+            self.assertEqual(jev.route(jev.SOL, effort)[:2], ("gpt-6.2-sol", effort))
+            self.assertIn("🧠 gpt-6.2-sol", jev.route_marker(jev.SOL, effort))
         for unsupported in ("none", "minimal", "ultra"):
             with self.assertRaises(ValueError):
                 jev.route(jev.SOL, unsupported)
 
     def test_a_low_confidence_user_turn_keeps_the_jev_choice(self):
-        model, effort, speed, gate = jev.route(jev.LUNA, "low", 0.1, {"step_type": "user_turn"})
-        self.assertEqual((model, effort, speed, gate), (jev.LUNA, "low", "default", "apply"))
+        model, effort, speed, gate = jev.route(jev.SOL, "low", 0.1, {"step_type": "user_turn"})
+        self.assertEqual((model, effort, speed, gate), (jev.SOL, "low", "default", "apply"))
 
-    def test_a_clean_mechanical_step_keeps_luna_and_its_decided_depth(self):
-        model, effort, speed, gate = jev.route(jev.LUNA, "low", 0.1, {"step_type": "tool_step"})
-        self.assertEqual((model, effort, speed, gate), (jev.LUNA, "low", "default", "apply"))
+    def test_a_clean_mechanical_step_keeps_sol_and_its_decided_depth(self):
+        model, effort, speed, gate = jev.route(jev.SOL, "low", 0.1, {"step_type": "tool_step"})
+        self.assertEqual((model, effort, speed, gate), (jev.SOL, "low", "default", "apply"))
 
     def test_a_confident_verdict_is_applied_as_given(self):
         model, effort, speed, gate = jev.route(jev.ASTRA, "max", 0.9, {"step_type": "user_turn"})

@@ -539,6 +539,28 @@ test("a dotted multi_agent_v2 assignment under [features] is respected (#819)", 
   }
 });
 
+test("agent defaults opt-out removes managed settings and preserves user settings", () => {
+  const codexHome = mkdtempSync(path.join(os.tmpdir(), "codex-router-agent-opt-out-"));
+  const configPath = path.join(codexHome, "config.toml");
+  try {
+    for (const CODEX_BIN of [scalarAcceptingCodex, scalarOnlyCodex]) {
+      writeFileSync(configPath, 'model = "gpt-5.5"\n[features]\nmulti_agent = true\n', { mode: 0o600 });
+      run("enable", codexHome, undefined, [], { CODEX_BIN });
+      assert.match(readFileSync(configPath, "utf8"), /codex-router-(multi-agent-v2|agent-concurrency)-managed/);
+      run("enable", codexHome, undefined, [], { CODEX_BIN, CODEX_ROUTER_MANAGE_AGENT_DEFAULTS: "0" });
+      const optedOut = readFileSync(configPath, "utf8");
+      assert.doesNotMatch(optedOut, /codex-router-(multi-agent-v2|agent-concurrency)-managed|multi_agent_v2|max_concurrent_threads_per_session/);
+      assert.match(optedOut, /^multi_agent = true$/m);
+    }
+    const userFeature = 'multi_agent_v2 = { enabled = true, max_concurrent_threads_per_session = 2 }';
+    writeFileSync(configPath, `model = "gpt-5.5"\n[features]\n${userFeature}\n`, { mode: 0o600 });
+    run("enable", codexHome, undefined, [], { CODEX_ROUTER_MANAGE_AGENT_DEFAULTS: "0" });
+    assert.ok(readFileSync(configPath, "utf8").includes(userFeature));
+  } finally {
+    rmSync(codexHome, { recursive: true, force: true });
+  }
+});
+
 test("multi_agent_v2 management is byte-idempotent around an existing features table", () => {
   const codexHome = mkdtempSync(path.join(os.tmpdir(), "codex-router-v2-idempotence-"));
   const configPath = path.join(codexHome, "config.toml");
@@ -1587,6 +1609,43 @@ test("config manager adopts and restores a prepared user-owned native catalog", 
       existsSync(path.join(stateDir, "native-catalog-source.json")),
       false,
     );
+  } finally {
+    rmSync(codexHome, { recursive: true, force: true });
+  }
+});
+
+test("a confirmed managed-router takeover replaces only its routed catalog", () => {
+  const codexHome = mkdtempSync(path.join(os.tmpdir(), "codex-router-takeover-"));
+  const stateDir = path.join(codexHome, "router-state");
+  const configPath = path.join(codexHome, "config.toml");
+  const previousCatalog = path.join(codexHome, "previous-router-models.json");
+  mkdirSync(stateDir, { recursive: true });
+  writeFileSync(path.join(stateDir, "caller-secret"), `${CALLER_KEY}\n`, { mode: 0o600 });
+  writeFileSync(
+    configPath,
+    `model = "jev/auto"\n` +
+      `openai_base_url = "http://127.0.0.1:46192/_codex-router/${CALLER_KEY}/v1"\n` +
+      `model_catalog_json = ${JSON.stringify(previousCatalog)}\n`,
+    { mode: 0o600 },
+  );
+
+  try {
+    assert.throws(
+      () => run("enable", codexHome, stateDir, ["--take-over-managed-router"]),
+      /Refusing to replace user-owned (?:openai_base_url|model_catalog_json)/,
+    );
+    const enabled = run(
+      "enable",
+      codexHome,
+      stateDir,
+      ["--take-over-managed-router"],
+      { MODEL_ROUTER_CONFIRMED_TAKEOVER: "1" },
+    );
+    assert.equal(enabled.mode, "router");
+    assert.equal(enabled.model_catalog_json, path.join(stateDir, "merged-models.json"));
+    const configured = readFileSync(configPath, "utf8");
+    assert.doesNotMatch(configured, new RegExp(previousCatalog.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+    assert.match(configured, /# BEGIN codex-router-managed/);
   } finally {
     rmSync(codexHome, { recursive: true, force: true });
   }

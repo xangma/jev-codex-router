@@ -18,7 +18,9 @@ import tempfile
 import threading
 from weakref import WeakValueDictionary
 
-MODELS = ("gpt-6-luna", "gpt-6.1-sol")
+from routing_policy import ASTRA, SOL
+
+MODELS = (SOL, ASTRA)
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 MAX_SCOPES, MAX_SEEN, MAX_BATCH, MAX_TEXT = 256, 64, 8, 8192
 TOKEN_FIELDS = ("input_tokens", "output_tokens", "total_tokens", "cached_input_tokens",
@@ -461,12 +463,13 @@ class FeedbackStore:
                 self._save()
             return json.loads(json.dumps(summary))
 
-    def context(self, scope):
+    def context(self, scope, *, include_statistics=True):
         with self.lock:
             state = self._scope(scope) if scope is not None else None
             context = {"recent_verification": state["recent"] if state else None,
-                       "consecutive_failures": state["failures"] if state else 0,
-                       "route_statistics": list(self.statistics.values())}
+                       "consecutive_failures": state["failures"] if state else 0}
+            if include_statistics:
+                context["route_statistics"] = list(self.statistics.values())
             if self.persistence_error:
                 context["persistence_error"] = True
             return json.loads(json.dumps(context))

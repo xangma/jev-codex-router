@@ -20,18 +20,17 @@ class SplitPolicy(unittest.TestCase):
     def test_the_repeated_contract_stays_compact_and_explicit(self):
         encoded = json.dumps(QUESTIONS, separators=(",", ":"))
         self.assertLessEqual(len(encoded), 3200)
-        self.assertNotIn('"luna":"luna"', encoded)
-        self.assertEqual(POLICY_VERSION, "split-v17-gpt6-luna-sol-astra")
-        self.assertIn("Intermittent or concurrency failures", encoded)
+        self.assertNotIn("luna", encoded.lower())
+        self.assertEqual(POLICY_VERSION, "split-v19-sol62-astra63")
+        self.assertIn("concurrency or distributed consistency failures", encoded)
         self.assertIn("independent final code review", encoded)
         self.assertIn("routine in-progress quality checkpoints", encoded)
         self.assertIn("never waives a required final/risk review", encoded)
         self.assertEqual(set(QUESTIONS), {"astra_policy", "model", "effort", "lease"})
         self.assertIn("corrections/clarification", encoded)
         self.assertIn("Cache is secondary after capability fit", encoded)
-        self.assertIn("short summaries or formatting", encoded)
-        self.assertIn("mechanical edits in one or several files", encoded)
-        self.assertIn("File count alone does not require Sol", encoded)
+        self.assertEqual(set(QUESTIONS["model"]["criteria"]), {"sol", "astra"})
+        self.assertIn("routine edits", encoded)
         self.assertIn("For remaining work", encoded)
         self.assertIn("least costly sufficient tier", encoded)
         self.assertIn("hot prior tier alone cannot justify", encoded)
@@ -39,11 +38,9 @@ class SplitPolicy(unittest.TestCase):
         self.assertIn("transport reason is not capability proof", encoded)
         self.assertIn("Cache cannot cap capability", encoded)
         self.assertIn("Do not inherit a completed phase", encoded)
-        self.assertIn("GPT-6.1 Sol: near-Astra capability", encoded)
-        self.assertIn("known-pattern bug fixes", encoded)
-        self.assertIn("New diagnosis or unresolved trade-offs need Sol", encoded)
-        self.assertIn("clear acceptance is not a known fix", encoded)
-        self.assertIn("substantive Sol fixes after verifying inputs/access", encoded)
+        self.assertIn("GPT-6.2 Sol", encoded)
+        self.assertIn("GPT-6.3 Astra", encoded)
+        self.assertIn("recovery after failed substantive fixes", encoded)
         self.assertIn("stronger models need not use higher effort", encoded)
         self.assertIn("missing access/info requires repair", encoded)
 
@@ -77,7 +74,7 @@ class SplitPolicy(unittest.TestCase):
         result[selected] = 0.4
         return result
 
-    def answer(self, model=jev.LUNA, effort="low", astra_required=False, lease="one_call"):
+    def answer(self, model=jev.SOL, effort="low", astra_required=False, lease="one_call"):
         pair = route_choice(model, effort, astra_required, lease)
         return {
             "astra_policy": {
@@ -119,10 +116,10 @@ class SplitPolicy(unittest.TestCase):
 
     def test_mandatory_categories_override_the_base_model_with_astra(self):
         result = decision_from_answers(
-            self.answer(jev.LUNA, "high", astra_required=True)
+            self.answer(jev.SOL, "high", astra_required=True)
         )
         self.assertEqual(result["model"], jev.ASTRA)
-        self.assertEqual(result["base_model"], jev.LUNA)
+        self.assertEqual(result["base_model"], jev.SOL)
         self.assertEqual(result["astra_policy"], "astra")
         self.assertEqual(result["effort"], "high")
         self.assertEqual(result["gate"], "astra_policy")
@@ -177,7 +174,7 @@ class SplitPolicy(unittest.TestCase):
             answer["lease"]["confidence"] = confidence
             result = decision_from_answers(answer)
             self.assertIsNone(result["confidence"])
-            self.assertEqual(result["model"], jev.LUNA)
+            self.assertEqual(result["model"], jev.SOL)
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@ chat quota.
 import json
 import os
 import socket
+import secrets
 import tempfile
 import threading
 import time
@@ -59,6 +60,7 @@ class Edge(BaseHTTPRequestHandler):
     headers = []
     refuse = ()
     body = COMPLETED
+    content_type = "text/event-stream"
     reset_at = 0
     refuse_status = 429
     disconnect_after = None
@@ -87,7 +89,8 @@ class Edge(BaseHTTPRequestHandler):
         else:
             data = type(self).body
             self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
+            if self.content_type:
+                self.send_header("Content-Type", self.content_type)
         declared = len(data) + (1 if type(self).disconnect_after is not None else 0)
         self.send_header("Content-Length", str(declared))
         self.end_headers()
@@ -101,7 +104,8 @@ class Edge(BaseHTTPRequestHandler):
 
 class TandemHandoff(unittest.TestCase):
     def setUp(self):
-        self.enterContext(mock.patch.object(jev, "local_secret", return_value="fixture-local"))
+        self.caller = secrets.token_hex()
+        self.enterContext(mock.patch.object(jev, "local_secret", return_value=self.caller))
         Edge.attempts = []
         Edge.payloads = []
         Edge.headers = []
@@ -162,7 +166,7 @@ class TandemHandoff(unittest.TestCase):
         request = urllib.request.Request(
             f"http://127.0.0.1:{self.server.server_address[1]}/v1/responses",
             data=json.dumps(payload).encode(),
-            headers={"Content-Type": "application/json", "Authorization": "Bearer fixture-local"},
+            headers={"Content-Type": "application/json", "Authorization": "Bearer " + self.caller},
         )
         try:
             with urllib.request.urlopen(request, timeout=30) as response:
@@ -183,7 +187,7 @@ class TandemHandoff(unittest.TestCase):
             headers = [
                 b"POST /v1/responses HTTP/1.1",
                 b"Host: localhost",
-                b"Authorization: Bearer fixture-local",
+                b"Authorization: Bearer " + self.caller.encode(),
                 b"Content-Type: application/json",
             ]
             if content_length is not None:
@@ -505,9 +509,9 @@ class TandemHandoff(unittest.TestCase):
     def test_native_calls_replace_client_fast_and_max_with_the_jev_decision(self):
         jev.native_dry = lambda: None
         jev.load_key = lambda: "fixture-key"
-        for tier, depth, client_speed in ((jev.LUNA, "low", "priority"),
+        for tier, depth, client_speed in ((jev.SOL, "low", "priority"),
                                          (jev.TERRA, "high", "priority"),
-                                         (jev.LUNA, "medium", "fast"),
+                                         (jev.SOL, "medium", "fast"),
                                          (jev.SOL, "high", "priority"),
                                          (jev.ASTRA, "xhigh", "fast")):
             with self.subTest(tier=tier, depth=depth), mock.patch.object(
@@ -590,6 +594,60 @@ class TandemHandoff(unittest.TestCase):
                     self.assertEqual(attempt["usage"]["cached_input_tokens"], 80)
                     self.assertEqual(attempt["usage"]["reasoning_tokens"], 15)
 
+    def test_plain_json_completion_records_the_delivered_response(self):
+        for header in ("application/json", None):
+            with self.subTest(header=header), mock.patch.object(Edge, "content_type", header):
+                Edge.body = b'  {"object":"response","status":"completed","output":[{"type":"function_call","name":"test"}],"usage":{"input_tokens":12,"input_tokens_details":{"cached_tokens":3}}}\n'
+                self.assertEqual(self.call(), (200, Edge.body))
+                with open(jev.LOG_PATH) as log:
+                    row = json.loads(log.readlines()[-1])
+                self.assertEqual((row["status"], row["outcome_status"], row["completion_status"]),
+                                 (200, 200, "response.completed"))
+                attempt = row["attempts"][-1]
+                self.assertEqual(attempt["terminal_source"], "upstream")
+                self.assertEqual(attempt["usage"], {"input_tokens": 12, "cached_input_tokens": 3})
+
+    def test_plain_json_terminal_and_unknown_states_remain_distinct(self):
+        with mock.patch.object(Edge, "content_type", "application/json"):
+            for body, expected, code in [
+                (b'{"object":"response","status":"failed","error":{"code":"private-detail"}}',
+                 "response.failed", "other"),
+                (b'{"object":"response","status":"incomplete","output":[]}', "response.incomplete", None),
+                (b'{"object":"response","status":"cancelled"}', "response.cancelled", None),
+                (b'{"object":"response","status":"in_progress"}', "no_terminal", None),
+                (b'{"object":"unrelated","status":"completed"}', "no_terminal", None),
+                (b'{"error":{"message":"private-detail"}}', "no_terminal", None),
+                (b'not JSON', "no_terminal", None),
+            ]:
+                with self.subTest(body=body):
+                    Edge.body = body
+                    self.assertEqual(self.call(), (200, body))
+                    with open(jev.LOG_PATH) as log:
+                        row = json.loads(log.readlines()[-1])
+                    self.assertEqual((row["outcome_status"], row["completion_status"]), (502, expected))
+                    self.assertEqual(row["attempts"][-1].get("terminal_error_code"), code)
+                    self.assertNotIn("private-detail", json.dumps(row))
+
+    def test_plain_json_compact_response_shape_can_omit_the_object_tag(self):
+        with mock.patch.object(Edge, "content_type", "application/json"):
+            Edge.body = b'{"status":"completed","output":[{"type":"compaction","encrypted_content":"fixture"}]}'
+            self.assertEqual(self.call(), (200, Edge.body))
+            with open(jev.LOG_PATH) as log:
+                row = json.loads(log.readlines()[-1])
+            self.assertEqual(row["completion_status"], "response.completed")
+            self.assertEqual(row["outcome_status"], 200)
+
+    def test_plain_json_proven_empty_output_does_not_warm_the_route(self):
+        with mock.patch.object(Edge, "content_type", "application/json"):
+            Edge.body = b'{"object":"response","status":"completed","output":[]}'
+            status, body = self.call()
+            self.assertEqual(status, 502)
+            self.assertEqual(json.loads(body)["error"]["code"], "empty_completion")
+            with open(jev.LOG_PATH) as log:
+                row = json.loads(log.readlines()[-1])
+            self.assertEqual(row["completion_status"], "empty_completion")
+            self.assertEqual(row["outcome_status"], 502)
+
     def test_nonstream_failed_response_keeps_fixed_error_categories(self):
         Edge.body = (
             b'data: {"type":"response.failed","response":{"id":"r","status":"failed",'
@@ -649,7 +707,7 @@ class TandemHandoff(unittest.TestCase):
         with mock.patch.object(
             jev,
             "call_jev_routed",
-            return_value=jev_answer(jev.LUNA, "low", 0.9),
+            return_value=jev_answer(jev.SOL, "low", 0.9),
         ):
             status, body = self.call(reasoning={"effort": "high"})
         self.assertEqual(status, 200)

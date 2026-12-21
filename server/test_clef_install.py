@@ -3,9 +3,10 @@ import importlib.util
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import io
 import json
+import os
 import urllib.request
 import configparser
 import argparse
@@ -16,6 +17,42 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 spec = importlib.util.spec_from_file_location("clef_install", Path(__file__).with_name("install-clef.py"))
 installer = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(installer)
+
+
+class ClefGatewayInstall(unittest.TestCase):
+    @patch.object(installer, "picker_models", return_value=["jev/auto"])
+    @patch.object(installer.subprocess, "run")
+    def test_existing_selection_is_retained_on_explicit_takeover(self, query, picker):
+        query.return_value.returncode = 0
+        actions = []
+        query.side_effect = lambda *a, **kw: actions.append("query") or query.return_value
+        run = lambda *args: actions.append(args)
+        models = installer.configure_gateway(run, {"CODEX_ROUTER_NODE_BIN": "node"}, take_over=True)
+        self.assertEqual(actions[:2], [(installer.REPO / "router/bin/install", "--take-over-managed-router"),
+                                      "query"])
+        self.assertIn("edit", actions[2])
+        self.assertFalse(any("--providers" in action for action in actions))
+        self.assertEqual(actions[-1][1:], ("picker", "set", "jev/auto", "show"))
+        self.assertEqual(models, ["jev/auto"])
+
+    @patch.object(installer.subprocess, "run")
+    def test_failed_takeover_stops_before_provider_changes(self, query):
+        run = Mock(side_effect=RuntimeError("previous owner rejected"))
+        with self.assertRaises(RuntimeError):
+            installer.configure_gateway(run, {}, take_over=True)
+        query.assert_not_called()
+        run.assert_called_once()
+
+    @patch.object(installer.subprocess, "run")
+    def test_default_does_not_claim_an_existing_router(self, query):
+        query.return_value.returncode = 1
+        run = Mock()
+        installer.configure_gateway(run, {"CODEX_ROUTER_NODE_BIN": "node"})
+        calls = [c.args for c in run.call_args_list]
+        self.assertIn("add", calls[0])
+        self.assertFalse(any("--take-over-managed-router" in action for action in calls))
+        self.assertIn((installer.REPO / "router/install.sh", "--auto", "--providers", "configured", "--no-tray"),
+                      calls)
 
 
 class ClefCredentialFiles(unittest.TestCase):
@@ -71,7 +108,8 @@ class ClefInstallTransport(unittest.TestCase):
     def test_verify_rejects_hosted_or_misconfigured_adapter(self):
         expected = {"ok": True, "decision_provider": "clef", "decision_model": "clef-flash",
                     "decision_configured": True, "baseline_model": "gpt-6.1-sol",
-                    "effort_policy": "effort-bounds-v1"}
+                    "allowed_execution_models": ["gpt-6.1-sol", "gpt-6.3-astra"],
+                    "effort_policy": "effort-bounds-v2"}
         for overrides in [{"decision_provider": "jev"}, {"decision_configured": False},
                           {"decision_model": "other"}, {"baseline_model": "gpt-6-astra"},
                           {"effort_policy": "sol-cap-v1"}]:
@@ -82,6 +120,14 @@ class ClefInstallTransport(unittest.TestCase):
         with patch.object(installer, "local_opener") as opener:
             opener.return_value.open.return_value = io.BytesIO(json.dumps(expected).encode())
             installer.verify_clef_adapter()
+        selected = {**expected, "baseline_model": "gpt-6.2-sol",
+                    "allowed_execution_models": ["gpt-6.2-sol", "gpt-6.3-astra"]}
+        with patch.dict(os.environ, {"CLEF_SOL_MODEL": "gpt-6.2-sol"}), patch.object(installer, "local_opener") as opener:
+            opener.return_value.open.return_value = io.BytesIO(json.dumps(selected).encode())
+            installer.verify_clef_adapter()
+            opener.return_value.open.return_value = io.BytesIO(json.dumps(expected).encode())
+            with self.assertRaises(RuntimeError):
+                installer.verify_clef_adapter()
 
 
 class ClefRouterPreset(unittest.TestCase):

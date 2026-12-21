@@ -1,5 +1,6 @@
 """Verified checks are advisory; cost aggregates never preserve private content."""
 import json
+import secrets
 import os
 from pathlib import Path
 import sys
@@ -31,7 +32,7 @@ class AdaptiveFeedback(unittest.TestCase):
         self.store = feedback.FeedbackStore(self.directory)
 
     def record(self, scope="scope", completion="response.completed", usage=None):
-        self.store.record(scope, "gpt-6-luna", "medium", usage, 15, completion)
+        self.store.record(scope, "gpt-6.3-astra", "medium", usage, 15, completion)
 
     def test_recognized_real_checks_and_nested_exec_envelopes(self):
         commands = ("pytest -q", "python3 -m unittest discover", "node --test",
@@ -42,7 +43,7 @@ class AdaptiveFeedback(unittest.TestCase):
                 body = payload(check(str(index), command, {"output": {"output": "", "exit_code": 0}}))
                 summary = self.store.observe("scope", body)
                 self.assertEqual(summary["outcome"], "pass")
-                self.assertEqual(summary["attributed_route"], {"model": "gpt-6-luna", "effort": "medium"})
+                self.assertEqual(summary["attributed_route"], {"model": "gpt-6.3-astra", "effort": "medium"})
         row = self.store.context("scope")["route_statistics"][0]
         self.assertEqual(row["verified_passes"], len(commands))
         self.assertNotIn("success_rate", row)
@@ -182,14 +183,15 @@ class AdaptiveFeedback(unittest.TestCase):
 
     def test_unknown_usage_zero_counts_and_invalid_fields_stay_distinct(self):
         self.record(usage=None)
-        self.record(usage={"input_tokens": 0, "output_tokens": 10, "input_tokens_details": {"cached_tokens": 0}, "secret": "private"})
+        private = secrets.token_hex()
+        self.record(usage={"input_tokens": 0, "output_tokens": 10, "input_tokens_details": {"cached_tokens": 0}, "secret": private})
         self.record(usage={"input_tokens": True, "output_tokens": -1, "total_tokens": float("inf")})
         row = self.store.context("scope")["route_statistics"][0]
         self.assertEqual((row["samples"], row["usage_samples"]), (3, 1))
         self.assertEqual(row["token_samples"]["input_tokens"], 1)
         self.assertEqual(row["token_totals"]["input_tokens"], 0)
         self.assertEqual(row["token_samples"]["reasoning_tokens"], 0)
-        self.assertNotIn("private", json.dumps(row))
+        self.assertNotIn(private, json.dumps(row))
 
     def test_private_atomic_aggregate_persistence_reload_and_copy_isolation(self):
         self.record(usage={"input_tokens": 7, "output_tokens": 2})
@@ -230,7 +232,7 @@ class AdaptiveFeedback(unittest.TestCase):
         self.assertNotIn("private path", json.dumps(context))
         self.assertEqual(target.read_text(), "do not read or change")
         path.unlink()
-        path.write_text(json.dumps({"version": 1, "route_statistics": [{"model": "gpt-6-luna", "effort": "low", "samples": 10 ** 1000}]}))
+        path.write_text(json.dumps({"version": 1, "route_statistics": [{"model": "gpt-6.3-astra", "effort": "low", "samples": 10 ** 1000}]}))
         path.chmod(0o600)
         self.assertEqual(feedback.FeedbackStore(self.directory).context(None)["route_statistics"][0]["samples"], 0)
 
@@ -243,7 +245,7 @@ class AdaptiveFeedback(unittest.TestCase):
                 self.store.observe("last", payload(check(str(index))))
             self.assertEqual(len(self.store._scope("last")["seen"]), 64)
             self.store.record("last", "gpt-6-astra", "max", None, 1, "response.completed")
-            self.store.record("last", "gpt-6-luna", "unknown", None, 1, "response.completed")
+            self.store.record("last", "gpt-6.3-astra", "unknown", None, 1, "response.completed")
         context = self.store.context("last")
         self.assertLess(len(json.dumps(context)), 8192)
         self.assertEqual(len(context["route_statistics"]), 1)

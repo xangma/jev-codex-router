@@ -879,7 +879,7 @@ test("the skills step runs after the rollback trap is disarmed", () => {
 
 test("a failed skill refresh does not fail the POSIX install", { skip: !POSIX_SHELL_AVAILABLE }, () => {
   const source = readScript("bin", "install");
-  const start = source.indexOf('if [ "$target" = codex ]; then', source.indexOf("# The skill pack"));
+  const start = source.indexOf('if [ "$target" = codex ]', source.indexOf("# The skill pack"));
   const end = source.indexOf("\nfi\n", start);
   assert.ok(start >= 0 && end > start, "bin/install must keep the Codex skills step");
   const skillsStep = source.slice(start, end + 4);
@@ -890,6 +890,11 @@ printf 'continued\\n'`], { encoding: "utf8" });
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /continued/);
   assert.match(result.stderr, /skills could not be refreshed/);
+  const optOut = spawnSync("sh", ["-eu", "-c", `target=codex
+CODEX_ROUTER_INSTALL_SKILLS=0
+node() { exit 99; }
+${skillsStep}`], { encoding: "utf8" });
+  assert.equal(optOut.status, 0, optOut.stderr);
 });
 
 test("uninstall removes the managed skills", () => {

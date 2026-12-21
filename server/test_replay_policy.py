@@ -33,7 +33,7 @@ class ReplayPolicy(unittest.TestCase):
         (folder / f"{name}.jsonl").write_text("\n".join(json.dumps(r) for r in records))
 
     def test_current_gpt6_route_is_priced_but_unknown_actual_models_keep_savings_unknown(self):
-        pair = routing_policy.route_choice(routing_policy.LUNA, "low")
+        pair = routing_policy.route_choice(routing_policy.SOL, "low")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             self.write_session(root, "supported", "gpt-5.6-sol", 1_000_000)
@@ -54,13 +54,13 @@ class ReplayPolicy(unittest.TestCase):
             data = json.loads(result.read_text())
             self.assertEqual(data["turns"], 1)
             self.assertEqual(data["skipped_turns"], 1)
-            self.assertEqual(data["jev_usd"], 0.1)
+            self.assertEqual(data["jev_usd"], 2.0)
             self.assertEqual(data["scenarios_usd"]["gpt-6-luna"], 0.1)
             self.assertEqual(data["comparison_status"], "partial_priced_sample")
             self.assertIsNone(data["savings_pct"])
             self.assertEqual(data["unpriced_jev_turns"], 0)
             self.assertEqual(data["unpriced_actual_models"], {"unknown-model": 1})
-            self.assertIn(routing_policy.LUNA,
+            self.assertIn(routing_policy.SOL,
                           {route["route"] for route in data["routes_detail"].values()})
             self.assertEqual(data["policy_version"], routing_policy.POLICY_VERSION)
 

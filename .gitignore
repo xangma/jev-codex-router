@@ -22,3 +22,7 @@ __pycache__/
 auth.json
 caller-secret
 poc/backtest-*-results.json
+
+# SwiftPM shadow worker
+clef-text/.build/
+clef-text/.swiftpm/

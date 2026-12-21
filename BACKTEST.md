@@ -1,5 +1,8 @@
 # Local routing replay
 
+For matched executor quality measurements rather than fixed-volume rate-card
+simulation, see [CALIBRATION.md](CALIBRATION.md).
+
 `poc/backtest_savings.py` is an optional local simulation. It reads the user's
 own Codex session usage, sends bounded prompt excerpts to Jev for classification,
 and compares published API list rates while holding token volumes constant.

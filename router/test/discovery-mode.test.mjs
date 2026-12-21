@@ -150,7 +150,7 @@ test("discovery read ENOENT requires directory-entry absence before using the le
   }
 });
 
-test("disabling discovery empties the configured set and blinds every reader", async () => {
+test("disabling discovery empties providers and blocks Codex session sharing without consent", async () => {
   const { configuredProviderIds } = await import("../src/provider-selection.mjs");
   const { kimiOAuthStatus } = await import("../src/oauth-status.mjs");
   const { grokOAuthStatus } = await import("../src/grok-oauth-status.mjs");
@@ -173,8 +173,7 @@ test("disabling discovery empties the configured set and blinds every reader", a
     });
     assert.equal(nativeSessionFallbackEnabled(), false);
 
-    // Even the metadata is withheld: whether auth.json exists, and how old it
-    // is, is knowledge about a credential this process promised not to read.
+    // Without the separate sharing-consent marker, auth.json remains private.
     const session = nativeSessionStatus();
     assert.equal(session.present, false);
     assert.equal(session.usable, false);

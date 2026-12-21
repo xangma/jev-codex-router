@@ -242,6 +242,40 @@ test("native image 400 retries with fewer older screenshots", async () => {
   }
 });
 
+test("native image retry stops on a different status even with the same error body", async () => {
+  const attempts = [];
+  const native = await mockServer(async (request, response) => {
+    attempts.push(JSON.parse((await readBody(request)).text).input);
+    response.writeHead(attempts.length === 1 ? 400 : 403, { "Content-Type": "application/json" });
+    response.end('{"detail":"Bad Request"}');
+  });
+  const stateDir = stateDirectory();
+  const routerPort = await openPort();
+  const router = startRouter({ nativePort: native.port, routerPort, stateDir });
+  try {
+    await waitFor(`${routerBase(routerPort)}/models`, router);
+    const input = Array.from({ length: 8 }, (_, index) => ({
+      type: "function_call_output", call_id: `screen-${index}`,
+      output: [{ type: "input_image", image_url: `data:image/jpeg;base64,${"B".repeat(400)}${index}` }],
+    }));
+    const result = await fetch(`${routerBase(routerPort)}/responses`, {
+      method: "POST",
+      headers: { Authorization: "Bearer caller", "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "gpt-5.6-sol", input, stream: true }),
+    });
+    assert.equal(result.status, 403);
+    assert.deepEqual(await result.json(), { detail: "Bad Request" });
+    assert.equal(attempts.length, 2);
+    const remaining = attempts[1].flatMap((item) => item.output || [])
+      .filter((part) => part.type === "input_image");
+    assert.ok(remaining.length > 1, "a third request would have been able to drop more images");
+  } finally {
+    await stopChild(router);
+    await closeServer(native.server);
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
 test("default POST policy never replays after the origin consumed and executed the request", async () => {
   let executions = 0;
   const native = await mockServer(async (request, response) => {

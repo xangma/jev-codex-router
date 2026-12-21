@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 import { discoveryDisabled } from "./discovery-mode.mjs";
 import { writePrivateFile } from "./file-security.mjs";
 import { genericProviderConfigured } from "./generic-provider-readiness.mjs";
+import { isLoopbackGenericProviderEndpoint } from "./generic-provider-state.mjs";
 import { PROVIDER_SELECTION_PATH, STATE_DIR, TARGET } from "./paths.mjs";
 import {
   LISTED_MODELS,
@@ -33,6 +34,24 @@ const RETIRED_PROVIDER_ALIASES = new Map([["chatgpt-oauth", "grok-oauth"]]);
 
 function providerIds() {
   return [...PROVIDERS.keys()];
+}
+
+// A deliberate loopback bridge is different from discovering credentials or
+// remote providers. In no-discovery mode, inspect readiness only for these
+// explicitly registered, enabled routes; never touch other credential stores.
+export function explicitLoopbackGenericProviderIds(
+  providers = [...RUNTIME_PROVIDERS.values()],
+  isConfigured = genericProviderConfigured,
+) {
+  return providers
+    .filter((provider) => (
+      provider.generic === true &&
+      provider.enabled === true &&
+      provider.allowPrivate === true &&
+      isLoopbackGenericProviderEndpoint(provider.baseUrl)
+    ))
+    .filter((provider) => isConfigured(provider.id))
+    .map((provider) => provider.id);
 }
 
 // Protocol variants (registry `variantOf`) share their parent's credential and
@@ -91,11 +110,10 @@ function filterKnownProviderIds(values) {
 }
 
 export function configuredProviderIds() {
-  // Under --no-discovery nothing counts as configured, not even keyless local
-  // backends that read no credential: "configured" feeds the default
-  // selection, the catalog, and the enable gate, and an idle install promises
-  // all of those stay empty until the operator re-runs setup.
-  if (discoveryDisabled()) return [];
+  // No-discovery suppresses every account, keychain, CLI, and remote-provider
+  // probe. An explicitly enabled loopback bridge may check only its own local
+  // router-managed credential so a deliberate local integration can publish.
+  if (discoveryDisabled()) return explicitLoopbackGenericProviderIds();
   const poolAuthoritySnapshot = providerApiKeyAuthoritySnapshot();
   const configured = [];
   for (const provider of RUNTIME_PROVIDERS.values()) {

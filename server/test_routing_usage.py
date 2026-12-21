@@ -16,7 +16,7 @@ class Usage(unittest.TestCase):
         self.assertEqual(report.measured_usage(entries)["native_attempts"], 2)
         cache = report.prompt_cache_usage(entries)
         self.assertEqual(set(cache["by_model"]), {"gpt-6-sol", "gpt-6.1-sol"})
-        self.assertEqual(report.measured_usage(entries)["unknown_attempts"], 2)
+        self.assertEqual(report.measured_usage(entries)["priced_attempts"], 2)
         cached_only = {"input": 1_000_000, "cached": 1_000_000, "output": 0}
         self.assertEqual(report.turn_cost("gpt-6.1-sol", mix=cached_only), 0.10)
         self.assertEqual(report.turn_cost("gpt-6-sol", mix=cached_only), 0.20)
@@ -35,14 +35,15 @@ class Usage(unittest.TestCase):
             self.assertEqual(marker.terminal_error_code, "server_error")
             self.assertEqual(marker.terminal_source, "local_transport")
 
-    def test_terra_attempt_is_native_but_unverified_credit_rate_stays_unknown(self):
+    def test_current_terra_attempt_has_its_own_native_credit_rate(self):
         result = report.measured_usage([{"attempts": [{
-            "model": j.TERRA, "speed": "default",
+            "model": "gpt-6.1-terra", "speed": "default",
             "usage": {"input_tokens": 1000, "cached_input_tokens": 500, "output_tokens": 10},
         }]}])
         self.assertEqual(result["native_attempts"], 1)
-        self.assertEqual(result["unknown_attempts"], 1)
-        self.assertEqual(result["priced_attempts"], 0)
+        self.assertEqual(result["unknown_attempts"], 0)
+        self.assertEqual(result["priced_attempts"], 1)
+        self.assertEqual(result["routed_credits"], 0.014375)
 
     def test_fragmented_terminal_event_captures_only_token_counters(self):
         raw_usage = {"input_tokens": 1000, "output_tokens": 120, "total_tokens": 1120,
@@ -71,8 +72,16 @@ class Usage(unittest.TestCase):
                  "output_tokens": 100_000, "reasoning_tokens": 90_000}
         self.assertEqual(report.token_credits(report.LEGACY_SOL, usage), 78.0)
         self.assertEqual(report.token_credits(report.LEGACY_LUNA, usage), 4.4)
-        self.assertIsNone(report.token_credits(j.SOL, usage))
-        self.assertIsNone(report.token_credits(j.LUNA, usage))
+        self.assertEqual(report.token_credits(j.SOL, usage), 37.0)
+        self.assertEqual(report.token_credits(j.LUNA, usage), 1.95)
+        written = {**usage, "cache_write_input_tokens": 200_000}
+        self.assertEqual(report.token_credits("gpt-6.2-sol", written), 37.0)
+        self.assertEqual(report.token_credits("gpt-6.2-astra", written), 148.0)
+        self.assertEqual(report.token_credits("gpt-6-astra", written), 195.0)
+        self.assertEqual(report.turn_cost("gpt-6-astra"), 10.0)
+        self.assertEqual(report.turn_cost("gpt-6.2-sol"), 2.0)
+        self.assertEqual(report.turn_cost("gpt-6.2-astra"), 8.0)
+        self.assertIsNone(report.token_credits("gpt-6.2-sol", {**usage, "cached_input_tokens": 1_000_001}))
 
     def test_retries_count_and_external_fallback_does_not_inflate_native_savings(self):
         usage = {"input_tokens": 1_000_000, "cached_input_tokens": 0, "output_tokens": 0}
@@ -88,9 +97,10 @@ class Usage(unittest.TestCase):
         self.assertEqual(result["unknown_attempts"], 1)
         self.assertEqual(result["legacy_calls_without_attempts"], 1)
         self.assertEqual(result["routed_credits"], 105.0)
-        self.assertEqual(result["all_sol_credits"], 200.0)
-        self.assertEqual(result["all_sol_baseline_model"], report.LEGACY_SOL)
-        self.assertEqual(result["all_astra_credits"], 500.0)
+        self.assertEqual(result["all_sol_credits"], 100.0)
+        self.assertEqual(result["all_sol_baseline_model"], "gpt-6.2-sol")
+        self.assertEqual(result["all_astra_baseline_model"], "gpt-6.2-astra")
+        self.assertEqual(result["all_astra_credits"], 400.0)
 
     def test_current_and_historical_fast_calls_keep_their_api_surcharge(self):
         short_context = {"input": 1_000_000, "cached": 0, "output": 0}
@@ -99,11 +109,17 @@ class Usage(unittest.TestCase):
         self.assertEqual(report.turn_cost(j.LUNA), 0.1)
         self.assertEqual(report.turn_cost(j.SOL), 2.0)
         for model in (j.LUNA, j.SOL, report.LEGACY_LUNA, report.LEGACY_TERRA,
-                      report.LEGACY_SOL, j.ASTRA):
+                      report.LEGACY_SOL, report.ASTRA_62):
             self.assertAlmostEqual(report.turn_cost(model, speed="priority"),
                                    2 * report.turn_cost(model, speed="default"))
             self.assertAlmostEqual(report.turn_cost(model, speed="fast"),
                                    2 * report.turn_cost(model, speed="default"))
+
+    def test_current_astra_is_native_but_not_priced_as_the_old_generation(self):
+        self.assertIsNone(report.turn_cost(j.ASTRA))
+        measured = report.measured_usage([{"attempts": [{"model": j.ASTRA, "speed": "default"}]}])
+        self.assertEqual((measured["native_attempts"], measured["unknown_attempts"]), (1, 1))
+        self.assertEqual(measured["all_astra_baseline_model"], report.ASTRA_62)
 
     def test_report_cost_is_only_a_synthetic_rate_index(self):
         from datetime import datetime

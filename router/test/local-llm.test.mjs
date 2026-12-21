@@ -712,6 +712,10 @@ test("control persists a visible terminal error when install preflight fails", (
 // local endpoint is deliberately not loopback, so the command fails at a known
 // point after argument parsing.
 function runLocalModels(...args) {
+  return runLocalModelsWithEnv({}, ...args);
+}
+
+function runLocalModelsWithEnv(env, ...args) {
   const childState = mkdtempSync(path.join(os.tmpdir(), "local-llm-args-"));
   const result = spawnSync(process.execPath, [path.resolve("src/control.mjs"), "local-models", ...args], {
     cwd: path.resolve("."),
@@ -724,6 +728,7 @@ function runLocalModels(...args) {
       MODEL_ROUTER_OLLAMA_LOG: path.join(childState, "ollama.log"),
       MODEL_ROUTER_LOCAL_BASE_URL: "https://example.com",
       MODEL_ROUTER_OLLAMA_REGISTRY: "http://127.0.0.1:9",
+      ...env,
     },
   });
   return { ...result, childState, output: `${result.stdout || ""}${result.stderr || ""}` };
@@ -746,7 +751,13 @@ test("install accepts --yes and --force together, in either order", () => {
 
 test("cataloged Hugging Face GGUFs require the oversized-model override", () => {
   const tag = "hf.co/unsloth/GLM-5.3-Flash-GGUF:UD-IQ1_S";
-  const refused = runLocalModels("install", tag, "--yes");
+  // Make this a 16 GiB CPU-only fixture even on large development machines.
+  const preload = 'import os from "node:os"; os.totalmem = () => 16 * 1024 ** 3;';
+  const refused = runLocalModelsWithEnv({
+    // The bounded control process re-executes its worker in a child process.
+    NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(preload)}`,
+    PATH: "",
+  }, "install", tag, "--yes");
   assert.notEqual(refused.status, 0);
   const state = JSON.parse(readFileSync(path.join(refused.childState, "download.json"), "utf8"));
   assert.equal(state.status, "error");

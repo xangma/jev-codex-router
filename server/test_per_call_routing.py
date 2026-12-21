@@ -14,6 +14,8 @@ import sys
 import tempfile
 import threading
 import unittest
+import shutil
+import subprocess
 import urllib.request
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -24,6 +26,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import jev_server as jev  # noqa: E402
 from routing_policy import route_choice  # noqa: E402
+
+NODE = shutil.which("node")
 
 COMPLETED = (
     b'data: {"type":"response.created","response":{"id":"resp_call"}}\n\n'
@@ -86,7 +90,13 @@ class Edge(BaseHTTPRequestHandler):
 
     def do_POST(self):
         length = int(self.headers.get("Content-Length") or 0)
-        body = json.loads(self.rfile.read(length) or b"{}")
+        raw = self.rfile.read(length)
+        if self.headers.get("Content-Encoding") == "zstd":
+            decode = ("const compressed = require('node:fs').readFileSync(0); "
+                      "process.stdout.write(require('node:zlib').zstdDecompressSync(compressed))")
+            raw = subprocess.run([NODE, "-e", decode], input=raw, stdout=subprocess.PIPE,
+                                 check=True, timeout=5).stdout
+        body = json.loads(raw or b"{}")
         type(self).payloads.append(body)
         type(self).headers_seen.append(dict(self.headers))
         self.send_response(200)
@@ -163,7 +173,7 @@ class CacheScope(unittest.TestCase):
         payload = payload_for([message("user", "inspect")])
         payload["prompt_cache_options"]["ttl"] = "10s"
         scope = jev.cache_scope(payload, "inspect")
-        jev.remember_cache_model(scope, payload, jev.LUNA, 200, usage={}, now=100)
+        jev.remember_cache_model(scope, payload, jev.ASTRA, 200, usage={}, now=100)
         self.assertIsNone(jev.cache_affinity(scope, payload, now=111))
 
     def test_failed_external_or_unscoped_calls_warm_nothing(self):
@@ -275,7 +285,7 @@ class PerCallEndToEnd(unittest.TestCase):
     def test_each_sub_action_is_decided_and_can_swap_model(self):
         opening = [message("user", "run the tests and fix what breaks")]
         choices = [
-            answer(jev.LUNA, "low"),
+            answer(jev.ASTRA, "low"),
             answer(jev.SOL, "high"),
             answer(jev.TERRA, "medium"),
             answer(jev.ASTRA, "xhigh"),
@@ -288,7 +298,7 @@ class PerCallEndToEnd(unittest.TestCase):
         self.assertEqual(judge.call_count, 4)
         self.assertEqual(
             [p["model"] for p in Edge.payloads],
-            [jev.LUNA, jev.SOL, jev.TERRA, jev.ASTRA],
+            [jev.ASTRA, jev.SOL, jev.TERRA, jev.ASTRA],
         )
         self.assertEqual([r["routing_scope"] for r in self.records], ["one_call"] * 4)
         self.assertEqual(len({r["cache_scope"] for r in self.records}), 1)
@@ -316,7 +326,7 @@ class PerCallEndToEnd(unittest.TestCase):
         with mock.patch.object(
             jev, "call_jev_routed",
             side_effect=[
-                answer(jev.LUNA, "low", lease="tool_chain"),
+                answer(jev.ASTRA, "low", lease="tool_chain"),
                 answer(jev.SOL, "high"),
                 answer(jev.ASTRA, "high"),
             ],
@@ -348,7 +358,7 @@ class PerCallEndToEnd(unittest.TestCase):
             side_effect=[
                 answer(jev.SOL, "medium", lease="user_turn"),
                 answer(jev.TERRA, "medium", lease="user_turn"),
-                answer(jev.LUNA, "low"),
+                answer(jev.ASTRA, "low"),
             ],
         ) as judge:
             self.call(payload_for(opening))
@@ -374,7 +384,7 @@ class PerCallEndToEnd(unittest.TestCase):
         with mock.patch.object(
             jev, "call_jev_routed",
             side_effect=[
-                answer(jev.LUNA, "low", lease="tool_chain"),
+                answer(jev.ASTRA, "low", lease="tool_chain"),
                 answer(jev.SOL, "medium"),
             ],
         ) as judge:
@@ -401,13 +411,13 @@ class PerCallEndToEnd(unittest.TestCase):
         self.assertEqual(forwarded["input"][1:], history)
         self.assertEqual(self.records[-1]["effort_transport"], "configuration_update")
 
-    def test_sol_and_luna_effort_preserve_request_prefix(self):
+    def test_sol_and_astra_effort_preserve_request_prefix(self):
         history = [message("user", "continue the task")]
         with mock.patch.object(
             jev, "call_jev_routed",
-            side_effect=[answer(jev.SOL, "high"), answer(jev.LUNA, "medium")],
+            side_effect=[answer(jev.SOL, "high"), answer(jev.ASTRA, "medium")],
         ):
-            for model, effort in ((jev.SOL, "high"), (jev.LUNA, "medium")):
+            for model, effort in ((jev.SOL, "high"), (jev.ASTRA, "medium")):
                 sent = payload_for(history, reasoning={"effort": "low"})
                 self.call(sent)
                 forwarded = Edge.payloads[-1]
@@ -441,7 +451,7 @@ class PerCallEndToEnd(unittest.TestCase):
                 sent = payload_for(history, reasoning={"effort": effort})
                 self.call(sent)
                 forwarded = Edge.payloads[-1]
-                self.assertEqual(forwarded["model"], "gpt-6.1-sol")
+                self.assertEqual(forwarded["model"], "gpt-6.2-sol")
                 self.assertEqual(forwarded["reasoning"]["effort"], "low")
                 self.assertEqual(forwarded["input"], history)
                 self.assertEqual(self.records[-1]["effort_transport"], "request")
@@ -509,6 +519,15 @@ class PerCallEndToEnd(unittest.TestCase):
                          ("stale_prefix", "header_changed", None))
         self.assertEqual(Edge.payloads[1]["input"], continuation)
 
+    def test_hosted_auto_strips_a_retired_inline_model_but_preserves_history(self):
+        history = [message("user", "Inspect"), {"type": "configuration_update", "model": jev.LUNA},
+                   {"type": "configuration_update", "model": jev.LUNA, "reasoning": {"effort": "high"}}]
+        with mock.patch.object(jev, "call_jev_routed", return_value=answer(jev.SOL, "high")):
+            self.call(payload_for(history, reasoning={"effort": "low"}))
+        self.assertEqual(Edge.payloads[-1]["model"], jev.SOL)
+        self.assertEqual(Edge.payloads[-1]["input"],
+                         [history[0], {"type": "configuration_update", "reasoning": {"effort": "high"}}])
+
     def test_caller_configuration_update_is_never_duplicated(self):
         existing = {"type": "configuration_update", "reasoning": {"effort": "high"}}
         history = [existing, message("user", "inspect")]
@@ -523,7 +542,7 @@ class PerCallEndToEnd(unittest.TestCase):
         tools = opening + [tool_call("c0"), tool_step("c0", "done")]
         next_user = tools + [message("user", "continue")]
         with mock.patch.object(jev, "call_jev_routed", side_effect=[
-            answer(jev.SOL, "high"), answer(jev.LUNA, "low"), answer(jev.SOL, "high"),
+            answer(jev.SOL, "high"), answer(jev.ASTRA, "low"), answer(jev.SOL, "high"),
         ]):
             for history in (opening, tools, next_user):
                 self.call(payload_for(history, reasoning={"effort": "low"}))
@@ -558,7 +577,7 @@ class PerCallEndToEnd(unittest.TestCase):
     def test_next_decision_sees_successful_models_as_cache_affinity(self):
         opening = [message("user", "implement the bounded change")]
         continuation = opening + [tool_call("c0"), tool_step("c0", "ok")]
-        choices = [answer(jev.SOL, "medium"), answer(jev.LUNA, "low")]
+        choices = [answer(jev.SOL, "medium"), answer(jev.ASTRA, "low")]
         with mock.patch.object(jev, "call_jev_routed", side_effect=choices) as judge:
             self.call(payload_for(opening, reasoning={"effort": "low"}))
             self.call(payload_for(continuation, reasoning={"effort": "low"}))
@@ -617,12 +636,12 @@ class PerCallEndToEnd(unittest.TestCase):
                      message("user", "refactor the router tests")]
         with mock.patch.object(
             jev, "call_jev_routed",
-            side_effect=[answer(jev.SOL, "high"), answer(jev.LUNA, "medium")],
+            side_effect=[answer(jev.SOL, "high"), answer(jev.ASTRA, "medium")],
         ) as judge:
             self.call(payload_for(opening))
             self.call(payload_for(compacted))
         self.assertEqual(judge.call_count, 2)
-        self.assertEqual([p["model"] for p in Edge.payloads], [jev.SOL, jev.LUNA])
+        self.assertEqual([p["model"] for p in Edge.payloads], [jev.SOL, jev.ASTRA])
         self.assertEqual(Edge.payloads[-1]["input"], compacted)
 
     def test_compact_projection_never_becomes_execution_context(self):
@@ -636,7 +655,7 @@ class PerCallEndToEnd(unittest.TestCase):
         ]
         sent = payload_for(history)
         with mock.patch.object(
-            jev, "call_jev_routed", return_value=answer(jev.LUNA, "low")
+            jev, "call_jev_routed", return_value=answer(jev.ASTRA, "low")
         ) as judge:
             self.call(sent)
         decision_state = judge.call_args.args[1]
@@ -662,7 +681,7 @@ class PerCallEndToEnd(unittest.TestCase):
         second = [message("user", "first"), tool_call("c"), tool_step("c", "done")]
         with mock.patch.object(
             jev, "call_jev_routed",
-            side_effect=[answer(jev.LUNA, "low"), answer(jev.SOL, "high")],
+            side_effect=[answer(jev.ASTRA, "low"), answer(jev.SOL, "high")],
         ):
             self.call(payload_for(first, cache_key=cache_key))
             self.call(payload_for(second, cache_key=cache_key))
@@ -695,12 +714,12 @@ class PerCallEndToEnd(unittest.TestCase):
         self.assertEqual(Edge.payloads[-1]["tools"], [{"type": "web_search"}])
 
     def test_two_threads_route_independently(self):
-        with mock.patch.object(jev, "call_jev_routed", return_value=answer(jev.LUNA, "low")):
+        with mock.patch.object(jev, "call_jev_routed", return_value=answer(jev.ASTRA, "low")):
             self.call(payload_for([message("user", "first thread task")], cache_key="pck-a"))
         with mock.patch.object(jev, "call_jev_routed", return_value=answer(jev.SOL, "high")) as judge:
             self.call(payload_for([message("user", "second thread task")], cache_key="pck-b"))
         judge.assert_called_once()
-        self.assertEqual([p["model"] for p in Edge.payloads], [jev.LUNA, jev.SOL])
+        self.assertEqual([p["model"] for p in Edge.payloads], [jev.ASTRA, jev.SOL])
         self.assertNotEqual(self.records[0]["cache_scope"], self.records[1]["cache_scope"])
 
 

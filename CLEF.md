@@ -5,35 +5,26 @@ Apache-2.0 open-weight decision model, through llama.cpp's native System One
 endpoint. Clef selects the execution model and reasoning effort; Codex work still
 runs on your signed-in ChatGPT plan. There is no hosted Jev request in this profile.
 
-The Codex picker exposes **Auto (Clef)** (`jev/auto`). Its effort selector sets
-the **maximum GPT-6.1 Sol effort**, with medium as the default. **GPT-6 Luna defaults
-to medium, high, xhigh or max at every selector setting.** Luna low is excluded.
-Each model also has an editable effort floor and ceiling. Astra is blocked.
+**Auto (Clef)** (`jev/auto`) selects GPT-6.2 Sol for ordinary work and GPT-6.3
+Astra for difficult investigations, architecture, independent review and material
+risk. Flash chooses reasoning effort separately in the same local inference.
+Clef Text is an optional [shadow observer](CLEF-TEXT.md).
 
-| Selected effort | Luna choices | Sol choices |
-|---|---|---|
-| low | medium, high, xhigh, max | low |
-| medium | medium, high, xhigh, max | low, medium |
-| high | medium, high, xhigh, max | low, medium, high |
-| xhigh | medium, high, xhigh, max | low, medium, high, xhigh |
-| max | medium, high, xhigh, max | All five efforts |
+The picker sets the **maximum effort for both models**. The default is medium.
+For example, choosing xhigh permits low, medium, high and xhigh. Either model
+can use any eligible effort. A higher ceiling allows more reasoning when needed.
+The hidden `auto-cheap` and `auto-deep` aliases default to low and high.
 
-Clef jointly chooses a model and effort from the permitted pairs, balancing
-sufficient capability against total task cost and measured cache evidence.
-Increasing the ceiling expands its choices without forcing higher effort or
-removing Luna. A low ceiling can still select Luna at max, so the selector is
-not an overall token or latency budget. The table shows the default model ranges;
-configured ranges further restrict these choices.
-
-The old `jev/auto-cheap` and `jev/auto-deep` routes remain hidden aliases for
-existing conversations, defaulting to a low or high Sol ceiling respectively.
-An explicitly selected effort takes precedence over those defaults.
+Existing Luna bounds are ignored on read. A saved Luna pin never transfers to
+Astra. Existing Sol bounds still apply. An old Luna baseline or lease resolves
+to Sol subject to the active bounds. The separate [Auto Local](LOCAL-AUTO.md)
+profile still selects between its configured local executor and Sol.
 
 ## Effort floors and ceilings
 
 ```sh
 bin/jev-codex-router effort-policy show
-bin/jev-codex-router effort-policy set --luna-min high --luna-max xhigh
+bin/jev-codex-router effort-policy set --astra-min high --astra-max xhigh
 bin/jev-codex-router effort-policy set --sol-min medium --sol-max high
 bin/jev-codex-router effort-policy reset
 ```
@@ -43,17 +34,16 @@ on the next request without a service or Codex restart. The defaults are:
 
 ```json
 {
-  "luna": {"min": "medium", "max": "max"},
+  "astra": {"min": "low", "max": "max"},
   "sol": {"min": "low", "max": "max"}
 }
 ```
 
-Supported values are `low`, `medium`, `high`, `xhigh`, and `max`. To opt Luna low
-back in, set `--luna-min low`. Sol's effective ceiling is the lower of its configured
-maximum and the picker effort. If the picker ceiling is below Sol's floor, Sol
-is unavailable for that request; Luna remains available within its own range.
-The CLI rejects inverted ranges. Invalid JSON or invalid effort bounds stop
-new routing requests instead of silently discarding the restrictions.
+Supported values are `low`, `medium`, `high`, `xhigh` and `max`. Each effective
+ceiling is the lower of the configured maximum and the picker selection.
+A model whose floor exceeds this ceiling is unavailable for the request.
+When both models are ineligible the router returns HTTP 400 before classification
+or execution. Invalid ranges and malformed JSON also stop routing.
 
 Bounds apply to subagents using Auto, fresh decisions, reused routes, replayed
 reasoning updates and operational fallbacks. Editing them invalidates old route
@@ -64,7 +54,6 @@ leases. Alternate state directories follow the router's normal state configurati
 
 Prerequisites: Apple Silicon macOS, CMake, Ninja, Node.js 22.19+, Python 3.11+,
 Codex CLI with a working ChatGPT login, and the Hugging Face `hf` CLI.
-The tested machine has an M4 Max and 128 GiB unified memory.
 
 ```sh
 mkdir -p ~/repos
@@ -78,13 +67,8 @@ hf download ggml-org/Clef-Flash-GGUF Clef-Flash-Q8_0.gguf \
   --local-dir ~/.local/share/clef/models
 ```
 
-Q8_0 occupies 9,657,260,192 bytes. This setup was verified on 2026-10-10 with
-llama.cpp commit `aa94f2086147cd4bfbcff818ce998dffce5fcb39` and router upstream
-commit `b0a04a5413f0794844585b2d64487affeaf35d78`.
-
-The explicit OpenMP path avoids an older `/usr/local/lib/libomp.dylib` on this
-machine. Use your installed runtime's path, or configure `-DGGML_OPENMP=OFF`
-if OpenMP is unavailable. Metal and Accelerate remain enabled.
+The example uses the Homebrew OpenMP runtime. Adjust the library path for
+your installation or configure `-DGGML_OPENMP=OFF`.
 
 ## Install or refresh
 
@@ -101,6 +85,22 @@ python3 server/install-clef.py \
 session. `--smoke` sends one real request and consumes ChatGPT quota. Omit it for
 installation without a live request. The installer validates the running Clef
 profile either way; readiness alone does not prove end-to-end routing.
+
+When moving an existing managed router to another checkout, add
+`--take-over-managed-router`. This invokes the gateway's managed migration
+before updating the Clef provider. It preserves the current provider selection.
+Back up Codex configuration, router state, service definitions and the previous
+runtime before migration. Update the [shadow worker](CLEF-TEXT.md) alongside
+the adapter. Verify the running policy, the Auto picker and a fresh shadow
+pair after the move. Keep the previous checkout for rollback.
+
+Check the integration with `python3 server/clef_profile.py status`. A healthy
+adapter alone does not show that Codex uses it. To keep the default provider
+and start a separate Auto session, use `python3 server/clef_profile.py create`
+followed by `codex -p clef`. Creation requires a registered loopback provider
+and the merged Auto catalog. It writes only a new `clef.config.toml` under
+`CODEX_HOME`, defaults to xhigh, accepts `--effort` and refuses to overwrite
+a different profile. Use a Codex CLI supporting named file profiles.
 
 Fully quit and reopen Codex when convenient, then select Auto (Clef). The
 installer preserves your existing default model, agent preferences, and unrelated
@@ -162,31 +162,27 @@ CLEF_ENDPOINT=http://127.0.0.1:8082/v1/systemone
 CLEF_MODEL=clef-flash
 CLEF_API_KEY_FILE=<private local file>
 JEV_DECISION_TIMEOUT=30
-JEV_BASELINE_MODEL=gpt-6.1-sol
+JEV_BASELINE_MODEL=sol
 ```
 
-Clef execution is restricted to **Luna and Sol; Astra is disabled**. Its classifier
-asks for a joint model/effort choice and a route lease. Sol handles
-architecture and final or risk-focused review. A hard dispatch ceiling also caps
-historical Astra decisions and leases, configured baselines, shadow/kill-switch
-routes and empty-completion recovery at Sol. Replayed configuration updates cannot
-override the selected execution model or the selected adaptive effort. Clef
-requests also disable the parent router's cooldown rerouting and provider failover,
-so it cannot replace the chosen model or effort. A technical classifier/provider
-error uses Sol at medium effort, bounded by the selected Sol ceiling, and never
-retries through hosted Jev. The ceiling also applies to cached routes, recovery
-attempts and inline reasoning updates; changing it invalidates the route lease.
-Explicit test or check failures inform the next adaptive decision. Quota
-fallbacks accept only explicit Luna/Sol IDs; opaque provider aliases are excluded, so exhausted native usage may
-return an error instead of selecting another provider. Upstream behavior is
-unchanged when `JEV_DECISION_PROVIDER` is omitted.
+`CLEF_SOL_MODEL` defaults to `gpt-6.2-sol`. Set it to `gpt-6.1-sol` to select the previous generation. The service installer preserves this selection on subsequent updates. Use `JEV_BASELINE_MODEL=sol` alongside it so the fallback follows the selected Sol model. The adapter reports both settings through `/health`.
 
-The local adaptive policy supplies bounded aggregate feedback from prior routes:
-token usage, latency, and explicit test or check outcomes when available. These
-observations are advisory evidence for future decisions. They do not provide
-calibrated success probabilities or establish that a particular effort will save
-quota. HTTP status and a `completed` response indicate transport and completion;
-correctness evidence comes from explicit checks. Missing check outcomes remain
+Native Auto uses `CLEF_AUTO_POLICY=compact` by default. The adapter asks about
+model, effort and safe reuse in one request. It skips fixed choices and asks
+separate effort questions only when the ranges differ. The classic setting
+uses a joint choice over the same Sol/Astra options and is also used by older
+aliases. Neither setting offers Luna. See [the comparison](docs/clef-routing.md).
+
+The adapter enforces the same model list and effort limits on replay, leases,
+inline updates and retries. A technical fallback defaults to Sol medium,
+clamped to the eligible choices. The adapter never retries through hosted Jev.
+It blocks opaque quota aliases and nested provider failover. If the upstream
+provider has no eligible route, the request can fail.
+
+Compact Auto sends recent verification and consecutive failures when available.
+Lifetime token and latency statistics remain local. The classic question also
+receives bounded aggregate feedback. A completed HTTP request proves delivery.
+Only explicit checks provide evidence about correctness. Missing check outcomes remain
 unknown. Feedback is aggregated locally rather than storing prompt or response
 text. The owner-only aggregate file is
 `~/.codex/codex-router/adaptive-feedback.json`; keep it private with the other
@@ -240,25 +236,16 @@ reset llama.cpp's idle timer.
 ```sh
 curl -fsS http://127.0.0.1:4319/health
 JEV_DECISION_PROVIDER=clef python3 server/smoke.py --model jev/auto
-JEV_DECISION_PROVIDER=clef python3 server/smoke.py --sol-effort-cap low
-JEV_DECISION_PROVIDER=clef python3 server/smoke.py --sol-effort-cap high
+JEV_DECISION_PROVIDER=clef python3 server/smoke.py --effort-cap low
+JEV_DECISION_PROVIDER=clef python3 server/smoke.py --effort-cap high
 ```
 
-A successful smoke receipt reports `decision_source: clef`, matching `model` and
-`response_model`, `status: completed`, and `visible_model_effort: confirmed`.
-This verifies the routed request and visible model/effort signature. With the
-installed 300-second timeout on 2026-10-10, Clef reported sleeping at 301 seconds:
-combined router/child RSS fell from about 10.1 GiB to 263 MiB. A new native decision request reloaded the model
-and answered in 1.1 seconds. These are observations from this Mac, not latency
-or memory guarantees for another model or machine.
-
-The local validation also completed a real function-call/tool-result continuation
-with a model change from Sol to Luna between calls. Automated checks cover local
-credentials, redirects, routing failures, the no-Astra ceiling, and preserved settings.
-On 2026-10-10, all 296 server tests passed. The previous adaptive profiles were
-deployed and their three live smoke requests selected Luna at low effort for
-`Reply only OK`. HTTP checks also cover failed/pass outcomes, replay deduplication,
-lease reconsideration, rapid tool-result handoffs, and disconnected attempt costs.
+A successful smoke receipt reports `decision_source: clef`, a matching response
+model and the effective effort. Compact Auto leaves assistant text intact even
+when a user requests JSON in ordinary language. Smoke checks for an exact
+`OK` and returns `visible_model_effort: route_log`. Inspect the route log or a
+streamed reasoning summary for the selected model and effort. The classic
+path continues to check the visible reply header.
 
 Clef logs are in `~/Library/Logs/clef-flash.{out,err}.log`; adapter logs use
 `jev-router.{out,err}.log`. To stop Clef temporarily:

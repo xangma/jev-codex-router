@@ -7,8 +7,8 @@ import jev_server as jev
 
 
 class AnswerHeader(unittest.TestCase):
-    HEADER = "**🧠 gpt-6.1-sol · reasoning: low**\n\n"
-    TAG = " · 🧠 gpt-6.1-sol:low · "
+    HEADER = "**🧠 gpt-6.2-sol · reasoning: low**\n\n"
+    TAG = " · 🧠 gpt-6.2-sol:low · "
     OLD_HEADER = "**🧠 sol · thinking: low**\n\n"
     LEGACY = "\n\n— 🧠 sol · low"
 
@@ -153,8 +153,8 @@ class AnswerHeader(unittest.TestCase):
     def test_header_generation_uses_the_actual_route_and_handles_unknown_effort(self):
         with mock.patch.object(jev.os.path, "exists", return_value=False):
             self.assertEqual(jev.answer_signature({"model": jev.SOL, "effort": "low"}), self.HEADER)
-            self.assertIn("gpt-6-astra · reasoning: unspecified", jev.answer_signature({"model": jev.ASTRA}))
-            self.assertEqual(jev.route_marker(jev.SOL, "high"), " · 🧠 gpt-6.1-sol:high · ")
+            self.assertIn("gpt-6.3-astra · reasoning: unspecified", jev.answer_signature({"model": jev.ASTRA}))
+            self.assertEqual(jev.route_marker(jev.SOL, "high"), " · 🧠 gpt-6.2-sol:high · ")
         with mock.patch.object(jev.os.path, "exists", return_value=True):
             self.assertIsNone(jev.answer_signature({"model": jev.LUNA, "effort": "low"}))
 
@@ -178,7 +178,7 @@ class AnswerHeader(unittest.TestCase):
         self.assertEqual(payload["input"][0]["content"], "old answer")
 
     def test_unknown_effort_header_is_removed_from_replayed_history(self):
-        header = "**🚀 gpt-6-astra · reasoning: unspecified**\n\n"
+        header = "**🚀 gpt-6.3-astra · reasoning: unspecified**\n\n"
         payload = {"input": [{"role": "assistant", "content": header + "answer"}]}
         self.assertEqual(jev.strip_signatures(payload), 1)
         self.assertEqual(payload["input"][0]["content"], "answer")

@@ -7,11 +7,11 @@ import sys
 import tempfile
 
 from local_runtime import STATE
-from routing_policy import EFFORTS, LUNA, SOL
+from routing_policy import ASTRA, EFFORTS, SOL
 
 DEFAULT_BOUNDS = {
-    "luna": {"min": "medium", "max": "max"},
     "sol": {"min": "low", "max": "max"},
+    "astra": {"min": "low", "max": "max"},
 }
 
 
@@ -22,7 +22,7 @@ def bounds_path(path=None):
 
 def validate_bounds(value):
     if not isinstance(value, dict) or set(value) - set(DEFAULT_BOUNDS):
-        raise ValueError("Clef effort bounds must contain only luna and sol ranges")
+        raise ValueError("Clef effort bounds must contain only sol and astra ranges")
     result = {}
     for model, defaults in DEFAULT_BOUNDS.items():
         entry = value.get(model, {})
@@ -53,18 +53,25 @@ def load_bounds(path=None):
         value = json.loads(raw)
     except ValueError:
         raise ValueError("Clef effort bounds must be valid JSON") from None
+    return migrate_bounds(value)
+
+
+def migrate_bounds(value):
+    """Read v1 state without transferring retired settings to either model."""
+    if isinstance(value, dict) and "luna" in value:
+        value = {k: v for k, v in value.items() if k != "luna"}
     return validate_bounds(value)
 
 
 def allowed_efforts(model, bounds, sol_cap=None):
-    name = {LUNA: "luna", SOL: "sol"}.get(model, model)
+    name = {SOL: "sol", ASTRA: "astra"}.get(model, model)
     if name not in DEFAULT_BOUNDS:
-        raise ValueError("Clef effort bounds apply only to Luna and Sol")
+        raise ValueError("Clef effort bounds apply only to Sol and Astra")
     entry = bounds[name]
     floor, ceiling = EFFORTS.index(entry["min"]), EFFORTS.index(entry["max"])
-    if name == "sol" and sol_cap is not None:
+    if sol_cap is not None:
         if sol_cap not in EFFORTS:
-            raise ValueError("unsupported Clef Sol effort cap")
+            raise ValueError("unsupported Clef effort cap")
         ceiling = min(ceiling, EFFORTS.index(sol_cap))
     return list(EFFORTS[floor:ceiling + 1])
 
@@ -72,7 +79,7 @@ def allowed_efforts(model, bounds, sol_cap=None):
 def clamp_effort(model, effort, bounds, sol_cap=None):
     allowed = allowed_efforts(model, bounds, sol_cap)
     if not allowed:
-        raise ValueError("No permitted Sol effort below the selected picker ceiling")
+        raise ValueError("No permitted effort below the selected picker ceiling")
     effort = effort if effort in EFFORTS else "medium"
     index = max(EFFORTS.index(allowed[0]),
                 min(EFFORTS.index(effort), EFFORTS.index(allowed[-1])))
@@ -106,7 +113,7 @@ def main(argv=None):
     for model in DEFAULT_BOUNDS:
         for bound in ("min", "max"):
             change.add_argument(f"--{model}-{bound}", choices=EFFORTS)
-    commands.add_parser("reset", help="Restore Luna medium–max and Sol low–max")
+    commands.add_parser("reset", help="Restore Sol and Astra low–max")
     args = parser.parse_args(argv)
     try:
         if args.command == "reset":

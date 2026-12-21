@@ -4,7 +4,7 @@ import path from "node:path";
 import { secretEqual } from "./caller-auth.mjs";
 import { discoveryDisabled } from "./discovery-mode.mjs";
 import { writePrivateJson } from "./file-security.mjs";
-import { CODEX_HOME, NATIVE_SESSION_CONSENT_PATH } from "./paths.mjs";
+import { CODEX_HOME, NATIVE_SESSION_CONSENT_PATH, NATIVE_CALLER_AUTH_CONSENT_PATH } from "./paths.mjs";
 
 // The ChatGPT session the local Codex install already holds.
 //
@@ -39,19 +39,48 @@ function consentMarkerEnabled() {
   }
 }
 
+export function nativeCallerAuthEnabled() {
+  try {
+    const parsed = JSON.parse(readFileSync(NATIVE_CALLER_AUTH_CONSENT_PATH, "utf8"));
+    return parsed?.version === 1 && parsed.caller_auth === "enabled";
+  } catch {
+    return false;
+  }
+}
+
+export function setNativeCallerAuthEnabled(enabled) {
+  if (enabled) {
+    writePrivateJson(NATIVE_CALLER_AUTH_CONSENT_PATH,
+      { version: 1, caller_auth: "enabled" }, { directoryMode: 0o700 });
+  } else {
+    rmSync(NATIVE_CALLER_AUTH_CONSENT_PATH, { force: true });
+  }
+  return Boolean(enabled);
+}
+
 // The fallback widens what the caller key reaches -- with it, a local process
 // holding that key can spend the ChatGPT subscription and not only API-key
 // providers. Missing state therefore means off, unlike the old implicit
 // discovery behavior. `1` is an explicit headless opt-in and `0` an emergency
 // off switch; any other environment value is not consent.
 export function nativeSessionSharingEnabled() {
-  // --no-discovery composes with the dedicated env switch: the Codex session
-  // is a credential this process did not receive from its caller, so an idle
-  // install must never spend it.
-  if (discoveryDisabled()) return false;
+  // --no-discovery still blocks the session unless the user explicitly saved
+  // the separate sharing-consent marker. That marker authorizes only Codex's
+  // own auth.json, not provider, Keychain, or other CLI credential discovery.
+  const consented = consentMarkerEnabled();
+  if (discoveryDisabled() && !consented) return false;
   const override = process.env.CODEX_ROUTER_NATIVE_SESSION_FALLBACK;
-  if (override !== undefined) return override === "1";
-  return consentMarkerEnabled();
+  if (override !== undefined) return override === "1" && (!discoveryDisabled() || consented);
+  return consented;
+}
+
+// General discovery remains disabled; the explicit consent opens only the
+// Codex native session, its fixed account catalog, and native request paths.
+export function nativeSessionAccessAllowed({
+  discoveryOff = discoveryDisabled,
+  sharingEnabled = nativeSessionSharingEnabled,
+} = {}) {
+  return !discoveryOff() || sharingEnabled();
 }
 
 // Kept as an API alias for callers and integrations written against the first
@@ -93,10 +122,13 @@ function tokenEmail(idToken) {
 // turn, and there is nothing to gain from spending the last seconds of one.
 const EXPIRY_SKEW_MS = 120_000;
 
-function readAuthDocument() {
-  // Under --no-discovery the Codex auth file is never opened; status readers
-  // above report it absent rather than pretending to know what is inside.
-  if (discoveryDisabled()) return undefined;
+function readAuthDocument({ explicitSessionSharing = false, callerAuthentication = false } = {}) {
+  // Caller-only consent permits this read solely for bearer comparison. It
+  // does not authorize metadata/catalog reads or fallback session headers.
+  if (discoveryDisabled() && !explicitSessionSharing && !nativeSessionSharingEnabled()
+      && !(callerAuthentication && nativeCallerAuthEnabled())) {
+    return undefined;
+  }
   if (!existsSync(CODEX_AUTH_PATH)) return undefined;
   try {
     return JSON.parse(readFileSync(CODEX_AUTH_PATH, "utf8"));
@@ -129,8 +161,8 @@ function sessionFromAuthDocument(parsed) {
   }
 }
 
-function readSession() {
-  return sessionFromAuthDocument(readAuthDocument());
+function readSession(options) {
+  return sessionFromAuthDocument(readAuthDocument(options));
 }
 
 /**
@@ -142,7 +174,7 @@ function readSession() {
  * credential must only be used for that fixed account-catalog endpoint.
  */
 export async function nativeAccountCatalogHeaders() {
-  if (discoveryDisabled()) return undefined;
+  if (!nativeSessionAccessAllowed()) return undefined;
   let session = readSession();
   if (session?.expired) {
     await refreshViaCodex();
@@ -159,7 +191,7 @@ export async function nativeAccountCatalogHeaders() {
 // This never enables session sharing; it only verifies the caller's own token.
 export function nativeSessionTokenMatches(token) {
   if (typeof token !== "string" || !token) return false;
-  const auth = readAuthDocument();
+  const auth = readAuthDocument({ callerAuthentication: true });
   const session = sessionFromAuthDocument(auth);
   const actuallyExpired = session?.expiresAtMs !== undefined && session.expiresAtMs <= Date.now();
   if (session && !actuallyExpired && secretEqual(token, session.accessToken)) return true;
@@ -172,6 +204,12 @@ export function nativeSessionTokenMatches(token) {
     ? auth.OPENAI_API_KEY
     : "";
   return Boolean(apiKey && secretEqual(token, apiKey));
+}
+
+// A caller-only grant can relay exactly the credential already on this request.
+// Requests from Jev/harness with only a local capability still require sharing.
+export function nativeRequestAccessAllowed(token) {
+  return nativeSessionAccessAllowed() || nativeSessionTokenMatches(token);
 }
 
 /**
@@ -191,18 +229,13 @@ export function setNativeSessionSharingEnabled(enabled) {
     rmSync(NATIVE_SESSION_CONSENT_PATH, { force: true });
     return false;
   }
-  if (discoveryDisabled()) {
-    throw new Error(
-      "ChatGPT session sharing cannot be enabled while credential discovery is disabled.",
-    );
-  }
   const override = process.env.CODEX_ROUTER_NATIVE_SESSION_FALLBACK;
   if (override !== undefined && override !== "1") {
     throw new Error(
       "ChatGPT session sharing is forced off by CODEX_ROUTER_NATIVE_SESSION_FALLBACK. Remove that environment override or set it to 1 before enabling sharing.",
     );
   }
-  const session = readSession();
+  const session = readSession({ explicitSessionSharing: true });
   if (!session || session.expired) {
     throw new Error(
       "No usable ChatGPT session is available. Run `codex login`, complete the browser sign-in, then retry.",
@@ -271,7 +304,6 @@ export async function refreshViaCodex({ now = Date.now() } = {}) {
  * the request exactly as it arrived.
  */
 export function nativeSessionHeaders() {
-  if (discoveryDisabled()) return undefined;
   if (!nativeSessionSharingEnabled()) return undefined;
   const session = readSession();
   if (!session) return undefined;
@@ -290,7 +322,6 @@ export function nativeSessionHeaders() {
 }
 
 export function nativeSessionAvailable() {
-  if (discoveryDisabled()) return false;
   return Boolean(nativeSessionHeaders());
 }
 
@@ -301,10 +332,11 @@ export function nativeSessionAvailable() {
  * from "not signed in".
  */
 export function nativeSessionStatus() {
-  // Whether auth.json exists, and how old it is, is metadata about a
-  // credential this process promised not to look at. Reporting it absent is
-  // the same answer every other guarded reader gives under --no-discovery.
-  if (discoveryDisabled()) {
+  const sharingEnabled = nativeSessionSharingEnabled();
+  // Without explicit sharing consent, no-discovery hides even auth.json's
+  // presence and age. Once consent exists, only this Codex-owned session may
+  // be read to report whether the authorized route is usable.
+  if (discoveryDisabled() && !sharingEnabled) {
     return {
       path: CODEX_AUTH_PATH,
       present: false,
@@ -318,7 +350,9 @@ export function nativeSessionStatus() {
     };
   }
   const present = existsSync(CODEX_AUTH_PATH);
-  const session = present ? readSession() : undefined;
+  const session = present
+    ? readSession()
+    : undefined;
   let ageHours;
   if (present) {
     try {
@@ -327,7 +361,6 @@ export function nativeSessionStatus() {
       ageHours = undefined;
     }
   }
-  const sharingEnabled = nativeSessionSharingEnabled();
   return {
     path: CODEX_AUTH_PATH,
     present,

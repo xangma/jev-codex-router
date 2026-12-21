@@ -3,7 +3,11 @@ import { existsSync, readFileSync } from "node:fs";
 
 import { Agent, EnvHttpProxyAgent, fetch as undiciFetch } from "undici";
 
-import { nativeAccountCatalogHeaders } from "./codex-native-session.mjs";
+import {
+  nativeAccountCatalogHeaders,
+  nativeSessionAccessAllowed,
+  nativeSessionSharingEnabled,
+} from "./codex-native-session.mjs";
 import { codexVersion } from "./codex-binary.mjs";
 import { secretEqual } from "./caller-auth.mjs";
 import { withCatalogPublicationLock } from "./catalog-publication-lock.mjs";
@@ -281,16 +285,18 @@ async function refreshNativeAccountCatalogUnlocked({
 
 export async function refreshNativeAccountCatalog({
   discoveryOff = discoveryDisabled,
+  sharingEnabled = nativeSessionSharingEnabled,
   lock = withCatalogPublicationLock,
   lockOptions,
   ...options
 } = {}) {
   // This guard precedes the lock, cache read, auth read, Codex spawn, and
-  // network request. --no-discovery promises that all account-derived
-  // artifacts stay untouched, including models_cache.json.
-  if (discoveryOff()) return { status: "disabled" };
+  // network request. Only explicit native consent opens Codex account data
+  // while all other credential discovery remains disabled.
+  const allowed = () => nativeSessionAccessAllowed({ discoveryOff, sharingEnabled });
+  if (!allowed()) return { status: "disabled" };
   return lock(
-    () => discoveryOff()
+    () => !allowed()
       ? { status: "disabled" }
       : refreshNativeAccountCatalogUnlocked(options),
     lockOptions,

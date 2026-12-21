@@ -174,3 +174,14 @@ test(
     }
   },
 );
+
+test("prefers the updated macOS app CLI over legacy and standalone installs", () => {
+  const candidates = codexCandidatePaths({ platform: "darwin" });
+  for (const app of ["ChatGPT", "Codex"]) {
+    const root = `/Applications/${app}.app/Contents/Resources`;
+    const bundled = `${root}/codex-cli/CodexCLI.app/Contents/MacOS/codex`;
+    assert.ok(candidates.includes(bundled));
+    assert.ok(candidates.indexOf(bundled) < candidates.indexOf(`${root}/codex`));
+    assert.ok(candidates.indexOf(bundled) < candidates.indexOf("/opt/homebrew/bin/codex"));
+  }
+});

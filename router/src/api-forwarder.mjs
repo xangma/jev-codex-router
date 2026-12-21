@@ -1242,6 +1242,20 @@ function normalizeBody(buffer, contentType, route) {
   if (provider.id === "meta" && Array.isArray(payload.tools)) {
     payload.tools = stripSearchContentTypes(payload.tools);
   }
+  // LiteLLM can drop flat effort for gateway model IDs. Resolve the relay marker
+  // against this model’s advertised ladder before applying provider-specific rules.
+  if (payload.router_reasoning_effort !== undefined) {
+    const requested = payload.router_reasoning_effort;
+    const levels = (model.reasoningLevels || []).map((level) => level.effort);
+    // One declared rung is not a ladder: those entries either have no effort
+    // control or reject every value but their own, and the profile chain below
+    // drops the parameter for them.
+    const effort = levels.length > 1 && typeof requested === "string"
+      ? declaredEffort(requested, levels)
+      : undefined;
+    if (effort) payload.reasoning_effort = effort;
+    delete payload.router_reasoning_effort;
+  }
   // Strip empty tools array and dangling tool_choice for all routes.
   // Strict upstreams (vLLM >=0.20 Pydantic) refuse both, and Codex sends
   // tools: [] on compaction and plain chat. Log when a request is changed.

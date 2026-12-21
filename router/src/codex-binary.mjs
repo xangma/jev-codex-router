@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { isShimFile, resolveRealCodex } from "./codex-shim.mjs";
+import { nativeSessionAvailable } from "./codex-native-session.mjs";
 import { discoveryDisabled } from "./discovery-mode.mjs";
 import { commandOnPath, preferSpawnablePath, spawnableCommand } from "./spawnable-command.mjs";
 
@@ -59,6 +60,8 @@ export function codexCandidatePaths({
         platform === "win32" ? "codex.exe" : "codex",
       ),
     platform === "darwin" && path.join(home, ".local", "bin", "codex"),
+    "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+    "/Applications/Codex.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
     "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
     "/Applications/ChatGPT.app/Contents/Resources/codex",
     "/Applications/Codex.app/Contents/Resources/codex",
@@ -164,11 +167,10 @@ export function codexVersion() {
 // to act on an unknown instead of treating it as a definite "logged out".
 export function codexAuthStatus() {
   // `codex login status` is a credential probe, so --no-discovery skips the
-  // spawn entirely. The distinct reason keeps this apart from "probe-failed":
-  // the catalog treats it like a deliberate signed-out answer (publish no
-  // native models) instead of refusing to rebuild.
+  // spawn entirely. A separately consented native session can still publish its catalog.
   if (discoveryDisabled()) {
-    return { authenticated: false, reason: "discovery-disabled" };
+    const authenticated = nativeSessionAvailable();
+    return { authenticated, reason: authenticated ? "native-session-consented" : "discovery-disabled" };
   }
   const binary = findCodexBinary();
   if (!binary) return { authenticated: false, reason: "codex-not-found" };

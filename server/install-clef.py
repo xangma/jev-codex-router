@@ -15,7 +15,10 @@ import sys
 import time
 import urllib.request
 
+from healthcheck import clef_sol_model
+from clef_profile import codex_status
 from local_executor import load_executor
+from local_runtime import resolve_runtime_paths
 
 REPO = Path(__file__).resolve().parent.parent
 LABEL = "com.xangma.clef-flash"
@@ -145,11 +148,35 @@ def wait_clef(key_file, timeout=120):
 def verify_clef_adapter():
     with local_opener().open("http://127.0.0.1:4319/health", timeout=5) as response:
         health = json.load(response)
+    sol = clef_sol_model(health, os.environ.get("CLEF_SOL_MODEL"))
     expected = {"decision_provider": "clef", "decision_model": "clef-flash",
-                "decision_configured": True, "baseline_model": "gpt-6.1-sol",
-                "effort_policy": "effort-bounds-v1"}
-    if not health.get("ok") or any(health.get(key) != value for key, value in expected.items()):
+                "decision_configured": True, "baseline_model": sol,
+                "effort_policy": "effort-bounds-v2"}
+    if sol is None or not health.get("ok") or any(health.get(key) != value for key, value in expected.items()):
         raise RuntimeError("The running adapter does not match the local Clef profile")
+
+
+def configure_gateway(run, env, *, take_over=False):
+    # Transfer ownership before editing an existing provider from a new checkout.
+    # The full installer validates the previous owner and keeps the selected providers.
+    if take_over:
+        run(REPO / "router/bin/install", "--take-over-managed-router")
+    cli = REPO / "router/bin/codex-router"
+    exists = subprocess.run([str(cli), "providers", "generic", "show", "jev", "--json"],
+                            cwd=REPO, env=env, capture_output=True).returncode == 0
+    run(cli, "providers", "generic", "edit" if exists else "add", "jev", "--name", "Clef Router",
+        "--base-url", "http://127.0.0.1:4319/v1", "--adapter", "openai-responses", "--allow-private")
+    run(cli, "providers", "generic", "enable", "jev")
+    run(env["CODEX_ROUTER_NODE_BIN"], REPO / "server/configure-model.mjs")
+    run(env["CODEX_ROUTER_NODE_BIN"], REPO / "server/configure-auth.mjs")
+    run(cli, "chatgpt-session", "enable")
+    if not take_over:
+        run(REPO / "router/install.sh", "--auto", "--providers", "configured", "--no-tray")
+    run(cli, "refresh-catalog")
+    models = picker_models()
+    for picker_model in models:
+        run(REPO / "router/bin/control", "picker", "set", picker_model, "show")
+    return models
 
 
 def main():
@@ -164,6 +191,8 @@ def main():
     parser.add_argument("--node", default=shutil.which("node"))
     parser.add_argument("--share-chatgpt", action="store_true",
                         help="Allow the local router to use Codex's signed-in ChatGPT session")
+    parser.add_argument("--take-over-managed-router", action="store_true",
+                        help="Move an existing managed router to this checkout and retain its provider selection")
     parser.add_argument("--smoke", action="store_true",
                         help="Send one quota-consuming Codex request after installation")
     args = parser.parse_args()
@@ -183,14 +212,16 @@ def main():
     env["CODEX_ROUTER_NODE_BIN"] = node
     env["CODEX_ROUTER_INSTALL_SKILLS"] = "0"
     env["CODEX_ROUTER_MANAGE_AGENT_DEFAULTS"] = "0"
-    codex_home = Path(env.get("CODEX_HOME", str(Path.home() / ".codex")))
-    state = Path(env.get("MODEL_ROUTER_STATE_DIR") or env.get("CODEX_ROUTER_STATE_DIR")
-                 or env.get("KIMI_CODEX_STATE_DIR") or str(codex_home / "codex-router"))
+    _, home_path, state_path = resolve_runtime_paths(env)
+    codex_home, state = Path(home_path).resolve(), Path(state_path).resolve()
+    if args.take_over_managed_router and not (state / "enabled-providers.json").is_file():
+        parser.error("Managed takeover requires an existing router provider selection")
+    env["CODEX_HOME"] = str(codex_home)
     env["CODEX_ROUTER_STATE_DIR"] = str(state)
     key_file = state / "clef-api.key"
     env.update(JEV_DECISION_PROVIDER="clef", CLEF_ENDPOINT="http://127.0.0.1:8082/v1/systemone",
                CLEF_MODEL="clef-flash", CLEF_API_KEY_FILE=str(key_file),
-               JEV_DECISION_TIMEOUT="30", JEV_BASELINE_MODEL="gpt-6.1-sol")
+               JEV_DECISION_TIMEOUT="30", JEV_BASELINE_MODEL="sol")
 
     def run(*command, capture=False):
         return subprocess.run([str(part) for part in command], cwd=REPO, env=env,
@@ -262,29 +293,21 @@ def main():
             time.sleep(1)
     wait_clef(key_file)
 
-    cli = REPO / "router/bin/codex-router"
-    exists = subprocess.run([str(cli), "providers", "generic", "show", "jev", "--json"],
-                            cwd=REPO, env=env, capture_output=True).returncode == 0
-    run(cli, "providers", "generic", "edit" if exists else "add", "jev", "--name", "Clef Router",
-        "--base-url", "http://127.0.0.1:4319/v1", "--adapter", "openai-responses", "--allow-private")
-    run(cli, "providers", "generic", "enable", "jev")
-    run(node, REPO / "server/configure-model.mjs")
-    run(node, REPO / "server/configure-auth.mjs")
-    run(cli, "chatgpt-session", "enable")
-    run(REPO / "router/install.sh", "--auto", "--providers", "configured", "--no-tray")
-    run(cli, "refresh-catalog")
-    models = picker_models()
-    for picker_model in models:
-        run(REPO / "router/bin/control", "picker", "set", picker_model, "show")
+    models = configure_gateway(run, env, take_over=args.take_over_managed_router)
     env["JEV_PYTHON"] = sys.executable
     run("/bin/zsh", REPO / "server/install-service.sh")
     verify_clef_adapter()
+    integration = codex_status(codex_home, state)
+    if not integration["picker_ready"]:
+        print("Clef is running, but the default picker bypasses Auto. "
+              "Run python3 server/clef_profile.py status to check integration.", file=sys.stderr)
+        raise RuntimeError("Codex is not using the installed Auto (Clef) catalog and router")
     if args.smoke:
         run(sys.executable, REPO / "server/smoke.py")
     print(json.dumps({"installed": "clef", "model": "jev/auto", "models": list(models),
-                      "display": "Auto (Clef)", "models_preset": str(preset_file),
+                      "display": "Auto (Clef)", "codex": integration, "models_preset": str(preset_file),
                       "sleep_idle_seconds": args.sleep_idle_seconds,
-                      "next": "Restart Codex when convenient, then select Auto (Clef). Effort sets the maximum Sol effort; use effort-policy to set model floors and ceilings."}))
+                      "next": "Restart Codex when convenient, then select Auto (Clef). Effort sets the maximum effort for Sol and Astra; use effort-policy to set model floors and ceilings."}))
 
 
 if __name__ == "__main__":

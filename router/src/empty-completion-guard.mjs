@@ -276,7 +276,7 @@ function itemHasContent(item) {
   // Namespace restoration turns the Chat search relay back into this native
   // client action before the guard runs. Treating it as empty hides discovery
   // from the client and repeats the same generation without its tool result.
-  if (["function_call", "custom_tool_call", "tool_search_call"].includes(item.type)) return true;
+  if (typeof item.type === "string" && item.type.endsWith("_call")) return true;
   if (item.type && item.type !== "message") return false;
   if (Array.isArray(item.content)) return item.content.some(partHasContent);
   return partHasContent(item);

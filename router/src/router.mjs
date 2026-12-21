@@ -131,7 +131,6 @@ import {
 } from "./responses-ws-client.mjs";
 import { providerPoolRegistry } from "./provider-ws-pool.mjs";
 import { createHealthCache } from "./health-cache.mjs";
-import { discoveryDisabled } from "./discovery-mode.mjs";
 import { readNativeAliases, readNativeAliasSnapshot, resolveNativeAliasRoute } from "./native-alias.mjs";
 import { nativeContextVariantBase } from "./native-context-variants.mjs";
 import { normalizeNativeReasoningEffort } from "./native-reasoning-effort.mjs";
@@ -311,6 +310,7 @@ import { VERSION } from "./version.mjs";
 import {
   nativeSessionHeaders,
   nativeSessionTokenMatches,
+  nativeRequestAccessAllowed,
 } from "./codex-native-session.mjs";
 import {
   installStableFetchTransport,
@@ -424,6 +424,10 @@ const EMPTY_COMPLETION_PRELUDE_MS =
   configuredEmptyCompletionPreludeMs >= 0
     ? configuredEmptyCompletionPreludeMs
     : 30_000;
+// Jev can pause after the prologue while its selected executor is thinking.
+const configuredStreamStallMs = Number(process.env.CODEX_ROUTER_STREAM_STALL_MS);
+const STREAM_STALL_OVERRIDE_MS = Number.isFinite(configuredStreamStallMs) && configuredStreamStallMs > 0
+  ? configuredStreamStallMs : undefined;
 // Grok can pause between reasoning events for longer than the short prologue
 // budget. Bound that pause independently; never replay an already visible turn.
 // Every transport hop on the Grok path is sized from the same value.
@@ -1150,6 +1154,12 @@ async function nativeResponsesWebSocketFetch(url, init, { fallbackFetch, onSent,
     lease.release();
     throw error;
   }
+}
+
+// Jev owns the archive for an Auto turn. A second readback hint on either
+// gateway hop changes the history seen by the classifier and executor.
+function preserveJevReplay(request, route) {
+  return route?.provider === "jev" || request.headers["x-codex-router-canonical-replay"] === "1";
 }
 
 function routedResponsesTarget(route) {
@@ -3143,7 +3153,7 @@ async function summarize(request, payload, route, signal, { allowFailover = true
   // The summarizer may select source IDs, but only this deterministic pass can
   // decide which source types and machine outcomes enter a kcr2 checkpoint.
   const prepared = prepareCompaction(normalized);
-  const agingEnabled = toolResultAgingEnabled();
+  const agingEnabled = toolResultAgingEnabled() && !preserveJevReplay(request, route);
   // Compaction replays every image the conversation still holds, and it runs
   // exactly when the conversation is at its largest, so it is the request most
   // likely to cross the provider's per-request image ceiling. It is reduced by
@@ -3379,9 +3389,8 @@ async function summarize(request, payload, route, signal, { allowFailover = true
         continue;
       }
     }
-    if (!allowFailover) return { ...last, failed };
-    if (!verdict.swap) return { ...last, failed };
-    recordProviderCooldown(attemptRoute.provider, verdict);
+    if (verdict.swap) recordProviderCooldown(attemptRoute.provider, verdict);
+    if (!allowFailover || !verdict.swap) return { ...last, failed };
     if (index + 1 < attempts.length) {
       logFailover(
         attemptRoute,
@@ -4081,6 +4090,13 @@ async function buildRoutedRequest({ request, payload, route, agedInput }) {
   if (rejectsWebSearchOptions(route)) delete routed.web_search_options;
   // Adapt the final caller policy, including child effort overrides, at the
   // Responses-to-Chat boundary so the bridge cannot retain an earlier effort.
+  // Carry the selected effort across the LiteLLM Chat bridge. Native Responses
+  // routes preserve the standard reasoning object.
+  delete routed.router_reasoning_effort;
+  if (chatCompletionsProvider && !provider?.keyless) {
+    const effort = routed.reasoning?.effort ?? routed.reasoning_effort;
+    if (typeof effort === "string" && effort) routed.router_reasoning_effort = effort;
+  }
   routed = grokBridgeRequest(routed, route, request);
   const usageDiagnostics = routedUsageDiagnostics(routed, route);
   return {
@@ -4513,11 +4529,8 @@ async function attemptFreePoolFailover({
   return undefined;
 }
 
-// The local answer an idle install gives instead of native forwarding. With
-// discovery disabled the native path is impossible by construction -- the
-// session fallback never reads auth.json -- so traffic that would leave for
-// chatgpt.com is refused before any upstream fetch, keeping the --no-discovery
-// promise that nothing leaves this machine.
+// Refuse native forwarding locally when an idle install has neither an
+// authorized caller session nor explicitly enabled ChatGPT sharing.
 function writeIdleNoProviderError(response) {
   writeJson(response, 503, {
     error: {
@@ -4813,7 +4826,7 @@ async function handleResponses(request, response, requestUrl) {
     // Anything without a route from here on is native GPT traffic. An install
     // that merely hid every provider keeps its native passthrough -- that has
     // always worked -- but an idle --no-discovery install answers locally.
-    if (!route && discoveryDisabled()) {
+    if (!route && !nativeRequestAccessAllowed(bearerToken(request.headers.authorization))) {
       writeIdleNoProviderError(response);
       return;
     }
@@ -5003,7 +5016,7 @@ async function handleResponses(request, response, requestUrl) {
         controller.signal,
       );
       searchContract = routedSearchContract(searchSnapshot, normalizedInput);
-      agingEnabled = toolResultAgingEnabled();
+      agingEnabled = toolResultAgingEnabled() && !preserveJevReplay(request, route);
       const built = await prepareRoutedRequest({
         request,
         payload,
@@ -5126,7 +5139,7 @@ async function handleResponses(request, response, requestUrl) {
           const aged = await ageToolResultsWithRecovery(native.input, {
             tools: toolResultReadbackTools(payload, { native: true }),
             scope: toolResultRecoveryScope(threadIdFromHeaders(request.headers), payload),
-            enabled: nativeToolResultAgingEnabled(),
+            enabled: nativeToolResultAgingEnabled() && !preserveJevReplay(request),
           });
           native.input = aged.input;
           toolResultAging = aged.stats;
@@ -5235,12 +5248,13 @@ async function handleResponses(request, response, requestUrl) {
     if (!route && !compactV1 && !compactV2 && upstream.status === 400 &&
         imageBudget?.imageReferencesSeen > imageBudget?.imageReferencesDropped &&
         nothingRelayed(response)) {
-      let bodyText = await peekFailedBodyText(upstream, controller.signal);
+      let failure = await peekFailedBodyText(upstream, controller.signal);
       for (let attempt = 1;
         attempt <= IMAGE_REJECTION_MAX_RETRIES &&
         !controller.signal.aborted && nothingRelayed(response) &&
-        (isImagePayloadRejection({ status: upstream.status, bodyText }) ||
-          bodyText.trim() === '{"detail":"Bad Request"}');
+        failure.complete &&
+        (isImagePayloadRejection({ status: upstream.status, bodyText: failure.bodyText }) ||
+          (upstream.status === 400 && failure.bodyText.trim() === '{"detail":"Bad Request"}'));
         attempt += 1) {
         const limits = tighterImageBudget(imageBudget, { keepNewest: 1 });
         if (!limits) break;
@@ -5262,7 +5276,8 @@ async function handleResponses(request, response, requestUrl) {
         });
         upstreamRetries = (upstreamRetries || 0) + 1;
         upstreamStatus = upstream.status;
-        bodyText = upstream.ok ? "" : await peekFailedBodyText(upstream, controller.signal);
+        if (upstream.ok) break;
+        failure = await peekFailedBodyText(upstream, controller.signal);
       }
     }
     // Time until the upstream chain answered the request. Everything before
@@ -5438,12 +5453,12 @@ async function handleResponses(request, response, requestUrl) {
           activityStatus = 429;
           return;
         }
-      } else if (!freePool && !upstream.ok && verdict.swap && !exactRouteProbe) {
+      } else if (!freePool && !upstream.ok && verdict.swap) {
         // Believe the provider about when it will be back before trying anyone
         // else, so the next turn skips it instead of paying for the same
         // rejection again.
         recordProviderCooldown(route.provider, verdict);
-        const moved = await attemptModelFailover({
+        const moved = !exactRouteProbe && await attemptModelFailover({
           progress: activity.progress,
           request,
           response,
@@ -5744,7 +5759,7 @@ async function handleResponses(request, response, requestUrl) {
                 ? GROK_STREAM_STALL_MS
                 : canonicalProviderId(route.provider) === "zai-coding"
                   ? ZAI_CODING_STREAM_STALL_MS
-                  : preludeMs,
+                  : STREAM_STALL_OVERRIDE_MS ?? (route.provider === "jev" ? 240_000 : preludeMs),
             })
           : undefined;
       if (guard) {
@@ -6586,7 +6601,7 @@ async function handleNativeRequest(request, response, requestUrl, defaultModel) 
 
     // Image requests and unbound web-search turns remain native-only; an idle
     // install refuses them locally rather than forwarding to chatgpt.com.
-    if (discoveryDisabled()) {
+    if (!nativeRequestAccessAllowed(bearerToken(request.headers.authorization))) {
       writeIdleNoProviderError(response);
       return;
     }

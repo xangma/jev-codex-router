@@ -7,7 +7,10 @@ import {
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-const isClef = process.env.JEV_DECISION_PROVIDER === "clef";
+const isClef = process.env.JEV_DECISION_PROVIDER?.trim().toLowerCase() === "clef";
+// A service re-install can inherit its Sol selection from launchd.
+const solName = { "gpt-6.1-sol": "GPT-6.1 Sol", "gpt-6.2-sol": "GPT-6.2 Sol" }[process.env.CLEF_SOL_MODEL]
+  ?? "your configured Sol model";
 export const JEV_MODEL = Object.freeze({
   slug: "jev/auto",
   gatewayModel: "jev-auto",
@@ -18,16 +21,16 @@ export const JEV_MODEL = Object.freeze({
   displayName: isClef ? "Auto (Clef)" : "Auto (Jev)",
   description:
     isClef
-      ? "Clef chooses GPT-6 Luna or GPT-6.1 Sol within your configured effort bounds. The effort selector sets the maximum Sol effort."
-      : "Auto-routing by Jev: calls use GPT-6 Luna, GPT-6.1 Sol, or GPT-6 Astra at the reasoning depth they need.",
+      ? `Clef chooses ${solName} or GPT-6.3 Astra within your effort bounds. The effort selector sets the maximum effort for both.`
+      : "Jev chooses GPT-6.2 Sol or GPT-6.3 Astra at the reasoning depth each call needs.",
   priority: 95,
   defaultEffort: "medium",
   reasoningLevels: [
-    { effort: "low", description: isClef ? "Maximum Sol effort: low. Luna follows your effort bounds." : "Quick reasoning" },
-    { effort: "medium", description: isClef ? "Maximum Sol effort: medium. Luna follows your effort bounds." : "Balanced reasoning" },
-    { effort: "high", description: isClef ? "Maximum Sol effort: high. Luna follows your effort bounds." : "Deep reasoning" },
-    { effort: "xhigh", description: isClef ? "Maximum Sol effort: extra high. Luna follows your effort bounds." : "Extended reasoning" },
-    { effort: "max", description: isClef ? "Maximum Sol effort: max. Luna follows your effort bounds." : "Maximum reasoning" },
+    { effort: "low", description: isClef ? "Maximum effort: low." : "Quick reasoning" },
+    { effort: "medium", description: isClef ? "Maximum effort: medium." : "Balanced reasoning" },
+    { effort: "high", description: isClef ? "Maximum effort: high." : "Deep reasoning" },
+    { effort: "xhigh", description: isClef ? "Maximum effort: extra high." : "Extended reasoning" },
+    { effort: "max", description: isClef ? "Maximum effort: max." : "Maximum reasoning" },
   ],
   contextWindow: 258400,
   autoCompact: 219640,
@@ -49,7 +52,7 @@ export const LOCAL_AUTO_MODEL = localExecutor ? Object.freeze({
   compHash: "jev-auto-local-user-v1",
   upstreamModel: "auto-local",
   displayName: "Auto (Clef Local)",
-  description: "Clef chooses your configured local executor or GPT-6.1 Sol. The effort selector sets the maximum Sol effort.",
+  description: `Clef chooses your local executor or ${solName}. The effort selector sets the maximum Sol effort.`,
   priority: 94,
   reasoningLevels: JEV_MODEL.reasoningLevels.map(({ effort }) => ({
     effort,

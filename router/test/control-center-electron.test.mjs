@@ -136,7 +136,16 @@ test("ChatGPT browser login reports a terminal retry after child close without a
     });
     assert.deepEqual(result, { opened: true, surface: "browser" });
     assert.deepEqual(openedUrls, ["https://auth.openai.com/oauth/authorize?state=test"]);
-    await finished.promise;
+    // The app releases the child handle after browser handoff. Keep the test
+    // runner alive until the close callback fires, with its own failure bound.
+    let deadline;
+    try {
+      await Promise.race([finished.promise, new Promise((_, reject) => {
+        deadline = setTimeout(() => reject(new Error("missing login close callback")), 5_000);
+      })]);
+    } finally {
+      clearTimeout(deadline);
+    }
     const projected = projectChatGPTSubscriptionLoginAttempts({
       accounts: { [accountId]: { subscription: { usable: false } } },
     }, attempts);

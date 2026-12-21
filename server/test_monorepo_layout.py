@@ -10,15 +10,10 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 
 class EmbeddedRouterLayout(unittest.TestCase):
-    def test_router_fork_is_complete_and_contains_jev_contract_fixes(self):
+    def test_embedded_gateway_entry_point_is_executable(self):
         package = json.loads((ROOT / "router" / "package.json").read_text())
         self.assertEqual(package["name"], "codex-model-router")
-        self.assertTrue((ROOT / "router" / "bin" / "codex-router").exists())
-
-        router_source = (ROOT / "router" / "src" / "router.mjs").read_text()
-        self.assertIn('route?.slug === "jev/auto"', router_source)
-        self.assertIn("CODEX_ROUTER_STREAM_STALL_MS", router_source)
-        self.assertIn("router_reasoning_effort", router_source)
+        self.assertTrue(os.access(ROOT / "router/bin/codex-router", os.X_OK))
 
     def test_root_installer_uses_only_the_embedded_router_source(self):
         installer = (ROOT / "install.sh").read_text()

@@ -29,19 +29,9 @@ Rate-card reference (not measured cost)
 The relative-rate table assigns each call the same synthetic reference input:
 one million uncached input tokens and no output. It exists only to compare
 published input rates; it does not represent the user's traffic or actual call
-cost. New attempts may also include observed-token credit-rate estimates where
-a published rate is available. GPT-6 credit usage remains unpriced here.
-
-    GPT-6: astra $10/$50 · sol $2/$10 · luna $0.10/$0.50
-    GPT-5.6 historical: sol $4/$20 · terra $2/$12 · luna $0.20/$1.20
-
-GPT-6 list prices follow the official OpenAI model pages for
-[`gpt-6-luna`](https://developers.openai.com/api/docs/models/gpt-6-luna),
-[`gpt-6.1-sol`](https://developers.openai.com/api/docs/models/gpt-6.1-sol),
-[`gpt-6-sol`](https://developers.openai.com/api/docs/models/gpt-6-sol), and
-[`gpt-6-astra`](https://developers.openai.com/api/docs/models/gpt-6-astra).
-They are API prices, not ChatGPT credit rates; GPT-6 credit attempts remain
-unpriced below.
+cost. The separate Codex credit estimate uses the observed input, cached
+input and output from each standard-speed attempt, including retries.
+See https://learn.chatgpt.com/docs/pricing and https://developers.openai.com/api/docs/pricing.
 
 One reference unit is the standard-speed GPT-6 Luna list rate for that synthetic
 input. Historical Fast calls retain their API x2 multiplier according to the
@@ -68,8 +58,9 @@ import statistics
 import sys
 from contextlib import ExitStack
 from itertools import chain
+from healthcheck import service_health
 from local_runtime import STATE
-from routing_policy import ASTRA, LUNA, POLICY_VERSION, PREVIOUS_SOL, SOL
+from routing_policy import ASTRA, LUNA, POLICY_VERSION, PREVIOUS_ASTRA, PREVIOUS_SOL, SOL
 
 LIVE_LOG = os.path.join(STATE, "jev-router-live.jsonl")
 BACKTEST_STATE = os.path.join(STATE, "jev-backtest.json")
@@ -77,14 +68,18 @@ BACKTEST_STATE = os.path.join(STATE, "jev-backtest.json")
 LEGACY_LUNA, LEGACY_SOL, LEGACY_TERRA = (
     "gpt-5.6-luna", "gpt-5.6-sol", "gpt-5.6-terra"
 )
-NATIVE_TIERS = (LUNA, SOL, ASTRA, PREVIOUS_SOL, LEGACY_LUNA, LEGACY_SOL, LEGACY_TERRA)
+SOL_61, SOL_62 = "gpt-6.1-sol", "gpt-6.2-sol"
+TERRA_61, ASTRA_62 = "gpt-6.1-terra", "gpt-6.2-astra"
 
 # Prices per 1M tokens (input, output, cached input, cache write), short context.
 # GPT-6 rates follow the linked official model pages; legacy entries preserve
 # the historical rate card.
 PRICES = {
-    ASTRA: (10.00, 50.00, 1.00, 12.50),
-    SOL: (2.00, 10.00, 0.10, 2.50),
+    PREVIOUS_ASTRA: (10.00, 50.00, 1.00, 12.50),
+    ASTRA_62: (8.00, 40.00, 0.40, 10.00),
+    SOL_61: (2.00, 10.00, 0.10, 2.50),
+    SOL_62: (2.00, 10.00, 0.10, 2.50),
+    TERRA_61: (1.00, 5.00, 0.05, 1.25),
     PREVIOUS_SOL: (2.00, 10.00, 0.20, 2.50),
     LUNA: (0.10, 0.50, 0.01, 0.125),
     LEGACY_SOL: (4.00, 20.00, 0.40, 5.00),
@@ -103,9 +98,13 @@ MIX = {"input": 1_000_000, "cached": 0, "output": 0}
 # reported under its own leaf name.
 SHORT = {
     LUNA: "luna",
-    SOL: "sol",
-    PREVIOUS_SOL: "sol",
+    SOL_61: "sol",
+    SOL_62: "sol",
+    TERRA_61: "terra",
+    ASTRA_62: "astra",
     ASTRA: "astra",
+    PREVIOUS_SOL: "sol",
+    PREVIOUS_ASTRA: "astra",
     LEGACY_LUNA: "luna",
     LEGACY_TERRA: "terra",
     LEGACY_SOL: "sol",
@@ -117,11 +116,23 @@ CHEAPEST = LUNA
 # Threshold used by historical tier policies, not by current joint decisions.
 CONF_GATE = 0.5  # historical diagnostics only; joint routing has no confidence gate
 
-# Standard ChatGPT credit rates, 2026-09-20:
 # https://learn.chatgpt.com/docs/pricing
-# (input, cached input, output) per million tokens. Reasoning is part of output.
-CREDIT_RATES = {LEGACY_LUNA: (5.0, 0.5, 30.0), LEGACY_SOL: (100.0, 10.0, 500.0),
-                ASTRA: (250.0, 25.0, 1250.0)}
+# Standard Codex credits per million uncached input, cached input and output.
+CREDIT_RATE_DATE = "2026-12-04"
+CREDIT_RATES = {
+    LUNA: (2.5, 0.25, 12.5),
+    PREVIOUS_SOL: (50, 5, 250),
+    SOL_61: (50, 2.5, 250),
+    SOL_62: (50, 2.5, 250),
+    TERRA_61: (25, 1.25, 125),
+    PREVIOUS_ASTRA: (250, 25, 1250),
+    ASTRA_62: (200, 10, 1000),
+    LEGACY_LUNA: (5, 0.5, 30),
+    LEGACY_SOL: (100, 10, 500),
+    LEGACY_TERRA: (50, 5, 300),
+}
+# Count Astra 6.3 calls as unpriced until its own rate card is available.
+NATIVE_TIERS = (*CREDIT_RATES, ASTRA)
 
 
 def token_credits(model, usage):
@@ -132,8 +143,9 @@ def token_credits(model, usage):
     if any(isinstance(v, bool) or not isinstance(v, int) or v < 0 for v in values):
         return None
     inp, cached, out = values
-    if cached > inp or usage.get("cache_write_input_tokens"):
-        return None  # no published native-credit cache-write rate in this table
+    if cached > inp:
+        return None
+    # Cache writes are included in input and reasoning is included in output.
     p_in, p_cached, p_out = CREDIT_RATES[model]
     return ((inp - cached) * p_in + cached * p_cached + out * p_out) / 1e6
 
@@ -142,8 +154,9 @@ def measured_usage(entries):
     """Count every recorded native attempt, including failures with known usage."""
     report = {"native_attempts": 0, "priced_attempts": 0, "unknown_attempts": 0,
               "legacy_calls_without_attempts": 0, "routed_credits": 0.0,
-              "all_sol_credits": 0.0, "all_sol_baseline_model": LEGACY_SOL,
-              "all_astra_credits": 0.0}
+              "credit_rate_date": CREDIT_RATE_DATE,
+              "all_sol_credits": 0.0, "all_sol_baseline_model": SOL_62,
+              "all_astra_credits": 0.0, "all_astra_baseline_model": ASTRA_62}
     for entry in entries:
         attempts = entry.get("attempts")
         if not isinstance(attempts, list):
@@ -161,8 +174,8 @@ def measured_usage(entries):
                 continue
             report["priced_attempts"] += 1
             report["routed_credits"] += cost
-            report["all_sol_credits"] += token_credits(LEGACY_SOL, usage)
-            report["all_astra_credits"] += token_credits(ASTRA, usage)
+            report["all_sol_credits"] += token_credits(SOL_62, usage)
+            report["all_astra_credits"] += token_credits(ASTRA_62, usage)
     for key in ("routed_credits", "all_sol_credits", "all_astra_credits"):
         report[key] = round(report[key], 6)
     return report
@@ -542,9 +555,10 @@ def summarize(entries, days, stats, log_path, backtest_path=None, policy=None):
         "units_per_reference_call": {m: round(u, 4) for m, u in units.items()},
         "anchor": f"{LUNA} = 1.0 synthetic input-rate unit",
         "routed_rate_index_units": round(rate_index_units, 1),
-        "all_astra_rate_index_units": round(priced_turns * units[ASTRA], 1),
+        "all_astra_rate_index_units": round(priced_turns * units[ASTRA_62], 1),
         "all_sol_rate_index_units": round(priced_turns * units[SOL], 1),
         "baseline_all_sol_model": SOL,
+        "baseline_all_astra_model": ASTRA_62,
         "indexed_turns": priced_turns,
         "unpriced_turns": unpriced_turns,
         "unpriced_models": unpriced_models,
@@ -563,9 +577,10 @@ def summarize(entries, days, stats, log_path, backtest_path=None, policy=None):
         "unpriced_turns": natives - native_priced_turns,
         "routed_rate_index_units": round(native_units, 1),
         "baseline_all_sol_model": SOL,
+        "baseline_all_astra_model": ASTRA_62,
         "basis": "synthetic equal-volume API input-rate comparison; not actual usage, cost, quota, or savings",
     }
-    for label, model in (("astra", ASTRA), ("sol", SOL)):
+    for label, model in (("astra", ASTRA_62), ("sol", SOL)):
         baseline = native_priced_turns * units[model]
         native_cost[f"all_{label}_rate_index_units"] = round(baseline, 1)
         native_cost[f"rate_index_difference_vs_{label}_pct"] = (
@@ -786,8 +801,8 @@ def render_text(rep):
               f"{measured['legacy_calls_without_attempts']} legacy calls without attempt usage."]
     if measured["priced_attempts"]:
         lines += [f"  routed {measured['routed_credits']} credits · "
-                  f"all-{measured['all_sol_baseline_model']} historical-rate proxy "
-                  f"{measured['all_sol_credits']} · all-astra {measured['all_astra_credits']}",
+                  f"all-{measured['all_sol_baseline_model']} {measured['all_sol_credits']} · "
+                  f"all-{measured['all_astra_baseline_model']} {measured['all_astra_credits']}",
                   "  Counterfactuals keep observed tokens fixed; reasoning is already in output. "
                   "These are rate-card estimates, not account debits or equal-quality proof."]
     cache = rep["prompt_cache"]
@@ -836,13 +851,13 @@ def render_text(rep):
               f"  {native['turns']} calls · routed index {fmt(native['routed_rate_index_units'])} · "
               f"{native['rate_index_difference_vs_sol_pct']}% rate-index difference vs all-"
               f"{native['baseline_all_sol_model']} · "
-              f"{native['rate_index_difference_vs_astra_pct']}% vs all-astra",
+              f"{native['rate_index_difference_vs_astra_pct']}% vs all-Astra 6.2",
               "  Reference input is 1M uncached tokens with no output. This is not "
               "observed cost, quota, or savings."]
     lines += ["", "API input-rate reference — equal synthetic input per call",
               table(["scenario", "rate index units", "difference vs routed"],
                     [["routed calls", fmt(cost["routed_rate_index_units"]), "—"],
-                     [f"all Astra ({cost['indexed_turns']} calls)",
+                     [f"all Astra 6.2 ({cost['indexed_turns']} calls)",
                       fmt(cost["all_astra_rate_index_units"]),
                       f"{cost['rate_index_difference_vs_astra_pct']}%"],
                      [f"all {cost['baseline_all_sol_model']} ({cost['indexed_turns']} calls)",
@@ -867,7 +882,7 @@ def render_text(rep):
         lines += ["", f"Simulated API-equivalent USD (backtest, {bt.get('at')}, {bt.get('days')} days, "
                       f"{fmt(bt.get('turns'))} turns with real token usage)",
                   f"  actual {bt.get('actual_usd')} $ · simulated routed {bt.get('jev_usd')} $ · "
-                  f"modeled difference {bt.get('savings_vs_astra_pct')}% vs all-astra"]
+                  f"modeled difference {bt.get('savings_vs_astra_pct')}% vs all-Astra 6.2"]
         if bt.get("scenarios_usd"):
             lines += ["  baselines: " + " · ".join(f"{SHORT.get(m, m)} {v} $"
                                                   for m, v in bt["scenarios_usd"].items()
@@ -896,7 +911,9 @@ def main(argv=None):
         ap.error("--days must be >= 0")
 
     entries, stats = load_entries(args.log, args.days)
-    policy = POLICY_VERSION if args.policy == "current" else args.policy
+    policy = args.policy
+    if policy == "current":
+        policy = (service_health() or {}).get("policy_version") or POLICY_VERSION
     if policy:
         entries = [entry for entry in entries if entry.get("policy_version") == policy]
     rep = summarize(entries, args.days, stats, args.log, args.backtest, policy)

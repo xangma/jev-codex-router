@@ -182,6 +182,7 @@ test("discovery-disabled refresh reads no cache, credential, version, or network
   const result = await refreshNativeAccountCatalog({
     cachePath: new Proxy({}, { get: forbidden }),
     discoveryOff: () => true,
+    sharingEnabled: () => false,
     lock: forbidden,
     versionProvider: forbidden,
     headersProvider: forbidden,
@@ -457,4 +458,30 @@ test("an unparseable version on either side never blocks a refresh", () =>
       fetchImpl: async () => new Response(JSON.stringify({ models }), { status: 200 }),
     });
     assert.equal(result.status, "updated");
+  }));
+
+
+test("explicit native consent permits only the fixed account catalog under no-discovery", () =>
+  withCache(async (cachePath) => {
+    let calls = 0;
+    const result = await refreshNativeAccountCatalog({
+      cachePath, force: true, version: "0.153.2", headersProvider,
+      discoveryOff: () => true, sharingEnabled: () => true, lock: noLock,
+      fetchImpl: async (url, init) => {
+        calls += 1;
+        assert.equal(new URL(url).origin, "https://chatgpt.com");
+        assert.equal(new URL(url).pathname, "/backend-api/codex/models");
+        assert.equal(init.redirect, "manual");
+        return new Response(JSON.stringify({ models: [{ slug: "gpt-6-luna" }] }));
+      },
+    });
+    assert.equal(result.status, "updated");
+    assert.equal(calls, 1);
+    let consented = true;
+    const revoked = await refreshNativeAccountCatalog({
+      cachePath, discoveryOff: () => true, sharingEnabled: () => consented,
+      lock: (operation) => { consented = false; return operation(); },
+      fetchImpl: () => { throw new Error("revoked consent reached transport"); },
+    });
+    assert.deepEqual(revoked, { status: "disabled" });
   }));

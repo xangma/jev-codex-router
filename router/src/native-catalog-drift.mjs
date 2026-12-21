@@ -4,7 +4,7 @@ import { nativeCatalogIsReusable, readModelsCache, routedCatalogConfigured } fro
 import { codexBinaryFingerprint, codexVersion } from "./codex-binary.mjs";
 import { refreshNativeAccountCatalog } from "./native-account-catalog.mjs";
 import { nativeCatalogPollIntervalMs } from "./native-catalog-settings.mjs";
-import { discoveryDisabled } from "./discovery-mode.mjs";
+import { nativeSessionAccessAllowed } from "./codex-native-session.mjs";
 import { routedCodexAgentStatus } from "./codex-agent-catalog.mjs";
 import {
   applyMultiAgentCapabilities,
@@ -71,15 +71,27 @@ export function routedAgentCatalogDriftDetected({
  * Returns true if drift detected (fingerprint/version mismatch).
  */
 export function nativeCatalogDriftDetected() {
-  // models_cache.json is account-derived. The discovery kill-switch applies
-  // to the comparison just as it does to the live refresh that precedes it.
-  if (discoveryDisabled()) return false;
+  // Account-cache drift is visible only after explicit native consent when
+  // discovery is disabled; other installs use the same existing source.
+  const nativeAccess = nativeSessionAccessAllowed();
   // Only applies when Codex integration is active
   if (!codexIntegrationInstalled() && !existsSync(NATIVE_CATALOG_PATH)) {
     return false;
   }
 
   try {
+    if (!nativeAccess) {
+      const parsed = existsSync(NATIVE_CATALOG_PATH)
+        ? JSON.parse(readFileSync(NATIVE_CATALOG_PATH, "utf8"))
+        : undefined;
+      return !nativeCatalogIsReusable(
+        parsed,
+        codexVersion(),
+        undefined,
+        codexBinaryFingerprint(),
+      );
+    }
+
     const cache = readModelsCache();
     if (!cache.catalog) {
       // No models_cache.json or invalid - nothing to compare

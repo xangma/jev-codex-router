@@ -11,7 +11,7 @@ Contributing? See [CONTRIBUTING.md](CONTRIBUTING.md),
 
 [![ci](https://github.com/ericwanderlust/jev-codex-router/actions/workflows/ci.yml/badge.svg)](https://github.com/ericwanderlust/jev-codex-router/actions/workflows/ci.yml)
 
-**Designed for Codex's GPT-6 family — GPT-6 Luna, GPT-6.1 Sol, and GPT-6 Astra — with per-call routing by [Jev](https://docs.typesafe.ai) (TypeSafe System One).**
+**Designed for GPT-6.2 Sol and GPT-6.3 Astra in Codex with per-call routing by [Jev](https://docs.typesafe.ai) (TypeSafe System One).**
 
 Jev chooses a model and reasoning effort together for each model call, including
 continuations after tools. Every route uses standard speed. The objective is
@@ -32,7 +32,7 @@ history starts with this release snapshot.
 
 ## 中文说明
 
-本项目专为 **Codex 的 GPT-6 系列**设计：GPT-6 Luna、GPT-6.1 Sol、GPT-6 Astra。它包含 Codex 插件包（安装指南 skill）和需要在 macOS 本机运行的路由服务。安装插件本身不会启动服务，也不会读取凭据。
+本项目专为 **Codex 的 GPT-6 系列**设计：GPT-6.2 Sol 和 GPT-6.3 Astra。它包含 Codex 插件包（安装指南 skill）和需要在 macOS 本机运行的路由服务。安装插件本身不会启动服务，也不会读取凭据。
 
 ![脱敏的 Codex 桌面截图：Auto (Jev) 入口与不同调用的模型、推理强度标签](docs/images/auto-jev-desktop-redacted.png)
 
@@ -69,7 +69,7 @@ JEV_API_KEY_FILE="$HOME/.config/jev/api-key" bash /tmp/jev-codex-router-bootstra
 
 ### Codex 更新后模型没出现
 
-新版路由的 Sol 档为 **GPT-6.1 Sol**，分配条件也按当前能力重新核对；必要的 Astra 下限保持不变。请更新 Codex，并确认自己的登录账号能完成该模型的请求。旧 `gpt-6-sol` 记录仍单独统计。
+新版路由的 Sol 档为 **GPT-6.2 Sol**，分配条件也按当前能力重新核对；必要的 Astra 下限保持不变。请更新 Codex，并确认自己的登录账号能完成该模型的请求。旧 `gpt-6-sol` 记录仍单独统计。
 
 在已安装的源码目录运行以下命令，然后等待任务结束，完全退出 Codex（`Cmd+Q`）再打开，并在原对话检查模型菜单：
 
@@ -83,17 +83,17 @@ bin/jev-codex-router smoke
 
 ### 模型与推理强度
 
-- Jev 为每次调用独立选择模型与 effort。当前原生梯队为 GPT-6 Luna → GPT-6.1 Sol → GPT-6 Astra；架构、独立最终评审及安全、权限、并发、迁移、公共 API 兼容或重大性能风险的评审保留 Astra 下限。
-- Luna 处理目标明确的低风险修改、原因已明确且沿用已有模式的小修复、简单检查、已有材料的摘要与直接解释。GPT-6.1 Sol 承担新诊断、复杂编码、重构、多步工具工作、普通的非局部调试与研究综合；复杂本身不自动要求 Astra。最难或高度含糊的调查、已核实输入与权限后仍反复失败的实质修复、必要风险评审由 Astra 承担。缺信息或权限先补齐，传输失败不当作能力不足；effort 仍独立选择，强模型不自动用更高强度。
+- Jev 为每次调用独立选择模型与 effort。当前原生梯队为 GPT-6.2 Sol → GPT-6.3 Astra；架构、独立最终评审及安全、权限、并发、迁移、公共 API 兼容或重大性能风险的评审保留 Astra 下限。
+- Sol 处理目标明确的低风险修改、原因已明确且沿用已有模式的小修复、简单检查、已有材料的摘要与直接解释。GPT-6.2 Sol 承担新诊断、复杂编码、重构、多步工具工作、普通的非局部调试与研究综合；复杂本身不自动要求 Astra。最难或高度含糊的调查、已核实输入与权限后仍反复失败的实质修复、必要风险评审由 Astra 承担。缺信息或权限先补齐，传输失败不当作能力不足；effort 仍独立选择，强模型不自动用更高强度。
 - 能力足够且总成本接近时，Jev 会倾向当前前缀仍匹配、已实测读取缓存的模型；旧命中或上次模型本身不构成保留高档模型的理由。没有预设的模型占比。
 - 空响应后的技术恢复最多尝试一次 Astra / medium；若思考或可执行输出已经流出，不静默重放。只有思考、没有回答的终态记为失败，并结束旧路由租约。下一次判断会携带同一轮次近期失败的模型、强度、类别和次数；这不是任务能力评分，也没有“失败 N 次必升档”的硬规则。失败元数据只在本机内存保留最多 30 分钟、256 个轮次，不含对话正文。
 - `Auto (Jev)` 菜单中的推理强度不是路由锁定值。它只是 Codex 请求的一部分；Jev 会另行决定实际 effort。保持默认即可，不必反复调整菜单。
 - 新用户轮次满足请求形状条件时，服务通过 `configuration_update` 应用路由 effort；兼容的完整历史工具续接会原位回放旧更新并保持请求级 effort。压缩后的历史开始新的更新序列；工具轮需要改变 effort、执行压缩的请求、自动截断及其他不兼容形状使用请求级 `reasoning.effort`。使用 `configuration_update` 时，API 响应里的 `reasoning.effort` 仍代表请求级值，不是更新后实际应用的值；以普通回答标签或本地验收回执中的 `model`、`effort`、`effort_transport` 为准。[OpenAI 官方说明](https://developers.openai.com/api/docs/guides/reasoning#change-reasoning-mid-conversation)。思考摘要在界面展示时也带路由标签，但可能被 Codex 折叠。`/health` 只说明服务存活，不证明 Jev 鉴权成功。
-- 普通文本回复默认会先显示完整实际模型 ID 和 effort，例如 `🧠 gpt-6.1-sol · reasoning: high`。不要只依赖 Codex 可能折叠的思考摘要标签；运行 `bin/jev-codex-router smoke` 可直接核对 `decision_source`、相符的 `model` / `response_model`、`effort`、`effort_transport`、`visible_model_effort: confirmed` 和完成状态。结构化 JSON 回复不加可见前缀；请通过 smoke 或仅在本机查看路由记录来核验。若要隐藏文本回复前缀，可创建 `~/.codex/codex-router/jev-router.hide-signature`；删除它即可恢复。
-- Jev 无 key、鉴权失败、返回错误或无有效路由都会触发可诊断的 technical fallback（通常是 GPT-6 Astra / medium）。这不算成功的 Auto 决策，应运行 `doctor` 和 `smoke` 排查。
-- 历史 GPT-5.6 Sol/Luna/Terra 标识只用于旧记录；映射到当前梯队时，Sol → GPT-6.1 Sol，Luna → GPT-6 Luna，Terra → GPT-6.1 Sol。
+- 普通文本回复默认会先显示完整实际模型 ID 和 effort，例如 `🧠 gpt-6.2-sol · reasoning: high`。不要只依赖 Codex 可能折叠的思考摘要标签；运行 `bin/jev-codex-router smoke` 可直接核对 `decision_source`、相符的 `model` / `response_model`、`effort`、`effort_transport`、`visible_model_effort: confirmed` 和完成状态。结构化 JSON 回复不加可见前缀；请通过 smoke 或仅在本机查看路由记录来核验。若要隐藏文本回复前缀，可创建 `~/.codex/codex-router/jev-router.hide-signature`；删除它即可恢复。
+- Jev 无 key、鉴权失败、返回错误或无有效路由都会触发可诊断的 technical fallback（通常是 GPT-6.3 Astra / medium）。这不算成功的 Auto 决策，应运行 `doctor` 和 `smoke` 排查。
+- 历史 GPT-5.6 Sol/Luna/Terra 标识只用于旧记录；映射到当前梯队时，Sol → GPT-6.2 Sol，Luna → GPT-6.2 Sol，Terra → GPT-6.2 Sol。
 
-分配依据于 2026-09-30 核对：[Luna 官方定位](https://developers.openai.com/api/docs/models/gpt-6-luna)是高效率的聚焦任务；[GPT-6.1 Sol](https://developers.openai.com/api/docs/models/gpt-6.1-sol)在复杂编码等工作中接近 Astra；[Astra](https://developers.openai.com/api/docs/models/gpt-6-astra)用于最难的端到端工作。本项目将这些能力定位落实为上述任务条件，这是路由策略，不是已校准的成功率。[官方模型选择原则](https://developers.openai.com/api/docs/guides/model-selection)要求先满足准确性，再优化成本和速度；官方 API 单价不等于 Codex 订阅额度消耗，也不证明本机任务的收益。
+旧版费率和历史模型仅用于解读已有记录。当前没有 GPT-6.3 Astra 的费率时，报告将费用标为未知。
 
 ### 上下文、缓存与隐私
 
@@ -105,7 +105,7 @@ bin/jev-codex-router smoke
 
 ## English quick install
 
-This plugin is designed specifically for Codex's GPT-6 family: GPT-6 Luna, GPT-6.1 Sol, and GPT-6 Astra. Installing the plugin only installs its guide; it does not deploy the local router. First install the plugin and save your own Jev key in a local file with mode `0600`. Then run the bootstrap from Terminal:
+This plugin is designed specifically for GPT-6.2 Sol and GPT-6.3 Astra in Codex. Installing the plugin only installs its guide; it does not deploy the local router. First install the plugin and save your own Jev key in a local file with mode `0600`. Then run the bootstrap from Terminal:
 
 ```sh
 codex plugin marketplace add ericwanderlust/jev-codex-router
@@ -130,17 +130,15 @@ Codex ──▶ Codex Router (:4202)
                             │
                             └─ canonical Codex replay + decision
                                └─▶ local caller edge (shared native session)
-                                    └─▶ GPT-6 Luna / Sol / Astra
+                                    └─▶ GPT-6.2 Sol / GPT-6.3 Astra
 ```
 
 - **Responses in, Responses out** — no format conversion; the SSE stream is
   relayed verbatim, so tool calls, reasoning and compaction behave natively.
-- **Two independent projections** — Jev sees only the bounded decision state.
-  The executing model receives the complete canonical replay held by Codex:
-  instructions, history or compaction handoff, tool calls and tool results.
-  The embedded router exempts the exact `jev/auto` route
-  from conversation windowing and tool-result aging; those optimizations would
-  otherwise destroy context before this server could relay it.
+- **Conversation history.** Jev sees a bounded decision state. The gateway
+  passes the original Codex history and prompt-cache key to the Auto service.
+  The executor receives that history with large tool results represented by a
+  preview and a path to the archived original.
 - **Fail-open** — any Jev error keeps the turn alive (safe fallback route).
 - **Kill switch** — a sentinel file routes without Jev, instantly.
 - **Quota fallback** — only observed native quota exhaustion activates a
@@ -154,8 +152,7 @@ Codex ──▶ Codex Router (:4202)
 
 The shared contract in `server/routing_policy.py` gives Jev four independent
 Choice questions in one request: whether the next call falls under the mandatory
-Astra policy, the least expensive sufficient capability tier (Luna, Sol or
-Astra), the minimum sufficient thinking depth (low through max), and a bounded
+Astra policy, the least expensive sufficient capability tier (Sol or Astra), the minimum sufficient thinking depth (low through max), and a bounded
 route lease (`one_call`, `tool_chain` or `user_turn`). The first
 choice covers project architecture, independent final code review and risk-focused
 review (security, auth/permissions, concurrency, migrations, public API compatibility
@@ -173,26 +170,21 @@ unchanged even when options are close. Jev's conservative combined confidence
 and all four choice distributions are logged separately; neither is a measured
 probability that the selected model will successfully finish the task.
 
-The active native ladder is GPT-6 Luna → GPT-6.1 Sol → GPT-6 Astra. Luna covers
-focused low-risk work and known-pattern fixes. Sol's near-Astra capability covers
-ordinary complex coding, multi-step tool work, refactors, nonlocal debugging and
-research synthesis. Astra handles the hardest ambiguity, substantive failed Sol
-fixes after verifying inputs/access, and mandatory architecture/final/risk reviews.
-Missing information, missing access and transport failures require their own
-diagnosis; stronger models do not automatically need higher effort.
-GPT-5.6 Luna/Sol/Terra IDs remain in reports only for
-historical log and rate-card interpretation; their prices are not applied to
-GPT-6 Luna or Sol.
+Native Auto routes between GPT-6.2 Sol and GPT-6.3 Astra. Sol covers everyday
+implementation, multi-step tools, debugging, reporting and research. Astra covers
+the hardest investigations and high-risk decisions. Hosted Jev also requires
+Astra for architecture and independent final or risk-focused reviews. Policy
+`split-v19-sol62-astra63` judges the remaining work. A completed review does
+not force further escalation. The two models can use different efforts on
+successive decisions. Luna is retired. Historical IDs and rates remain available
+in reports. Unpriced Astra 6.3 attempts are counted separately.
 
-Policy `split-v17-gpt6-luna-sol-astra` judges remaining work rather than inheriting a
-completed review's category. Clear low-risk edits, summaries and explanations can use Luna;
-implied intent, underspecified goals and autonomous investigation favor Sol.
 The objective includes correction and clarification costs. There is no
 keyword-based override or automatic model floor on conversation openings.
 Short asks receive a bounded preceding task and assistant proposal without a
 language-specific intent regex. Separate instruction/environment messages are
 skipped. A tool-result batch carries total/error counts and at most three short
-excerpts, prioritizing errors. The canonical executor replay is unchanged.
+excerpts, prioritizing errors.
 Recent same-turn transport failure metadata also reaches Jev; it is not proof
 of model incapability. Recovery never leases the failed original route. The log's
 `status` is the transport status; `outcome_status` and `completion_status` identify
@@ -209,8 +201,7 @@ findings with Jev's scores. Review isolation belongs to that workflow; the route
 still forwards the full canonical conversation and does not strip scores from it.
 
 The model descriptions are capability priors, not calibrated success rates.
-The policy must be evaluated on completed tasks, corrections, tokens and quota,
-not on a desired share of Luna calls or artificially high confidence. Schema
+Evaluate the policy on completed tasks, corrections, tokens and quota. Schema
 checks and synthetic routing samples establish wiring, not equal-quality savings.
 A missing/invalid Jev response or a provider error still uses the separately
 logged technical fail-open route (Astra at medium); the manual kill switch and
@@ -291,7 +282,7 @@ bin/jev-codex-router report --stats --policy current      # concise per-model al
 python3 server/report_routing.py --days 30 --json            # all versions, JSON
 ```
 
-It prints the served model distribution (Luna/Sol/Astra, plus the Codex-dry
+It prints the served model distribution (Sol/Astra, plus the Codex-dry
 external fallback when it took over: turns + %), the share of turns served by the cheapest
 tier, the share of turns held below the confidence gate, the gates encountered,
 median latency (end-to-end and Jev's own decision time), observed prompt-cache
@@ -495,12 +486,12 @@ usage-derived data and must not be published.
 | Action | Command |
 |---|---|
 | Watch decisions | `tail -f ~/.codex/codex-router/jev-router-live.jsonl` |
-| See the picked model and effort in the thread | each ordinary assistant text reply starts with the actual model ID and effort, e.g. `**🧠 gpt-6.1-sol · reasoning: high**`; reasoning summaries also carry ` · 🧠 gpt-6.1-sol:high · ` when Codex displays them |
+| See the picked model and effort in the thread | each ordinary assistant text reply starts with the actual model ID and effort, e.g. `**🧠 gpt-6.2-sol · reasoning: high**`; reasoning summaries also carry ` · 🧠 gpt-6.2-sol:high · ` when Codex displays them |
 | Hide the model and effort prefix | `touch ~/.codex/codex-router/jev-router.hide-signature` — remove the file to show it again; structured JSON responses are never prefixed |
 | Shadow mode (decide + log, serve astra) | `touch ~/.codex/codex-router/jev-router.shadow` |
 | Debug counters (no raw content) | `touch ~/.codex/codex-router/jev-router.debug` |
 | Kill switch (no Jev → frontier) | `touch ~/.codex/codex-router/jev-router.off` (delete the file to re-enable) |
-| Force the Codex-dry fallback | `touch ~/.codex/codex-router/jev-router.codex-dry` (delete the file to return to GPT-6 Luna/Sol/Astra) |
+| Force the Codex-dry fallback | `touch ~/.codex/codex-router/jev-router.codex-dry` (delete the file to return to GPT-6.2 Sol and GPT-6.3 Astra) |
 | Inspect the dry auto state | `cat ~/.codex/codex-router/jev-router.codex-dry.json` (reason + expiry; auto-cleared by the next successful native call) |
 | Update the complete monorepo | `bin/jev-codex-router update` |
 | Hide the model | `router/bin/control picker set jev/auto hide` |

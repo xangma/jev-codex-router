@@ -26,6 +26,7 @@ const {
   defaultProviderIds,
   disableProvider,
   enableProvider,
+  explicitLoopbackGenericProviderIds,
   providerSelectionStatus,
   pruneUnconfiguredProviders,
   readProviderSelection,
@@ -38,6 +39,56 @@ const {
 const { PROVIDER_SELECTION_PATH } = await import("../src/paths.mjs");
 const { privateFileIsProtected } = await import("../src/file-security.mjs");
 const { addEnvironmentCredentialToPool } = await import("../src/provider-api-key-control.mjs");
+
+test("no-discovery checks only explicitly enabled loopback generic routes", () => {
+  const checked = [];
+  const ids = explicitLoopbackGenericProviderIds(
+    [
+      {
+        id: "jev",
+        generic: true,
+        enabled: true,
+        allowPrivate: true,
+        baseUrl: "http://127.0.0.1:4319/v1",
+      },
+      {
+        id: "remote",
+        generic: true,
+        enabled: true,
+        allowPrivate: true,
+        baseUrl: "https://api.example.com/v1",
+      },
+      {
+        id: "untrusted-private",
+        generic: true,
+        enabled: true,
+        allowPrivate: true,
+        baseUrl: "http://192.168.1.20:4319/v1",
+      },
+      {
+        id: "disabled-loopback",
+        generic: true,
+        enabled: false,
+        allowPrivate: true,
+        baseUrl: "http://localhost:4319/v1",
+      },
+      {
+        id: "native",
+        generic: false,
+        enabled: true,
+        allowPrivate: true,
+        baseUrl: "http://127.0.0.1:4319/v1",
+      },
+    ],
+    (providerId) => {
+      checked.push(providerId);
+      return true;
+    },
+  );
+
+  assert.deepEqual(ids, ["jev"]);
+  assert.deepEqual(checked, ["jev"]);
+});
 
 // Write the selection file behind the API so a test can stage the exact state a
 // newer checkout, or a corrupt write, leaves behind for an older running build.
