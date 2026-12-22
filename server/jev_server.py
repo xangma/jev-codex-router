@@ -644,6 +644,9 @@ TASK_HEAD_CHARS = 250
 TASK_TAIL_CHARS = TASK_CHARS - TASK_HEAD_CHARS - 9
 TASK_CLIP_MARK = "\n[...]\n"
 CONTEXT_TASK_CHARS = 320
+SHORT_FOLLOWUP_CHARS = 140
+SPARSE_CONTEXT_CHARS = 80
+MAX_PRIOR_TASKS = 3
 CACHE_DEFAULT_TTL_S = 30 * 60
 CACHE_MAX_TTL_S = 24 * 60 * 60
 CACHE_TTL_RX = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([smhd])\s*$", re.I)
@@ -1238,25 +1241,27 @@ def goal_for_jev(text):
     return clip_task(match.group(1))[:CONTEXT_TASK_CHARS] if match else ""
 
 
-def proposal_for_jev(text):
+def proposal_for_jev(text, *, extra=0):
     """Keep the proposed action as well as its conclusion, not just a link tail."""
     text = text.strip()
-    if len(text) <= PROPOSAL_CHARS:
+    if len(text) <= PROPOSAL_CHARS + extra:
         return text
     tail_chars = PROPOSAL_CHARS - PROPOSAL_HEAD_CHARS - len(TASK_CLIP_MARK)
-    return text[:PROPOSAL_HEAD_CHARS] + TASK_CLIP_MARK + text[-tail_chars:]
+    return text[:PROPOSAL_HEAD_CHARS + extra] + TASK_CLIP_MARK + text[-tail_chars:]
 
 
-def extract(payload):
+def extract(payload, *, adaptive=False):
     """Current ask, assistant tail and only the task context needed to judge it."""
     inp = payload.get("input")
-    last_user = last_assistant = ""
+    last_user = last_assistant = task = ""
     prior_task = previous_proposal = ""
+    remaining = extra = 0
     n_items = 0
     has_image = False
     tool_tail = False
     if isinstance(inp, str):
         last_user = inp
+        task = task_for_jev(last_user)
         n_items = 1
     elif isinstance(inp, list):
         n_items = len(inp)
@@ -1274,21 +1279,29 @@ def extract(payload):
             role = item.get("role")
             if role == "user":
                 text = _content_text(item.get("content"))
-                if not task_for_jev(text):
+                request = task_for_jev(text)
+                if not request:
                     continue
                 if not last_user:
-                    last_user = text
-                elif not prior_task:
-                    prior_task = task_for_jev(text)
+                    last_user, task = text, request
+                    remaining = 1
+                    if adaptive and len(task) <= SHORT_FOLLOWUP_CHARS:
+                        # Spend unused task space on the proposal being discussed.
+                        extra = TASK_CHARS - len(task)
+                        remaining = MAX_PRIOR_TASKS
+                elif remaining:
+                    # Keep recent selections, but recover the objective behind them.
+                    suffix = "\n" + prior_task if prior_task else ""
+                    prior_task = request[:CONTEXT_TASK_CHARS - len(suffix)] + suffix
+                    remaining = remaining - 1 if len(prior_task) < SPARSE_CONTEXT_CHARS else 0
             elif role == "assistant":
                 text = _content_text(item.get("content"))
                 if not last_assistant:
                     last_assistant = text
                 if last_user and not prior_task and not previous_proposal:
-                    previous_proposal = proposal_for_jev(text)
-            if last_user and prior_task and last_assistant:
+                    previous_proposal = proposal_for_jev(text, extra=extra)
+            if last_user and not remaining and last_assistant:
                 break
-    task = task_for_jev(last_user)
     signals = {
         "n_items": n_items,
         "has_image": has_image,
@@ -1419,9 +1432,9 @@ def jev_state(task, prev_assistant, signals, step, cache_state=None):
     return state
 
 
-def decision_dossier(payload, cache_state=None):
+def decision_dossier(payload, cache_state=None, *, adaptive=False):
     """Shared projection for live traffic, replay and calibration."""
-    task, previous, signals = extract(payload)
+    task, previous, signals = extract(payload, adaptive=adaptive)
     return jev_state(task, previous, signals, classify(payload), cache_state)
 
 
@@ -1461,18 +1474,31 @@ def _adaptive_state_key(scope, items, override):
     return None
 
 
-def _progress_context(state, items, pending, intent, previews):
+def _progress_context(state, items, pending, intent, previews, *, assessment_since=None):
     """Use current evidence and a bounded sample of the deferred batches."""
     # The transition question identifies a tool step. Trim older context
     # first, keeping the current task and new evidence at full budget.
     state.pop("step", None)
-    for key in ("active_task", "previous_proposal"):
-        text = state.get(key, "")
-        if len(text) > 140:
-            state[key] = text[:85] + " … " + text[-50:]
     state.pop("intent_tail", None)
-    if intent:
-        state["intent_tail"] = intent
+    if assessment_since is None:
+        for key in ("active_task", "previous_proposal"):
+            text = state.get(key, "")
+            if len(text) > 140:
+                state[key] = text[:85] + " … " + text[-50:]
+        if intent:
+            state["intent_tail"] = intent
+    else:
+        # Only same-turn assistant text can deliver the requested judgment.
+        # Include commentary preceding skipped polls, and keep the conclusion
+        # at the start of a long update as well as its next action.
+        for item in reversed(items[assessment_since:]):
+            if (isinstance(item, dict) and item.get("role") == "assistant"
+                    and item.get("phase") == "commentary"):
+                text = _content_text(item.get("content")).strip()
+                if text:
+                    state["user_visible_statement"] = (text if len(text) <= 240 else
+                                                       text[:148] + " … " + text[-88:])
+                    break
     if "tool_batch" in state:
         for entry, text in zip(reversed(state["tool_batch"]["results"]), previews):
             entry["result"] = text
@@ -2924,6 +2950,7 @@ class Handler(BaseHTTPRequestHandler):
                         if scope and not override else None)
         failed = verification and verification["outcome"] == "fail"
         current = previous["choice"] if continuation else None
+        assessment_since = previous.get("assessment_since") if continuation else None
         evidence = previous.get("evidence") if continuation else None
         schedule = previous["schedule"] if continuation else adaptive_effort.ReviewSchedule()
         reassess = None
@@ -2954,14 +2981,6 @@ class Handler(BaseHTTPRequestHandler):
 
         def decide(questions):
             nonlocal decision_ms, decision_cache, decision_usage, decision_timeout, timed_out
-            state = decision_dossier(payload)
-            if failed:
-                state["verified_failure"] = verification["check_kinds"]
-            if reassess == "progress":
-                state["current_effort"] = current
-                _progress_context(state, payload["input"], schedule.pending, intent, previews)
-                if verification:
-                    state["verified_pass"] = verification["check_kinds"]
             # A full cold reload can take much longer than a normal decision.
             # Respect lower user limits on both opening and progress calls.
             decision_timeout = min(config["timeout"], 2.0 if reassess == "progress" else 4.0)
@@ -2990,10 +3009,27 @@ class Handler(BaseHTTPRequestHandler):
             effort, source = current, "lease"
         else:
             choices = levels
+            state = decision_dossier(payload, adaptive=True)
+            followup = (not continuation and bool(state.get("previous_proposal"))
+                        and len(state["task"]) <= SHORT_FOLLOWUP_CHARS)
+            if failed:
+                state["verified_failure"] = verification["check_kinds"]
+            if reassess == "progress":
+                state["current_effort"] = current
+                _progress_context(state, payload["input"], schedule.pending, intent, previews,
+                                  assessment_since=assessment_since)
+                if verification:
+                    state["verified_pass"] = verification["check_kinds"]
             if reassess == "verified_failure":
                 choices = levels[levels.index(current):]
-            effort, source = adaptive_effort.choose(profile, choices, decide, current=current,
-                                                    progress=reassess == "progress")
+            effort, source, owed = adaptive_effort.choose(
+                profile, choices, decide, current=current, progress=reassess == "progress",
+                followup=followup, pending=assessment_since is not None,
+                assistant_update="user_visible_statement" in state)
+            if not owed:
+                assessment_since = None
+            elif source == "clef" and (followup or "user_visible_statement" in state):
+                assessment_since = len(payload["input"])
         choice = effort
         if reassess:
             schedule = schedule.reviewed(changed=choice != current, unavailable=source == "fallback")
@@ -3028,7 +3064,8 @@ class Handler(BaseHTTPRequestHandler):
             ADAPTIVE_TURNS.put(state_key, revision=profile.revision, controls=(off, shadow), schedule=schedule,
                                contract=contract, turn=turn, signature=signature,
                                base=(payload.get("reasoning") or {}).get("effort"),
-                               updates=updates, effort=effort, choice=choice, shown=shown, evidence=evidence)
+                               updates=updates, effort=effort, choice=choice, shown=shown, evidence=evidence,
+                               assessment_since=assessment_since)
         log_line({
             "at": time.strftime("%Y-%m-%dT%H:%M:%S"), "policy_version": adaptive_effort.POLICY,
             "profile_revision": profile.revision, "auto_mode": "adaptive",

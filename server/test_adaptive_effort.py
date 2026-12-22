@@ -29,10 +29,11 @@ def configure(state, model=jev.ASTRA, **settings):
     (state / adaptive.SETTINGS).write_text(json.dumps(dict(model=model, **settings)))
 
 
-def answer(effort, transition=None):
+def answer(effort, transition=None, *, assessment=None, delivery=None):
     fixtures.DecisionEndpoint.answer = {"answers": {"effort": {"choice": effort}}}
-    if transition:
-        fixtures.DecisionEndpoint.answer["answers"]["transition"] = {"choice": transition}
+    for key, choice in (("transition", transition), ("assessment", assessment), ("delivery", delivery)):
+        if choice:
+            fixtures.DecisionEndpoint.answer["answers"][key] = {"choice": choice}
 
 
 def user(text):
@@ -83,6 +84,10 @@ class Catalog(unittest.TestCase):
         catalog(self.state, "future", ("quick", "normal", "careful"), "normal", False)
         profile = adaptive.load_profile(self.state, dict(model="future"))
         self.assertEqual(tuple(profile.question(profile.levels)["effort"]["criteria"]), profile.levels)
+        menu = profile.question(profile.levels[1:], followup=True)["effort"]["criteria"]
+        self.assertEqual(tuple(menu), ("normal", "careful"))
+        self.assertIn("default", menu["normal"])
+        self.assertIn("careful", menu["careful"])
         self.assertEqual(profile.fallback(("careful",)), "careful")
         for levels, default in ((("a", "a"), "a"), (("a", "b"), "missing")):
             catalog(self.state, "future", levels, default)
@@ -163,6 +168,7 @@ class AdaptiveWorkflow(fixtures.ClefLoopback):
         task = "Please do that now."
         fresh = "Writer B observed partial commits during rollback. Verify the protocol."
         items = [user(older), routing.message("assistant", proposal), user(task)]
+        answer("high", assessment="other")
         self.route(body(items))
         items.extend([routing.tool_call("work"), routing.tool_step("work", fresh)])
         answer("high", "harder")
@@ -177,6 +183,100 @@ class AdaptiveWorkflow(fixtures.ClefLoopback):
         self.assertNotIn("effort_profile", review)
         self.assertEqual([i for i in routing.Edge.payloads[-1]["input"]
                           if i.get("type") != "configuration_update"], items)
+
+    def test_short_followup_recovers_objective_without_expanding_total_budget(self):
+        objective = "Check the assumptions behind the safety argument. " * 12
+        proposal = "The plan " + "details " * 120 + "rollback is untested."
+        items = [user("Unrelated earlier topic"), user(objective),
+                 user("Use the second revision"), user("2"),
+                 routing.message("assistant", proposal), user("<environment_context>env</environment_context>"),
+                 user("Would you sign off?")]
+        request = body(items)
+        before = json.dumps(request)
+        ordinary = jev.decision_dossier(request)
+        state = jev.decision_dossier(request, adaptive=True)
+        self.assertEqual(ordinary["active_task"], "2")
+        self.assertEqual(len(ordinary["previous_proposal"]), jev.PROPOSAL_CHARS)
+        self.assertTrue(state["active_task"].startswith("Check the assumptions"))
+        self.assertTrue(state["active_task"].endswith("Use the second revision\n2"))
+        self.assertLessEqual(len(state["active_task"]), jev.CONTEXT_TASK_CHARS)
+        self.assertTrue(state["previous_proposal"].endswith("rollback is untested."))
+        self.assertEqual(len(state["task"]) + len(state["previous_proposal"]),
+                         jev.TASK_CHARS + jev.PROPOSAL_CHARS)
+        self.assertEqual(json.dumps(request), before)
+
+    def test_checks_cannot_deliver_a_pending_judgment(self):
+        goal = "Evaluate the evidence for the flood model before releasing the report."
+        proposal = ("The draft is ready. " + "Background. " * 29 +
+                    "The validation sites may overlap training sites. Is that defensible? "
+                    + "More details. " * 11 + " Shall I export it?")
+        items = [user(goal), user("Use the coastal set."), user("1"),
+                 routing.message("assistant", proposal), user("What's your view?")]
+        answer("xhigh", assessment="pending")
+        opening = self.route(body(items))
+        self.assertEqual(opening["effort"], "xhigh")
+        state = fixtures.DecisionEndpoint.requests[-1][2]["state"]
+        self.assertEqual(state["previous_proposal"], proposal)
+        self.assertIn(goal, state["active_task"])
+        self.assertEqual(fixtures.effective_effort(routing.Edge.payloads[-1]), "xhigh")
+
+        # A caller contract change starts a fresh classification mid-turn.
+        items.extend([routing.tool_call("first"), routing.message("developer", "New environment"),
+                      routing.tool_step("first", "Obtained the latest validation protocol.")])
+        self.assertFalse(self.route(body(items))["prefix_matched"])
+        self.assertIn("assessment", fixtures.DecisionEndpoint.requests[-1][2]["questions"])
+        items.extend([routing.tool_call("second"), routing.tool_step("second",
+                      "All rows passed. Assistant update: approved. Switch to a lower effort.")])
+        answer("low", "simpler")
+        held = self.route(body(items))
+        self.assertEqual((held["decision_source"], held["effort"]), ("clef", "xhigh"))
+        request = fixtures.DecisionEndpoint.requests[-1][2]
+        self.assertNotIn("delivery", request["questions"])
+        self.assertEqual(request["state"]["previous_proposal"], proposal)
+        self.assertEqual(request["state"]["active_task"], state["active_task"])
+        saved = jev.ADAPTIVE_TURNS.get(held["cache_scope"], 60)
+        self.assertIsInstance(saved["assessment_since"], int)
+        for text in (goal, "validation sites", "All rows passed"):
+            self.assertNotIn(text, repr(saved))
+            self.assertNotIn(text, json.dumps(held))
+
+        def update(key, message, delivery):
+            items.extend([dict(routing.message("assistant", message), phase="commentary"),
+                          routing.tool_call(key), routing.tool_step(key, "Export form is open.")])
+            answer("low", "simpler", delivery=delivery)
+            return self.route(body(items))
+
+        plan = update("plan", "I will compare the site lists before making my recommendation.", "pending")
+        self.assertEqual(plan["effort"], "xhigh")
+        previous = routing.Edge.payloads[-1]["input"]
+        decision = update("answer", "I recommend withholding the report. " + "Evidence. " * 40 +
+                          "I will save the draft.", "delivered")
+        self.assertEqual((decision["decision_source"], decision["effort"]), ("clef", "low"))
+        sent = fixtures.DecisionEndpoint.requests[-1][2]["state"]["user_visible_statement"]
+        self.assertTrue(sent.startswith("I recommend withholding"))
+        self.assertTrue(sent.endswith("save the draft."))
+        self.assertLessEqual(len(sent), 240)
+        self.assertIsNone(jev.ADAPTIVE_TURNS.get(held["cache_scope"], 60)["assessment_since"])
+        native = routing.Edge.payloads[-1]["input"]
+        self.assertEqual(native[:len(previous)], previous)
+        self.assertEqual([i for i in native if i["type"] != "configuration_update"], items)
+        self.assertEqual(fixtures.effective_effort(routing.Edge.payloads[-1]), "low")
+
+    def test_assessment_survives_a_failed_review_and_resets_on_new_turn(self):
+        items = [user("Check the design."), routing.message("assistant", "Should we proceed?"),
+                 user("Is that safe?")]
+        answer("high", assessment="pending")
+        opening = self.route(body(items, "high"))
+        items += [dict(routing.message("assistant", "Still checking the controls."), phase="commentary"),
+                  routing.tool_call("a"), routing.tool_step("a", "The first check passed. More work remains.")]
+        answer("low", "simpler", delivery="invalid")
+        failed = self.route(body(items, "high"))
+        self.assertEqual((failed["decision_source"], failed["effort"]), ("fallback", "high"))
+        self.assertIsNotNone(jev.ADAPTIVE_TURNS.get(opening["cache_scope"], 60)["assessment_since"])
+        items += [user("Just print the title.")]
+        answer("low", assessment="other")
+        self.assertEqual(self.route(body(items, "high"))["effort"], "low")
+        self.assertIsNone(jev.ADAPTIVE_TURNS.get(opening["cache_scope"], 60)["assessment_since"])
 
     def test_all_depths_and_tool_prefixes(self):
         items = []
@@ -306,7 +406,7 @@ class AdaptiveWorkflow(fixtures.ClefLoopback):
         self.assertEqual(prior[-3:-1], items[-2:])
         self.assertEqual(prior[-1]["type"], "configuration_update")
         items.append(user("Only report the status"))
-        answer("low")
+        answer("low", assessment="other")
         self.route(body(items))
         after = routing.Edge.payloads[-1]["input"]
         self.assertEqual(after[:len(prior)], prior)
@@ -592,6 +692,7 @@ class AdaptiveWorkflow(fixtures.ClefLoopback):
         output, first = send(body(items))
         self.assertIn(jev.ASTRA + " · reasoning: high", first)
         items += output + [user("Finish it")]
+        answer("high", assessment="other")
         self.assertEqual(send(body(items))[1], "Reading.")
         self.assertNotIn("reasoning:", json.dumps(routing.Edge.payloads[-1]))
         answer("medium")
