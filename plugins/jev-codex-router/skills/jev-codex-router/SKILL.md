@@ -18,7 +18,7 @@ Codex 插件提供安装和排障指南。安装插件本身不会部署本机�
 在 Terminal 中准备一个只含原始 Jev key 的本机受保护文件，然后把 bootstrap 下载到文件并运行。将 `JEV_API_KEY_FILE` 设为该文件路径；也可使用受保护的 `JEV_ENV_FILE`。默认还会检查 `~/.hermes/.env` 和 `~/.jev.env`。
 
 ```sh
-curl -fsSL -o /tmp/jev-codex-router-bootstrap.sh https://raw.githubusercontent.com/ericwanderlust/jev-codex-router/main/scripts/bootstrap.sh
+curl -fsSL -o /tmp/jev-codex-router-bootstrap.sh https://raw.githubusercontent.com/xangma/jev-codex-router/main/scripts/bootstrap.sh
 JEV_API_KEY_FILE="$HOME/.config/jev/api-key" bash /tmp/jev-codex-router-bootstrap.sh
 ```
 
@@ -47,9 +47,9 @@ Codex 更新后先运行 `bin/jev-codex-router router refresh-catalog`，再运�
 This plugin is designed specifically for Codex GPT-6.2 Sol and GPT-6.3 Astra. Install the plugin, save your own Jev key in a local file with mode `0600`, then run this in Terminal:
 
 ```sh
-codex plugin marketplace add ericwanderlust/jev-codex-router
+codex plugin marketplace add xangma/jev-codex-router
 codex plugin add jev-codex-router@jev-codex-router
-curl -fsSL -o /tmp/jev-codex-router-bootstrap.sh https://raw.githubusercontent.com/ericwanderlust/jev-codex-router/main/scripts/bootstrap.sh
+curl -fsSL -o /tmp/jev-codex-router-bootstrap.sh https://raw.githubusercontent.com/xangma/jev-codex-router/main/scripts/bootstrap.sh
 JEV_API_KEY_FILE="$HOME/.config/jev/api-key" bash /tmp/jev-codex-router-bootstrap.sh
 ```
 

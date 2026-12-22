@@ -7,7 +7,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { installClefRouter } from './antigravity_inject.mjs';
 
-const MODES = new Set(['auto-cheap', 'auto', 'auto-deep']);
+const MODES = new Set(['adaptive', 'auto-cheap', 'auto', 'auto-deep']);
 const BINDING = '__clefRouteRequest', STATUS_BINDING = '__clefRouteStatus', RESPONSE = '__clefRouteRespond';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ID = /^[a-zA-Z0-9-]{8,96}$/;
@@ -36,12 +36,20 @@ export function validateDecisionRequest(value) {
     if (/^MODEL_[A-Z0-9_]{1,150}$/.test(rawContext.previous_route?.model || '')) context.previous_route = {
       model: rawContext.previous_route.model, effort: [null, 'low', 'medium', 'high', 'xhigh', 'max'].includes(rawContext.previous_route.effort) ? rawContext.previous_route.effort : null };
   }
-  return { id: value.id, task: value.task, mode: value.mode, candidates, ...(context === undefined ? {} : { context }) };
+  if (value.mode === 'adaptive') {
+    if (candidates.length < 2 || candidates.some(x => !x.effort) ||
+        new Set(candidates.map(x => x.effort)).size !== candidates.length ||
+        !candidates.some(x => x.effort === value.selected)) throw new Error('Invalid adaptive menu');
+  }
+  return { id: value.id, ...(value.mode === 'adaptive' ? { selected: value.selected } : {}), task: value.task, mode: value.mode, candidates, ...(context === undefined ? {} : { context }) };
 }
 
 export function invokeDecider(request, options = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(options.python || 'python3', [options.deciderPath || join(HERE, 'clef_route.py'), '--json'],
+    const adaptive = request.mode === 'adaptive';
+    const args = adaptive ? ['-I', '-B', join(HERE, 'native_effort.py'), 'step']
+      : [options.deciderPath || join(HERE, 'clef_route.py'), '--json'];
+    const child = spawn(options.python || 'python3', args,
       { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
     let output = '', done = false;
     const finish = (error, value) => {
@@ -57,14 +65,20 @@ export function invokeDecider(request, options = {}) {
     child.on('close', code => {
       if (done) return;
       try {
-        const result = JSON.parse(output);
+        const decision = JSON.parse(output);
+        const result = adaptive ? { ...request.candidates.find(x => x.effort === decision), source: 'clef' } : decision;
         if (code !== 0 || result.source !== 'clef' || !request.candidates.some(x => x.model === result.model && x.effort === (result.effort ?? null))) throw new Error();
         finish(null, { model: result.model, effort: result.effort ?? null, source: 'clef',
           decision_cache: result.decision_cache ? { hit: result.decision_cache.hit === true } : null });
       } catch { abort(); }
     });
     const { id, ...input } = request;
-    child.stdin.end(JSON.stringify(input));
+    const history = request.context?.recent_turns?.map(({role, text}) => ({role, content: text})) || [];
+    if (!history.length && request.context?.previous_task) history.push({role:'user', content: request.context.previous_task});
+    child.stdin.end(JSON.stringify(adaptive ? {
+      model: request.candidates.find(x => x.effort === request.selected).model,
+      levels: request.candidates.map(x => x.effort), default: request.selected, text: request.task, history,
+    } : input));
   });
 }
 
@@ -123,7 +137,7 @@ async function discoverTarget(port) {
   for (const candidate of [...new Set(ports)]) {
     if (!Number.isInteger(candidate) || candidate < 1 || candidate > 65535) continue;
     try {
-      const response = await fetch(`http://127.0.0.1:${candidate}/json/list`, { signal: AbortSignal.timeout(3000) });
+      const response = await fetch(`http://127.0.0.1:${candidate}/json/list`, { redirect: 'error', signal: AbortSignal.timeout(3000) });
       const targets = await response.json();
       const target = targets.find(x => x.type === 'page' && ['127.0.0.1', 'localhost', '[::1]'].includes(new URL(x.url).hostname));
       if (!target) continue;
@@ -154,7 +168,7 @@ function parseArgs(argv) {
 export async function main(argv = process.argv.slice(2)) {
   const options = parseArgs(argv);
   if (options.action === 'help') {
-    console.log('antigravity-clef [--mode auto-cheap|auto|auto-deep] [--port auto|PORT] [--python PATH] [--timeout-ms 1000..25000] [--state-dir PATH]\nUse --status, --verify or --stop for the existing native bridge. Ctrl-C removes this bridge.'); return;
+    console.log('antigravity-clef [--mode adaptive|auto-cheap|auto|auto-deep] [--port auto|PORT] [--python PATH] [--timeout-ms 1000..25000] [--state-dir PATH]\nUse --status, --verify or --stop for the existing native bridge. Ctrl-C removes this bridge.'); return;
   }
   const client = await CDPClient.connect(await discoverTarget(options.port));
   if (options.action) {
@@ -179,8 +193,8 @@ export async function main(argv = process.argv.slice(2)) {
     const snapshot = JSON.stringify(metadata);
     writeChain = writeChain.catch(() => {}).then(async () => {
       await mkdir(options.stateDir, { recursive: true, mode: 0o700 }); await chmod(options.stateDir, 0o700);
-      const temporary = join(options.stateDir, `status.${process.pid}.tmp`), file = join(options.stateDir, 'status.json');
-      await writeFile(temporary, snapshot + '\n', { mode: 0o600 }); await chmod(temporary, 0o600); await rename(temporary, file);
+      const temporary = join(options.stateDir, `status.${crypto.randomUUID()}.tmp`), file = join(options.stateDir, 'status.json');
+      await writeFile(temporary, snapshot + '\n', { mode: 0o600, flag: 'wx' }); await rename(temporary, file);
     }).catch(() => { /* Metadata storage failure cannot block native turns. */ });
   };
   const cleanup = async () => {
@@ -225,6 +239,7 @@ export async function main(argv = process.argv.slice(2)) {
       (async () => {
         let request;
         try { request = validateDecisionRequest(JSON.parse(payload)); } catch { return; }
+        if (!request.cancel && (request.mode === 'adaptive') !== (options.mode === 'adaptive')) return;
         if (request.cancel) { active.get(request.id)?.abort(); return; }
         let result = { error: 'unavailable' };
         if (active.size < 8 && !active.has(request.id)) {

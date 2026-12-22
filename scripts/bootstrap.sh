@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-repo_url=https://github.com/ericwanderlust/jev-codex-router.git
+repo_url=https://github.com/xangma/jev-codex-router.git
 source_dir=${JEV_ROUTER_SOURCE_DIR:-$HOME/.local/share/jev-codex-router-source}
 
 case ${1:-} in
@@ -22,7 +22,7 @@ if [ -e "$source_dir" ]; then
   fi
   origin=$(git -C "$source_dir" remote get-url origin 2>/dev/null || true)
   case $origin in
-    https://github.com/ericwanderlust/jev-codex-router|https://github.com/ericwanderlust/jev-codex-router.git) ;;
+    https://github.com/xangma/jev-codex-router|https://github.com/xangma/jev-codex-router.git) ;;
     *) echo "The source path belongs to a different remote; it was left untouched." >&2; exit 1 ;;
   esac
   if [ -n "$(git -C "$source_dir" status --porcelain)" ]; then

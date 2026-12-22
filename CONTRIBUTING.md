@@ -16,6 +16,8 @@ npm run check
 npm test
 cd ..
 PYTHONPATH=server python3 -m unittest discover -s server -p 'test_*.py'
+python3 -m unittest discover -s clients
+node --test clients/test_*.mjs
 git diff --check
 ```
 

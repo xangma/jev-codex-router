@@ -4,7 +4,8 @@ export function installClefRouter(config = {}) {
   const key = '__clefAntigravityAuto';
   if (root.top && root.top !== root) return { installed: false, reason: 'subframe' };
   if (root[key]?.enabled) return { installed: true, existing: true };
-  const modes = { 'auto-cheap': 'Auto Cheap', auto: 'Auto Standard', 'auto-deep': 'Auto Deep' };
+  const adaptive = config.mode === 'adaptive';
+  const modes = adaptive ? { adaptive: 'Adaptive effort', native: 'Native effort' } : { 'auto-cheap': 'Auto Cheap', auto: 'Auto Standard', 'auto-deep': 'Auto Deep' };
   const binding = config.bindingName || '__clefRouteRequest';
   const statusBinding = config.statusBindingName || '__clefRouteStatus';
   const responseName = config.responseName || '__clefRouteRespond';
@@ -26,6 +27,7 @@ export function installClefRouter(config = {}) {
   function record(job, outcome, candidate, reason) {
     const item = { id: job.id, at: Date.now(), mode: job.mode, outcome,
       source: outcome === 'dispatched' ? 'clef' : 'native', ms: Date.now() - job.started };
+    if (outcome !== 'dispatched') lastDispatch = null;
     if (candidate) Object.assign(item, { model: candidate.model, effort: candidate.effort, label: candidate.label });
     if (reason) item.reason = reason;
     state.last = item; state.records.push(item);
@@ -59,7 +61,7 @@ export function installClefRouter(config = {}) {
     const job = { id: (root.crypto?.randomUUID?.() || `clef-${Date.now()}-${++sequence}`),
       mode: state.mode, started: Date.now(), controller: new AbortController(), payload };
     job.timer = setTimeout(() => cancel(job, 'timeout'), timeoutMs);
-    jobs.set(job.id, job); view('Choosing model…');
+    jobs.set(job.id, job); view(adaptive ? 'Choosing effort…' : 'Choosing model…');
     return job;
   }
   function finish(job) {
@@ -104,6 +106,24 @@ export function installClefRouter(config = {}) {
     if (!catalogue.length || catalogue.length > 80) throw new Error('catalogue-unavailable');
     return catalogue;
   }
+  // The desktop uses separate enums for each depth. Both the stable ID and
+  // the displayed family must agree. Never infer a family from an enum number.
+  function adaptiveMenu(planner, inventory) {
+    const selected = planner?.requestedModel?.model || planner?.planModel;
+    const active = inventory.find(x => x.model === selected);
+    if (!active?.effort || !active.modelId || planner?.requestedModel?.alias ||
+        (planner?.planModel && planner.planModel !== selected)) throw new Error('unknown-selection');
+    const family = x => x.modelId?.endsWith('-' + x.effort) ? x.modelId.slice(0, -1 - x.effort.length) : null;
+    const name = x => x.label.replace(/\s*\([^()]+\)\s*$/, '');
+    const base = family(active);
+    if (!base) throw new Error('unknown-family');
+    const order = ['low', 'medium', 'high', 'xhigh', 'max'];
+    const variants = inventory.filter(x => x.effort && family(x) === base && name(x) === name(active))
+      .sort((a, b) => order.indexOf(a.effort) - order.indexOf(b.effort));
+    if (variants.length < 2 || new Set(variants.map(x => x.effort)).size !== variants.length)
+      throw new Error('no-effort-menu');
+    return { active, variants };
+  }
   function taskOf(payload) {
     if (!Array.isArray(payload.items)) return '';
     return trim(payload.items.slice(-80).map(x => typeof x?.text === 'string' ? x.text : '').filter(Boolean).join('\n'), 5000).trim();
@@ -145,7 +165,7 @@ export function installClefRouter(config = {}) {
     if (typeof root[binding] !== 'function') throw new Error('controller-unavailable');
     const answer = new Promise(resolve => { job.resolve = resolve; });
     job.requested = true;
-    root[binding](JSON.stringify({ id: job.id, task, candidates: candidates.map(({ model, effort, label: friendly, description }) =>
+    root[binding](JSON.stringify({ id: job.id, task, ...(adaptive ? {selected: job.selected} : {}), candidates: candidates.map(({ model, effort, label: friendly, description }) =>
       ({ model, effort, description: trim(friendly + '. ' + description, 400) })), mode: job.mode, context }));
     return raceAbort(answer, job);
   }
@@ -155,7 +175,10 @@ export function installClefRouter(config = {}) {
     const inventory = await getCatalogue(job);
     aborted(job);
     const imageCount = Array.isArray(payload.images) ? payload.images.length : 0;
-    const candidates = imageCount ? inventory.filter(x => x.supportsImages) : inventory;
+    const eligible = imageCount ? inventory.filter(x => x.supportsImages) : inventory;
+    const menu = adaptive ? adaptiveMenu(payload.cascadeConfig?.plannerConfig, eligible) : null;
+    const candidates = menu ? menu.variants : eligible;
+    if (menu) job.selected = menu.active.effort;
     if (!candidates.length) throw new Error('catalogue-unavailable');
     const prior = contexts.get(payload.cascadeId);
     let recent = [], baselineMetadata;
@@ -174,10 +197,26 @@ export function installClefRouter(config = {}) {
     aborted(job);
     if (!current.some(x => x.model === candidate.model && x.effort === candidate.effort
       && (!imageCount || x.supportsImages))) throw new Error('stale-route');
+    if (adaptive) {
+      const fresh = adaptiveMenu(payload.cascadeConfig.plannerConfig, current);
+      if (fresh.active.modelId !== menu.active.modelId || !fresh.variants.some(x =>
+          x.model === candidate.model && x.modelId === candidate.modelId)) throw new Error('stale-family');
+    }
     const plannerConfig = { ...payload.cascadeConfig?.plannerConfig,
       planModel: candidate.model, requestedModel: { model: candidate.model } };
-    delete plannerConfig.modelName;
-    delete plannerConfig.customModelInfoOverride;
+    if (adaptive) {
+      const original = payload.cascadeConfig.plannerConfig;
+      if (!original.planModel) delete plannerConfig.planModel;
+      if (!original.requestedModel) delete plannerConfig.requestedModel;
+      else plannerConfig.requestedModel = { ...original.requestedModel, model: candidate.model };
+      if (original.modelName) {
+        if (original.modelName !== menu.active.modelId) throw new Error('conflicting-model');
+        plannerConfig.modelName = candidate.modelId;
+      }
+    } else {
+      delete plannerConfig.modelName;
+      delete plannerConfig.customModelInfoOverride;
+    }
     const changed = { ...payload, cascadeConfig: { ...payload.cascadeConfig, plannerConfig } };
     let baselineCount = null;
     try {
@@ -246,7 +285,7 @@ export function installClefRouter(config = {}) {
     const frame = parseFrame(data);
     const perSocket = socketJobs.get(this);
     if (frame?.type === 'cancel' && perSocket?.has(frame.streamId)) cancel(perSocket.get(frame.streamId));
-    if (!state.enabled || frame?.type !== 'start' || frame.stream !== false || frame.procedure !== procedure
+    if (!state.enabled || state.mode === 'native' || frame?.type !== 'start' || frame.stream !== false || frame.procedure !== procedure
       || !frame.payload || typeof frame.payload !== 'object' || jobs.size >= 8) return originalSend.call(this, data);
     if (customModel(frame.payload)) { skipped(frame.payload); return originalSend.call(this, data); }
     const socket = this, job = createJob(frame.payload);
@@ -273,7 +312,7 @@ export function installClefRouter(config = {}) {
     let url;
     try { url = new URL(typeof input === 'string' || input instanceof URL ? input : input.url, root.location.href); } catch { return originalFetch.call(root, input, init); }
     const method = (init?.method || input?.method || 'GET').toUpperCase();
-    if (!state.enabled || url.origin !== root.location.origin || url.pathname !== procedure || method !== 'POST' || jobs.size >= 8)
+    if (!state.enabled || state.mode === 'native' || url.origin !== root.location.origin || url.pathname !== procedure || method !== 'POST' || jobs.size >= 8)
       return originalFetch.call(root, input, init);
     let body;
     try { body = await fetchBody(input, init); } catch { body = null; }
@@ -317,19 +356,19 @@ export function installClefRouter(config = {}) {
       overlay = root.document.createElement('div'); overlay.id = 'clef-antigravity-auto';
       Object.assign(overlay.style, { position: 'fixed', bottom: '12px', left: '12px', zIndex: '2147483646',
         padding: '8px 12px', borderRadius: '10px', background: '#202124', color: '#f1f3f4', font: '12px system-ui', display: 'flex', gap: '10px' });
-      button = root.document.createElement('button'); button.type = 'button'; button.title = 'Change Auto preference';
-      button.addEventListener('click', () => api.setMode(Object.keys(modes)[(Object.keys(modes).indexOf(state.mode) + 1) % 3]));
+      button = root.document.createElement('button'); button.type = 'button'; button.title = adaptive ? 'Toggle adaptive or native effort' : 'Change Auto preference';
+      button.addEventListener('click', () => api.setMode(Object.keys(modes)[(Object.keys(modes).indexOf(state.mode) + 1) % Object.keys(modes).length]));
       label = root.document.createElement('span'); overlay.append(button, label); root.document.documentElement.append(overlay);
       view(state.last?.label || 'Ready');
     } catch { /* Routing is still functional without the optional overlay. */ }
   }
   const api = {
     enabled: true,
-    setMode(mode) { if (!modes[mode]) return false; state.mode = mode; view(state.last?.label || 'Ready'); return true; },
+    setMode(mode) { if (!modes[mode]) return false; state.mode = mode; view(adaptive ? (mode === 'native' ? 'Off' : 'Ready') : state.last?.label || 'Ready'); return true; },
     getStatus() { return JSON.parse(JSON.stringify({ enabled: state.enabled, mode: state.mode, last: state.last, records: state.records })); },
     async verifyLastRoute() {
-      if (!lastDispatch || lastDispatch.baselineCount === null) return { verified: false, reason: 'no-dispatched-route' };
-      const dispatch = { ...lastDispatch }, selected = dispatch.model, abort = new AbortController();
+      if (jobs.size || !lastDispatch || lastDispatch.baselineCount === null) return { verified: false, reason: 'no-dispatched-route' };
+      const dispatch = lastDispatch, selected = dispatch.model, abort = new AbortController();
       const timer = setTimeout(() => abort.abort(), 5000);
       try {
         const data = await nativeRead('GetCascadeTrajectoryGeneratorMetadata', { cascadeId: dispatch.conversation, includeMessages: false }, abort.signal);
@@ -346,7 +385,7 @@ export function installClefRouter(config = {}) {
         const namesAgree = names.length > 0 && expected.length > 0 && names.every(x => expected.includes(x));
         const actualEvidence = actualEnum === selected || namesAgree;
         const contrary = (actualEnum !== null && actualEnum !== selected) || (names.length > 0 && !namesAgree);
-        const verified = all.length > dispatch.baselineCount && actualEvidence && !contrary;
+        const verified = !jobs.size && lastDispatch === dispatch && all.length > dispatch.baselineCount && actualEvidence && !contrary;
         return { verified, ...(verified ? {} : { reason: contrary ? 'model-identifier-unverified' : 'fresh-model-evidence-unavailable' }),
           selectedModel: selected, nativeModel: trim(nativeModel, 160), expectedModelId: dispatch.modelId,
           modelName: trim(planner?.modelName, 160), responseModel: trim(actual?.responseModel, 160), responseModelFull: trim(actual?.responseModelFull, 160),

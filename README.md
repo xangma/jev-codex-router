@@ -1,15 +1,26 @@
 # Jev Codex Router
 
-This fork adds **local Clef Flash routing on Apple Silicon**, using llama.cpp's
-native `/v1/systemone` endpoint. See [the Clef setup](CLEF.md) for installation,
-verification, and maintenance. The upstream Jev configuration remains available.
-For native Claude Code and existing Antigravity chats, see
-[the native Clef clients](NATIVE-CLIENTS.md).
+This fork supports local reasoning-effort selection through Clef Flash on Apple Silicon.
+Start with [Clef setup](CLEF.md) and run the commands below from this checkout.
+The local classifier needs no Jev API key. Your selected client still sends the
+actual task to its normal model provider.
+
+| Client | Setup after Clef | Start or check |
+| --- | --- | --- |
+| Codex | [Configure Adaptive and refresh the picker](CLEF.md#adaptive-effort) | Select Adaptive in Codex |
+| Claude Code | `python3 clients/install.py --adaptive --claude` | `claude-adaptive --doctor` |
+| Antigravity CLI | `python3 clients/install.py --adaptive --antigravity` | `agy-adaptive --doctor` |
+| Antigravity desktop for macOS | `python3 clients/install.py --desktop-adaptive` | Quit the app, then run `antigravity-adaptive` |
+
+Read [native client requirements and rollback](NATIVE-CLIENTS.md) before installing.
+The experimental desktop bridge opens a local debugging port. Use it only on a trusted Mac.
+The hosted Jev instructions below are a separate option. The bootstrap and updater
+track the published `main` branch. Use the checkout instructions for unreleased branches.
 
 Contributing? See [CONTRIBUTING.md](CONTRIBUTING.md),
 [SECURITY.md](SECURITY.md), and the [release checklist](docs/RELEASING.md).
 
-[![ci](https://github.com/ericwanderlust/jev-codex-router/actions/workflows/ci.yml/badge.svg)](https://github.com/ericwanderlust/jev-codex-router/actions/workflows/ci.yml)
+[![ci](https://github.com/xangma/jev-codex-router/actions/workflows/ci.yml/badge.svg)](https://github.com/xangma/jev-codex-router/actions/workflows/ci.yml)
 
 **Designed for GPT-6.2 Sol and GPT-6.3 Astra in Codex with per-call routing by [Jev](https://docs.typesafe.ai) (TypeSafe System One).**
 
@@ -47,7 +58,7 @@ history starts with this release snapshot.
 在 Codex CLI 中添加本仓库的 GitHub 插件市场并安装插件：
 
 ```sh
-codex plugin marketplace add ericwanderlust/jev-codex-router
+codex plugin marketplace add xangma/jev-codex-router
 codex plugin add jev-codex-router@jev-codex-router
 ```
 
@@ -55,13 +66,13 @@ codex plugin add jev-codex-router@jev-codex-router
 
 ```sh
 mkdir -p "$HOME/.config/jev" && chmod 700 "$HOME/.config/jev"
-install -m 600 /dev/null "$HOME/.config/jev/api-key"
+(umask 077 && touch "$HOME/.config/jev/api-key") && chmod 600 "$HOME/.config/jev/api-key"
 ```
 
 在本机编辑该文件写入 key，然后下载并运行安装脚本。脚本会检查 macOS、Codex CLI、Node.js 22.19+、Python 3.11+ 和 key 文件；它会先询问是否允许本地路由读取 Codex `auth.json` 并使用已登录的 ChatGPT 会话，这个会话凭据不会发送给 Jev。安装完成后，脚本会单独询问是否发送一次实时路由验收请求；该请求会使用 Jev 和 ChatGPT 账户的用量。拒绝不会阻止安装，但需之后手动运行 `smoke` 才能确认实际路由。
 
 ```sh
-curl -fsSL -o /tmp/jev-codex-router-bootstrap.sh https://raw.githubusercontent.com/ericwanderlust/jev-codex-router/main/scripts/bootstrap.sh
+curl -fsSL -o /tmp/jev-codex-router-bootstrap.sh https://raw.githubusercontent.com/xangma/jev-codex-router/main/scripts/bootstrap.sh
 JEV_API_KEY_FILE="$HOME/.config/jev/api-key" bash /tmp/jev-codex-router-bootstrap.sh
 ```
 
@@ -108,9 +119,9 @@ bin/jev-codex-router smoke
 This plugin is designed specifically for GPT-6.2 Sol and GPT-6.3 Astra in Codex. Installing the plugin only installs its guide; it does not deploy the local router. First install the plugin and save your own Jev key in a local file with mode `0600`. Then run the bootstrap from Terminal:
 
 ```sh
-codex plugin marketplace add ericwanderlust/jev-codex-router
+codex plugin marketplace add xangma/jev-codex-router
 codex plugin add jev-codex-router@jev-codex-router
-curl -fsSL -o /tmp/jev-codex-router-bootstrap.sh https://raw.githubusercontent.com/ericwanderlust/jev-codex-router/main/scripts/bootstrap.sh
+curl -fsSL -o /tmp/jev-codex-router-bootstrap.sh https://raw.githubusercontent.com/xangma/jev-codex-router/main/scripts/bootstrap.sh
 JEV_API_KEY_FILE="$HOME/.config/jev/api-key" bash /tmp/jev-codex-router-bootstrap.sh
 ```
 

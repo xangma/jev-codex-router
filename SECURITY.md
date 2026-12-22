@@ -4,7 +4,7 @@
 
 Report suspected vulnerabilities in this monorepo, including its embedded
 `router/` fork, through
-[GitHub Private Vulnerability Reporting](https://github.com/ericwanderlust/jev-codex-router/security/advisories/new)
+the Security tab of the affected fork using GitHub Private Vulnerability Reporting
 if that feature is enabled for this fork. Do not post vulnerability details in
 public issues. If the private form is unavailable, open an issue asking for a
 private contact without disclosing technical details.

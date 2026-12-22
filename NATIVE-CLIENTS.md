@@ -7,6 +7,61 @@ provider API keys. The installed Clef service must be healthy on loopback port
 4319; native adapters require the `clef` decision provider before forwarding a
 task for classification.
 
+## Adaptive effort on a fixed model
+
+Run `python3 clients/install.py --adaptive` with Python 3.11+ and both CLIs on
+PATH. Add `--claude` or `--antigravity` for just one. Keep the checkout in
+place because the launchers reference it. Reinstall after moving the source.
+The commands are opt-in and leave Codex, the original CLIs, native settings
+and the older Auto launchers alone.
+
+```sh
+claude-adaptive --doctor
+agy-adaptive --doctor
+claude-adaptive
+agy-adaptive
+agy-adaptive --resume CONVERSATION_ID
+agy-adaptive --minimum medium --maximum high -p 'Review this design'
+```
+
+The doctor commands inspect the native menu and classify a synthetic task
+locally. They do not generate a hosted response. Both adapters use the Codex
+adaptive policy and its bounded follow-up context via a local Python helper.
+Only the decision dossier and questions go to the authenticated local `/ask`
+endpoint, with `clef` required. The launcher retains up to three bounded
+exchanges in memory. A fresh launch has no previous excerpts, even on resume.
+The native client still owns the full conversation. Antigravity receives the
+prompt as a CLI argument, which can appear in local process listings.
+
+`--minimum` and `--maximum` constrain the classifier menu. Passing `--effort`
+selects native operation for that launch. Missing capabilities, invalid
+classifier results and timeouts leave the native setting in effect. These bounds
+are routing preferences, not hard caps on fallback requests. Effort stays
+fixed through each turn's tools. Only the next user prompt triggers a review.
+
+* **Claude Code** loads the local Mod for this session. It uses the CLI's
+  initialization catalog and the selected step model, skips subagents and
+  unsupported models, and shows the selection in a UI toast. An explicit
+  `CLAUDE_CODE_EFFORT_LEVEL` bypasses routing. Running `/effort LEVEL` hands
+  control back to Claude for the rest of the session. Restart the launcher to
+  re-enable routing. The installer builds the Mod under `~/.local/share/clef/claude-mods/` using the installation Python. Reinstall after updating. Use a
+  Claude Code version supporting streamed `turn.step` hooks.
+* **Antigravity CLI** uses the native `/model` and `/effort` JSON metadata.
+  Choose a family with `--model` or omit it for the current selection. A full
+  effort-specific variant stays pinned. The simple interactive loop uses
+  native print mode and resumes the returned conversation ID on each turn.
+  Use `/exit` to leave. Native TUI features and interactive tool approvals
+  are unavailable in this loop. No permission bypass is added. One-shot
+  `-p` accepts `--output-format text|json|stream-json` with routing notices on
+  stderr. This launcher does not attach to the Antigravity desktop app.
+
+Run offline regressions with `python3 -m unittest discover -s clients`,
+`node --test clients/test_*.mjs`, and `claude plugin validate` with the generated Mod directory as its argument.
+Remove only the generated `~/.local/bin/claude-adaptive` and
+`~/.local/bin/agy-adaptive` launchers to uninstall.
+
+## Legacy Auto clients with model selection
+
 Cheap, Standard and Deep guide effort rather than limiting models or imposing
 effort floors. Every available model/effort pair remains eligible in every mode.
 Clef chooses one valid pair jointly, so a model cannot receive unsupported effort.
@@ -112,3 +167,23 @@ Identical classifier requests benefit from the adapter's 60-second in-memory
 result cache. Native execution uses the client's own cache behavior. No raw
 prompts or credentials are written into adapter diagnostics. Keep any manual
 debugging captures private and outside tracked source.
+
+## Adaptive effort in Antigravity desktop (macOS)
+
+Install with `python3 clients/install.py --desktop-adaptive` from this checkout.
+Run `antigravity-adaptive` when the app is closed. If already open normally,
+finish outstanding work and use `antigravity-adaptive --restart`. This quits
+normally and reopens the app with an ephemeral loopback debugging port. Local
+processes may control the app through this port. Use only on a trusted Mac.
+The background bridge follows the attached window until it closes. Launch
+again after quitting the app. Keep this checkout available.
+
+Choose a model with named effort variants, such as Gemini Neon. The selected
+variant supplies the default and the enabled variants within the same family
+supply the menu. Orchestrator, custom models and unrecognized families retain
+native selection. Click the bottom-left Adaptive effort button to toggle native
+control. The bridge uses an internal transport that may change after updates.
+Check `antigravity-adaptive --status` for dispatch and `antigravity-adaptive --verify` after a completed routed turn for fresh native execution evidence.
+Stop with `antigravity-adaptive --stop` when idle. Quit and reopen the app
+normally to close the debugging port. Metadata and startup logs are under
+`~/.local/share/clef/antigravity-adaptive/`.

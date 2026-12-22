@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { installClefRouter } from './antigravity_inject.mjs';
 import { validateDecisionRequest, invokeDecider, CDPClient } from './antigravity_auto.mjs';
 
+const fixtureValue = randomUUID();
 const SERVICE = '/exa.language_server_pb.LanguageServerService/';
 const MODEL = 'MODEL_PLACEHOLDER_M320';
 const catalogue = [
@@ -48,7 +49,7 @@ function environment(t, options = {}) {
   const sandbox = { WebSocket: Socket, fetch: originalFetch, URL, Request, Headers, Uint8Array, ArrayBuffer,
     DataView, TextEncoder, TextDecoder, AbortController, DOMException,
     setTimeout, clearTimeout, crypto: { randomUUID }, location: { origin: 'https://127.0.0.1:1234', href: 'https://127.0.0.1:1234/' },
-    __APP_CONFIG__: { csrfToken: 'fixture-native-secret' },
+    __APP_CONFIG__: { csrfToken: fixtureValue },
     document: { createElement() { const e = element(); elements.push(e); return e; }, documentElement: options.documentReady === false ? null : element(),
       listeners: {}, addEventListener(type, fn) { this.listeners[type] = fn; }, removeEventListener(type, fn) { if (this.listeners[type] === fn) delete this.listeners[type]; } },
     __clefRouteRequest(payload) { const req = JSON.parse(payload); requests.push(req); options.onRequest?.(req, sandbox); },
@@ -79,7 +80,7 @@ async function until(predicate) {
 }
 function frame(overrides = {}) {
   return { streamId: randomUUID(), type: 'start', stream: false, procedure: SERVICE + 'SendUserCascadeMessage',
-    headers: { 'x-codeium-csrf-token': ['fixture-native-secret'] },
+    headers: { 'x-codeium-csrf-token': [fixtureValue] },
     payload: { cascadeId: 'fixture-conversation', items: [{ text: 'Private fixture task: reply OK.' }],
       images: [], media: [{ mimeType: 'application/pdf', bytes: 'preserved' }],
       cascadeConfig: { executorConfig: { useCoreDirect: true }, plannerConfig: {
@@ -95,7 +96,7 @@ test('native catalogue mapping and complete payload preservation', async t => {
   await until(() => env.requests.length === 1);
   assert.deepEqual(env.requests[0].candidates.map(x => [x.model, x.effort]), [
     [MODEL, 'low'], ['MODEL_PLACEHOLDER_M402', 'high'], ['MODEL_OPENAI_GPT_OSS_120B_MEDIUM', 'medium']]);
-  assert.equal(JSON.stringify(env.requests).includes('fixture-native-secret'), false);
+  assert.equal(JSON.stringify(env.requests).includes(fixtureValue), false);
   assert.equal(JSON.stringify(env.requests).includes('fixture-conversation'), false);
   env.reply(env.requests[0]);
   await until(() => socket.sent.length === 1);
@@ -106,7 +107,7 @@ test('native catalogue mapping and complete payload preservation', async t => {
   assert.deepEqual(JSON.parse(socket.sent[0]), expected);
   const status = JSON.stringify(env.api.getStatus());
   assert.equal(status.includes('Private fixture'), false);
-  assert.equal(status.includes('fixture-native-secret'), false);
+  assert.equal(status.includes(fixtureValue), false);
   assert.equal(env.api.getStatus().last.outcome, 'dispatched');
 });
 
@@ -150,11 +151,11 @@ test('other procedures, streaming calls and invalid frames fall through immediat
 
 test('custom provider requests preserve their endpoint and native selection', t => {
   const env = environment(t), socket = new env.Socket(), value = frame();
-  value.payload.cascadeConfig.plannerConfig.customModelInfoOverride = { modelName: 'private-local-endpoint', apiKey: 'fixture-private-key' };
+  value.payload.cascadeConfig.plannerConfig.customModelInfoOverride = { modelName: 'private-local-endpoint', apiKey: fixtureValue };
   const data = JSON.stringify(value); socket.send(data);
   assert.deepEqual(socket.sent, [data]); assert.equal(env.requests.length, 0);
   assert.equal(env.api.getStatus().last.outcome, 'skipped');
-  assert.equal(JSON.stringify(env.api.getStatus()).includes('fixture-private-key'), false);
+  assert.equal(JSON.stringify(env.api.getStatus()).includes(fixtureValue), false);
 });
 
 for (const kind of ['invalid', 'stale', 'mode-change']) {
@@ -198,7 +199,7 @@ test('native grpc-web JSON bytes route and preserve every unrelated field and fe
   const env = environment(t), native = frame().payload;
   native.items[0].text = 'Fixture Unicode task: café, 日本語. Reply OK.';
   const original = grpcJson(native), snapshot = original.slice(), abort = new AbortController();
-  const headers = new Headers({ 'content-type': 'application/grpc-web+json', 'x-codeium-csrf-token': 'fixture-native-secret', 'x-grpc-web': '1' });
+  const headers = new Headers({ 'content-type': 'application/grpc-web+json', 'x-codeium-csrf-token': fixtureValue, 'x-grpc-web': '1' });
   const init = { method: 'POST', headers, body: original, signal: abort.signal, redirect: 'error', credentials: 'same-origin' };
   const promise = env.sandbox.fetch('https://127.0.0.1:1234' + SERVICE + 'SendUserCascadeMessage', init);
   await until(() => env.requests.length === 1); env.reply(env.requests[0]); await promise;
@@ -212,7 +213,7 @@ test('native grpc-web JSON bytes route and preserve every unrelated field and fe
   delete expected.cascadeConfig.plannerConfig.modelName;
   assert.deepEqual(grpcPayload(sends[0].body), expected);
   assert.deepEqual(original, snapshot); assert.notEqual(sends[0].body, original);
-  assert.equal(JSON.stringify(env.requests).includes('fixture-native-secret'), false);
+  assert.equal(JSON.stringify(env.requests).includes(fixtureValue), false);
   assert.equal(env.api.getStatus().last.outcome, 'dispatched');
 });
 
@@ -302,6 +303,10 @@ test('verification requires fresh backend metadata and returns no reply text', a
   assert.equal(proof.verified, true); assert.equal(proof.baselineGeneratorMetadataCount, 1);
   assert.equal(proof.modelName, 'gemini-3.8-flash-low');
   assert.equal(JSON.stringify(proof).includes('private response'), false);
+  const custom = frame();
+  custom.payload.cascadeConfig.plannerConfig.customModelInfoOverride = {modelName:'custom'};
+  socket.send(JSON.stringify(custom));
+  assert.equal((await env.api.verifyLastRoute()).verified, false);
   for (const call of env.calls.filter(x => x.url.endsWith('GetCascadeTrajectoryGeneratorMetadata')))
     assert.equal(JSON.parse(call.body).includeMessages, false);
 });
@@ -413,4 +418,70 @@ test('CDP response correlation and disconnection errors remain bounded', async (
   socket.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ id: 1, result: { fixture: 1 } }) }));
   assert.deepEqual(await first, { fixture: 1 }); assert.deepEqual(await second, { fixture: 2 });
   const pending = client.call('Page.enable'); const failure = assert.rejects(pending, /Native control disconnected/); socket.close(); await failure;
+});
+
+const desktopModels = [
+  { label: 'Neon (High)', modelId: 'neon-high', modelOrAlias: {model:'MODEL_NEON_H'} },
+  { label: 'Neon (Low)', modelId: 'other-low', modelOrAlias: {model:'MODEL_OTHER'} },
+  { label: 'Neon (Low)', modelId: 'neon-low', modelOrAlias: {model:'MODEL_NEON_L'} },
+  { label: 'Other (Medium)', modelId: 'neon-medium', modelOrAlias: {model:'MODEL_UNRELATED'} },
+];
+function desktopFrame() {
+  const input = frame();
+  Object.assign(input.payload.cascadeConfig.plannerConfig, {planModel:'MODEL_NEON_H',
+    requestedModel:{model:'MODEL_NEON_H', extra:42}, modelName:'neon-high'});
+  return input;
+}
+const adaptiveOptions = {config:{mode:'adaptive'}, catalogue:() => desktopModels};
+const neonLow = {model:'MODEL_NEON_L', effort:'low', source:'clef'};
+
+test('desktop adaptive effort preserves family, native settings, permissions and framed attachments', async t => {
+  const env = environment(t, adaptiveOptions);
+  const {payload} = desktopFrame();
+  const send = env.sandbox.fetch(env.sandbox.location.origin + SERVICE + 'SendUserCascadeMessage', {
+    method:'POST', headers:{'Content-Type':'application/grpc-web+json'}, body:grpcJson(payload)});
+  await until(() => env.requests.length === 1);
+  const request = validateDecisionRequest(env.requests[0]);
+  assert.equal(request.selected,'high');
+  assert.deepEqual(request.candidates.map(x => x.model), ['MODEL_NEON_L','MODEL_NEON_H']);
+  env.reply(request, neonLow);
+  await send;
+  const expected = structuredClone(payload);
+  Object.assign(expected.cascadeConfig.plannerConfig,{planModel:neonLow.model,
+    requestedModel:{model:neonLow.model,extra:42},modelName:'neon-low'});
+  assert.deepEqual(grpcPayload(env.calls.at(-1).body), expected);
+  assert.equal(env.api.getStatus().last.effort,'low');
+  assert.equal(env.api.setMode('auto'),false);
+  env.elements[1].listeners.click();
+  const socket = new env.Socket(), raw = JSON.stringify(desktopFrame());
+  socket.send(raw);
+  assert.deepEqual(socket.sent,[raw]);
+  assert.equal(env.requests.length,1);
+});
+
+test('desktop adaptive effort rejects a cross-family response and a reassigned enum', async t => {
+  for (const stale of [false,true]) {
+    const env = environment(t, {...adaptiveOptions, catalogue: n => stale && n > 1 ?
+      desktopModels.map(x => x.modelId === 'neon-low' ? {...x,modelId:'new-low'} : x) : desktopModels});
+    const socket = new env.Socket(), raw = JSON.stringify(desktopFrame());
+    socket.send(raw);
+    await until(() => env.requests.length === 1);
+    env.reply(env.requests[0], stale ? neonLow : {...neonLow,model:'MODEL_OTHER'});
+    await until(() => socket.sent.length === 1);
+    assert.deepEqual(socket.sent,[raw]);
+    assert.equal(env.api.getStatus().last.outcome,'fallback');
+  }
+});
+
+test('ambiguous, conflicting and single-effort desktops pass through without classification', async t => {
+  for (const models of [[desktopModels[0]], [...desktopModels,{...desktopModels[2],modelOrAlias:{model:'MODEL_DUP'}}],desktopModels]) {
+    const env = environment(t, {...adaptiveOptions,catalogue:() => models});
+    const input = desktopFrame();
+    if (models === desktopModels) input.payload.cascadeConfig.plannerConfig.planModel = 'MODEL_OTHER';
+    const socket = new env.Socket(), raw = JSON.stringify(input);
+    socket.send(raw);
+    await until(() => socket.sent.length === 1);
+    assert.deepEqual(socket.sent,[raw]);
+    assert.equal(env.requests.length,0);
+  }
 });
