@@ -18,6 +18,7 @@ import tempfile
 import threading
 from weakref import WeakValueDictionary
 
+import tool_results
 from routing_policy import ASTRA, SOL
 
 MODELS = (SOL, ASTRA)
@@ -39,6 +40,30 @@ PASS = re.compile(r"^\s*=*\s*(?:\d+\s+\w+,\s*)*[1-9]\d*\s+passed\b|^#\s*pass\s+[
                   r"Ran\s+[1-9]\d*\s+tests?\b[\s\S]*?^OK\s*$|"
                   r"^\s*All checks passed\b|^\s*(?:tests?|lint|typecheck|smoke)\s+passed\b", re.I | re.M)
 _stores, _stores_lock = OrderedDict(), threading.Lock()
+
+
+def progress_previews(items, start, limit):
+    """Inspect the newest batch only. A poll or failed tool makes it inconclusive."""
+    end = len(items)
+    previews = []
+    while end > start and isinstance(items[end - 1], dict) and items[end - 1].get("type") in TOOL_OUTPUTS:
+        if len(previews) >= MAX_BATCH:
+            return None
+        end -= 1
+        value = items[end].get("output")
+        # The failure predicate alone treats running processes as successful.
+        status = tool_results._inspect(value, [tool_results._MAX_NODES])
+        if status not in (tool_results._UNKNOWN, tool_results._CLEAN):
+            return None
+        text = tool_results.output_text(value)
+        marker = tool_results._OUTPUT.search(text)
+        if marker and all(tool_results._PREFIX.match(line.strip())
+                          for line in text[:marker.start()].splitlines() if line.strip()):
+            text = text[marker.end():]
+        if INFRA.search(text):
+            return None
+        previews.append(text.strip()[-limit:])
+    return (end, previews[:3]) if any(previews[:3]) else None
 
 
 def _text(value):

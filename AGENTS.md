@@ -15,10 +15,11 @@ user's chosen model fixed. Adapt only its reasoning effort.
   Respect the user's bounds and explicit overrides. Keep model IDs, effort
   names and the number of levels out of the decision logic. If effort cannot
   be adjusted, leave the model's settings unchanged.
-- Choose effort at the start of a user turn. Preserve it and the request prefix
-  through routine tool calls. Reconsider when the task changes or a verified
-  failure reveals harder work. A transport error alone says nothing about
-  the reasoning required.
+- Choose effort at the start of a user turn. Preserve it through routine tool
+  calls. Raise it when new evidence reveals harder work and lower it when
+  the difficult part is resolved. A verified failure can prompt another look.
+  A transport error alone says nothing about the reasoning required.
+  Keep previous inputs and effort updates in place when switching.
 - Show the initial model and effort in chat, then announce changes. Keep
   annotations out of exact responses, structured output and replayed history.
 - Compare adaptive and fixed effort on the same held-out tasks. Measure

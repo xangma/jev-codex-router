@@ -109,7 +109,7 @@ from local_runtime import (
 )
 import adaptive_effort
 import clef_compact
-from adaptive_feedback import feedback_for
+from adaptive_feedback import TOOL_OUTPUTS, feedback_for, progress_previews
 from diagnostic_output import preview_tool_outputs
 from tool_results import output_text, tool_result_failed
 from decision_cache import DecisionCache, model_version
@@ -1420,6 +1420,24 @@ def decision_dossier(payload, cache_state=None):
     return jev_state(task, previous, signals, classify(payload), cache_state)
 
 
+def _adaptive_progress(items, start):
+    """Return a private fingerprint and fresh commentary for a completed tool batch."""
+    batch = progress_previews(items, start, DIGEST_CHARS)
+    if not batch:
+        return None
+    end, previews = batch
+    intent = next((_content_text(item.get("content")).strip()[-INTENT_CHARS:]
+                   for item in reversed(items[start:end]) if isinstance(item, dict)
+                   and item.get("role") == "assistant" and item.get("phase") == "commentary"), "")
+    # Skip terse acknowledgements. Size gates the cost of a local check only,
+    # never the direction of a change. Use only the results the judge sees.
+    evidence = [intent, *previews]
+    if sum(map(len, evidence)) < 48:
+        return None
+    digest = hmac.new(_cache_fingerprint_key, json.dumps(evidence).encode(), hashlib.sha256).digest()
+    return digest, intent
+
+
 def _debug_shape(payload):
     """Bounded request shape for wire debugging (jev-router.debug flag)."""
     inp = payload.get("input")
@@ -2031,11 +2049,13 @@ def _configuration_update_eligible(payload):
 
 
 def apply_route_payload(payload, model, effort, original_reasoning,
-                        canonical_items=None, prior_updates=(), *, update_levels=None):
+                        canonical_items=None, prior_updates=(), *, update_levels=None,
+                        tool_updates=False):
     """Apply one attempt's route while preserving the stable request prefix.
 
     Rebuild prior updates in their original positions when the full history is
-    unchanged. A changed tool-step effort falls back to request-level control.
+    unchanged. Adaptive can also append an update after a completed tool
+    batch. Positions count unmodified caller items, including the end slot.
     """
     if canonical_items is not None:
         payload["input"] = list(canonical_items)
@@ -2057,29 +2077,42 @@ def apply_route_payload(payload, model, effort, original_reasoning,
         update_levels = EFFORTS if model in TIERS else ()
     can_update = (effort in update_levels and base_effort in update_levels
                   and _configuration_update_eligible(payload))
-    latest_user = None
+    items = payload.get("input")
+    position = None
     if can_update:
-        latest_user = next((index for index in range(len(payload["input"]) - 1, -1, -1)
-                            if isinstance(payload["input"][index], dict)
-                            and payload["input"][index].get("role") == "user"), None)
         for index, prior_effort in prior_updates:
-            if (not isinstance(index, int) or index >= len(payload["input"])
-                    or not isinstance(payload["input"][index], dict)
-                    or payload["input"][index].get("role") != "user"
-                    or prior_effort not in update_levels):
+            if (type(index) is not int or not 0 <= index <= len(items)
+                    or prior_effort not in update_levels
+                    or (applied_updates and index <= applied_updates[-1][0])):
+                can_update = False
+                break
+            before_user = (index < len(items) and isinstance(items[index], dict)
+                           and items[index].get("role") == "user")
+            appended = (tool_updates and index > 0 and isinstance(items[index - 1], dict)
+                        and (items[index - 1].get("type") in TOOL_OUTPUTS
+                             or items[index - 1].get("role") == "user"))
+            if not (before_user or appended):
                 can_update = False
                 break
             applied_updates.append((index, prior_effort))
+        if isinstance(items[-1], dict):
+            if items[-1].get("role") == "user":
+                position = len(items) - 1
+                # A user can steer immediately after a tool result without
+                # replaying an intervening assistant message. Keep the old
+                # update in place and separate the two with the new message.
+                if tool_updates and applied_updates and applied_updates[-1][0] == position:
+                    position += 1
+            elif tool_updates and items[-1].get("type") in TOOL_OUTPUTS:
+                position = len(items)
     active_effort = applied_updates[-1][1] if applied_updates else base_effort
-    ends_with_user = (latest_user is not None
-                      and latest_user == len(payload["input"]) - 1)
-    if can_update and (effort == active_effort or ends_with_user):
+    if can_update and (effort == active_effort or position is not None):
         if effort != active_effort:
             # Replacing an update at the same boundary is a new prefix, not an
             # adjacent second update rejected by the API.
-            if applied_updates and applied_updates[-1][0] == latest_user:
+            if applied_updates and applied_updates[-1][0] == position:
                 applied_updates.pop()
-            applied_updates.append((latest_user, effort))
+            applied_updates.append((position, effort))
             transport = "configuration_update"
         elif applied_updates:
             transport = "configuration_update_replay"
@@ -2836,6 +2869,18 @@ class Handler(BaseHTTPRequestHandler):
                         and previous["effort"] in levels)
         verification = self._feedback.observe("adaptive:" + scope if scope else None, payload)
         failed = verification and verification["outcome"] == "fail"
+        current = previous["choice"] if continuation else None
+        evidence = previous.get("evidence") if continuation else None
+        reassess = None
+        intent = ""
+        if continuation and not off and not override and len(levels) > 1:
+            if failed and current != levels[-1]:
+                reassess = "verified_failure"
+            elif not failed and profile.inline:
+                fresh = _adaptive_progress(payload["input"], len(previous["signature"]["items"]))
+                if fresh and fresh[0] != evidence:
+                    evidence, intent = fresh
+                    reassess = "progress"
         reasoning = payload.get("reasoning") or {}
         cap = reasoning.get("effort") if profile.levels else None
         decision_ms = None
@@ -2847,9 +2892,21 @@ class Handler(BaseHTTPRequestHandler):
             state["effort_profile"] = profile.revision
             if failed:
                 state["verified_failure"] = verification["check_kinds"]
+            classifier_config = config
+            if reassess == "progress":
+                state["current_effort"] = current
+                # Don't let a previous turn's commentary masquerade as new evidence.
+                state.pop("intent_tail", None)
+                if intent:
+                    state["intent_tail"] = intent
+                if verification:
+                    state["verified_pass"] = verification["check_kinds"]
+                # An optional mid-turn assessment must not hold up the tool loop
+                # for a full cold start of the local classifier.
+                classifier_config = {**config, "timeout": min(2.0, config["timeout"])}
             before = time.monotonic()
             try:
-                result = call_jev_routed(None, state, questions, config=config)
+                result = call_jev_routed(None, state, questions, config=classifier_config)
                 if isinstance(result, dict):
                     decision_cache = result.get("decision_cache")
                     decision_usage = usage_counts(result.get("usage"))
@@ -2863,15 +2920,14 @@ class Handler(BaseHTTPRequestHandler):
             effort, source = override, "override"
         elif off:
             effort, source = levels[-1], "disabled"
-        elif continuation and (not failed or previous["choice"] == levels[-1]):
-            effort, source = previous["choice"], "lease"
+        elif continuation and not reassess:
+            effort, source = current, "lease"
         else:
             choices = levels
-            if continuation and failed:
-                # A failing check warrants reconsideration, not an automatic
-                # promotion. A decision outage must not lower the current effort.
-                choices = levels[levels.index(previous["choice"]):]
-            effort, source = adaptive_effort.choose(profile, choices, decide)
+            if reassess == "verified_failure":
+                choices = levels[levels.index(current):]
+            effort, source = adaptive_effort.choose(profile, choices, decide, current=current,
+                                                    progress=reassess == "progress")
         choice = effort
         if shadow and levels:
             effort = levels[-1]
@@ -2885,7 +2941,8 @@ class Handler(BaseHTTPRequestHandler):
             updates, transport = apply_route_payload(
                 payload, profile.model, effort, {**reasoning, "effort": base},
                 prior_updates=previous["updates"] if compatible else (),
-                update_levels=levels if profile.inline else ())
+                update_levels=levels if profile.inline else (),
+                tool_updates=compatible and profile.inline)
         shown = previous.get("shown")
         notice = None
         if stream and shown != (profile.model, effort):
@@ -2903,7 +2960,7 @@ class Handler(BaseHTTPRequestHandler):
             ADAPTIVE_TURNS.put(scope, revision=profile.revision, controls=(off, shadow),
                                contract=contract, turn=turn, signature=signature,
                                base=(payload.get("reasoning") or {}).get("effort"),
-                               updates=updates, effort=effort, choice=choice, shown=shown)
+                               updates=updates, effort=effort, choice=choice, shown=shown, evidence=evidence)
         log_line({
             "at": time.strftime("%Y-%m-%dT%H:%M:%S"), "policy_version": adaptive_effort.POLICY,
             "profile_revision": profile.revision, "auto_mode": "adaptive",
@@ -2911,6 +2968,7 @@ class Handler(BaseHTTPRequestHandler):
             "decision_usage": decision_usage,
             "gate": "shadow" if shadow else source, "would": choice if shadow else None,
             "lease_hit": source == "lease", "verification": verification,
+            "reassessment": reassess,
             "model": profile.model, "effort": effort, "effort_cap": cap,
             "effort_transport": transport, "cache_scope": scope, "prefix_matched": compatible,
             "attempts": self._attempts, "status": status, "completion_status": attempt["completion"],

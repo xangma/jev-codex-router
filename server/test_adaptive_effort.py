@@ -28,8 +28,10 @@ def configure(state, model=jev.ASTRA, **settings):
     (state / adaptive.SETTINGS).write_text(json.dumps(dict(model=model, **settings)))
 
 
-def answer(effort):
+def answer(effort, transition=None):
     fixtures.DecisionEndpoint.answer = {"answers": {"effort": {"choice": effort}}}
+    if transition:
+        fixtures.DecisionEndpoint.answer["answers"]["transition"] = {"choice": transition}
 
 
 def user(text):
@@ -136,8 +138,13 @@ class AdaptiveWorkflow(fixtures.ClefLoopback):
         elevated = self.route(body(items))
         self.assertEqual(elevated["verification"]["outcome"], "fail")
         self.assertEqual(elevated["effort"], "xhigh")
-        self.assertEqual(elevated["effort_transport"], "request")
+        self.assertEqual(elevated["effort_transport"], "configuration_update")
+        self.assertEqual(elevated["reassessment"], "verified_failure")
         before = routing.Edge.payloads[-1]
+        green = routing.Edge.payloads[-2]
+        self.assertEqual(before["reasoning"], green["reasoning"])
+        self.assertEqual(before["input"][:len(green["input"])], green["input"])
+        self.assertEqual(fixtures.effective_effort(before), "xhigh")
         menu = fixtures.DecisionEndpoint.requests[-1][2]["questions"]["effort"]["criteria"]
         self.assertNotIn("low", menu)
         items.extend([routing.tool_call("more"), routing.tool_step("more", "OK")])
@@ -147,6 +154,145 @@ class AdaptiveWorkflow(fixtures.ClefLoopback):
         self.assertEqual(routing.Edge.payloads[-1]["reasoning"], before["reasoning"])
         self.assertEqual(routing.Edge.payloads[-1]["input"][:len(before["input"])], before["input"])
         self.assertEqual(len(fixtures.DecisionEndpoint.requests), 2)
+
+    def test_progress_switches_both_ways_and_replays_every_boundary(self):
+        configure(self.state, "future")
+        catalog(self.state, "future", ("light", "normal", "deep", "extra"), "normal")
+        items = [user("Complete the ticket")]
+        answer("normal")
+        self.route(body(items, "deep"))
+        first = routing.Edge.payloads[-1]
+        previous = first["input"]
+        for index, (level, change, text) in enumerate((
+            ("deep", "harder", "Concurrent updates can cross a failover. Need a proof of correctness."),
+            ("light", "simpler", "Proof checked. All risks are resolved and only a receipt remains."),
+        )):
+            key = str(index)
+            items.extend(check(key, "read ticket", {"exit_code": 0, "output": text}, custom=bool(index)))
+            answer(level, change)
+            record = self.route(body(items, "deep"))
+            self.assertEqual((record["decision_source"], record["reassessment"]), ("clef", "progress"))
+            self.assertEqual((record["effort"], record["effort_transport"]), (level, "configuration_update"))
+            self.assertTrue(record["prefix_matched"])
+            request = fixtures.DecisionEndpoint.requests[-1][2]
+            self.assertEqual(set(request["questions"]), {"effort", "transition"})
+            self.assertEqual(tuple(request["questions"]["effort"]["criteria"]), ("light", "normal", "deep"))
+            self.assertEqual(request["state"]["current_effort"], "deep" if index else "normal")
+            self.assertNotIn(text, json.dumps(record))
+            native = routing.Edge.payloads[-1]
+            self.assertEqual(native["input"][:len(previous)], previous)
+            self.assertEqual(native["input"][-1], {"type": "configuration_update", "reasoning": {"effort": level}})
+            self.assertEqual([i for i in native["input"] if i.get("type") != "configuration_update"], items)
+            self.assertEqual({k: v for k, v in first.items() if k != "input"},
+                             {k: v for k, v in native.items() if k != "input"})
+            previous = native["input"]
+            self.assertTrue(self.route(body(items, "deep"))["lease_hit"])
+            self.assertEqual(routing.Edge.payloads[-1], native)
+        items += [routing.tool_call("final"), routing.tool_step("final", "OK")]
+        self.assertEqual(self.route(body(items, "deep"))["effort_transport"], "configuration_update_replay")
+        self.assertEqual(len(fixtures.DecisionEndpoint.requests), 3)
+        answer("normal")
+        items += [routing.message("assistant", "Done"), user("New task")]
+        self.route(body(items, "deep"))
+        last = routing.Edge.payloads[-1]
+        self.assertEqual(last["input"][:len(previous)], previous)
+        self.assertEqual(fixtures.effective_effort(last), "normal")
+
+    def test_doubt_conflicts_or_classifier_failure_hold_the_current_effort(self):
+        items = [user("Review")]
+        self.route(body(items))
+        for i, (level, change, source) in enumerate((
+            ("low", "steady", "clef"), ("low", "harder", "clef"), ("max", "simpler", "clef"),
+            ("low", None, "fallback"), ("unknown", "harder", "fallback"),
+            ("low", "bad", "fallback"), ("low", "simpler", "fallback"),
+        )):
+            answer(level, change)
+            if i == 6:
+                fixtures.DecisionEndpoint.status = 503
+            text = f"Found {i} items in the first directory, remaining work is still being evaluated."
+            items += [routing.tool_call(str(i)), routing.tool_step(str(i), text)]
+            record = self.route(body(items))
+            self.assertEqual((record["effort"], record["decision_source"]), ("high", source))
+            self.assertEqual(record["effort_transport"], "configuration_update_replay")
+        items.extend(check("red", output={"exit_code": 1, "output": "1 failed"}))
+        self.assertEqual(self.route(body(items))["effort"], "high")
+
+    def test_parallel_results_then_user_steering_keep_the_complete_prefix(self):
+        items = [user("Plan the release")]
+        answer("medium")
+        self.route(body(items))
+        items += [dict(routing.message("assistant", "Changes span two writers with conflicting invariants."),
+                       phase="commentary"),
+                  routing.tool_call("a"), routing.tool_call("b"),
+                  routing.tool_step("a", "ready"), routing.tool_step("b", "ready")]
+        answer("max", "harder")
+        self.assertEqual(self.route(body(items))["effort"], "max")
+        prior = routing.Edge.payloads[-1]["input"]
+        self.assertEqual(prior[-3:-1], items[-2:])
+        self.assertEqual(prior[-1]["type"], "configuration_update")
+        items.append(user("Only report the status"))
+        answer("low")
+        self.route(body(items))
+        after = routing.Edge.payloads[-1]["input"]
+        self.assertEqual(after[:len(prior)], prior)
+        self.assertEqual(after[-2], items[-1])
+        self.assertEqual(after[-1]["reasoning"]["effort"], "low")
+        items += [routing.tool_call("c"), routing.tool_step("c", "done")]
+        self.assertTrue(self.route(body(items))["lease_hit"])
+        self.assertEqual(routing.Edge.payloads[-1]["input"][:len(after)], after)
+
+    def test_failed_progress_attempt_cannot_seed_an_update(self):
+        items = [user("Prepare the audit")]
+        self.route(body(items))
+        items += [routing.tool_call("a"), routing.tool_step("a",
+                  "Everything is signed off and only a straightforward summary remains.")]
+        answer("low", "simpler")
+        failure = routing.COMPLETED.replace(b"response.completed", b"response.failed")
+        with mock.patch.object(routing, "COMPLETED", failure):
+            failed = self.route(body(items))
+        self.assertEqual(failed["outcome_status"], 502)
+        saved = jev.ADAPTIVE_TURNS.get(failed["cache_scope"], 60)
+        self.assertEqual((saved["effort"], saved["updates"]), ("high", ((0, "high"),)))
+        # An identical retry may reuse the classifier result. Only a successful
+        # response can commit the new update to the conversation.
+        record = self.route(body(items))
+        self.assertEqual(record["reassessment"], "progress")
+        self.assertEqual([i["reasoning"]["effort"] for i in routing.Edge.payloads[-1]["input"]
+                          if i.get("type") == "configuration_update"], ["high", "low"])
+
+    def test_progress_skips_polls_errors_acks_and_duplicate_evidence(self):
+        items = [user("Inspect")]
+        self.route(body(items))
+        text = "Many concurrent writes across replicas require a consistency proof."
+        for i, result in enumerate((
+            {"exit_code": 124, "output": text}, {"session_id": 43, "output": text},
+            "Script running with cell ID 25\n" + text, "Connection refused. " + text,
+            "Script completed\nWall time: 0.52 seconds\nOutput:\nOK",
+        )):
+            items.extend([routing.tool_call(str(i)), routing.tool_step(str(i), result)])
+            self.assertTrue(self.route(body(items))["lease_hit"])
+        answer("xhigh", "harder")
+        for i in (1, 2):
+            items.extend([routing.tool_call(f"file-{i}"), routing.tool_step(f"file-{i}", text)])
+            record = self.route(body(items))
+            self.assertEqual(record["effort"], "xhigh")
+            self.assertEqual(record["lease_hit"], i == 2)
+        self.assertEqual(len(fixtures.DecisionEndpoint.requests), 2)
+
+    def test_proactive_switch_requires_inline_support_and_adjustable_range(self):
+        for index, (inline, settings) in enumerate(((False, {}), (True, {"fixed": "high"}))):
+            configure(self.state, **settings)
+            catalog(self.state, inline=inline)
+            items = [user(f"Task {index}")]
+            answer("high")
+            self.route(body(items))
+            answer("low", "simpler")
+            items.extend(check(str(index), output={
+                "exit_code": 0, "output": "All work is complete. Only a one sentence confirmation remains."}))
+            record = self.route(body(items))
+            self.assertEqual(record["effort"], "high")
+            self.assertIsNone(record["reassessment"])
+        self.assertEqual(len(fixtures.DecisionEndpoint.requests), 1)
 
     def test_cap_bounds_overrides_and_invalid_catalog(self):
         configure(self.state, min="medium", max="xhigh")
