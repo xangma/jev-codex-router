@@ -20,6 +20,8 @@ function fixture(t) {
   const allowed = /^(PATH|SystemRoot|WINDIR|ComSpec|PATHEXT|TEMP|TMP|PSModulePath|SystemDrive|ProgramData|ProgramFiles|ProgramFiles\(x86\)|ProgramW6432)$/i;
   const env = {
     ...Object.fromEntries(Object.entries(process.env).filter(([name]) => allowed.test(name))),
+    // The fixture redirects HOME and state. Never use the host service manager.
+    MODEL_ROUTER_SKIP_SERVICE_MANAGER: "1",
     HOME: directory, USERPROFILE: directory, TMPDIR: os.tmpdir(),
     CODEX_HOME: path.join(directory, "codex"), KIMI_CODE_HOME: path.join(directory, "kimi"),
     MODEL_ROUTER_TARGET: "codex", MODEL_ROUTER_STATE_DIR: state,
