@@ -756,7 +756,10 @@ test("cataloged Hugging Face GGUFs require the oversized-model override", () => 
   const refused = runLocalModelsWithEnv({
     // The bounded control process re-executes its worker in a child process.
     NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(preload)}`,
-    PATH: "",
+    // Hide GPU utilities while retaining PowerShell for private state ACLs.
+    PATH: process.platform === "win32"
+      ? path.join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0")
+      : "",
   }, "install", tag, "--yes");
   assert.notEqual(refused.status, 0);
   const state = JSON.parse(readFileSync(path.join(refused.childState, "download.json"), "utf8"));
@@ -812,7 +815,8 @@ test("a vision-only local pull is adopted as the first image reader, not a Codex
 
 test("a crashed local controller releases its kernel gate without stale-file reclamation", async () => {
   const claimPath = path.join(stateDir, "crashed-controller.claim");
-  writeFileSync(claimPath, JSON.stringify({ pid: 999999, createdAt: 0, token: "old-claim" }));
+  const staleClaimId = "old-claim";
+  writeFileSync(claimPath, JSON.stringify({ pid: 999999, createdAt: 0, token: staleClaimId }));
   const moduleUrl = new URL("../src/local-download.mjs", import.meta.url).href;
   const source = `import {claimLocalOperation} from ${JSON.stringify(moduleUrl)};
     const claim=await claimLocalOperation('gemma4:12b','download',{claimPath:${JSON.stringify(claimPath)}});
@@ -832,7 +836,7 @@ test("a crashed local controller releases its kernel gate without stale-file rec
     const recovered = await claimLocalOperation("gemma4:12b", "download", { claimPath });
     assert.equal(recovered.acquired, true);
     await recovered.release();
-    assert.equal(JSON.parse(readFileSync(claimPath, "utf8")).token, "old-claim", "no stale pathname was removed");
+    assert.equal(JSON.parse(readFileSync(claimPath, "utf8")).token, staleClaimId, "no stale pathname was removed");
   } finally {
     if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
   }
