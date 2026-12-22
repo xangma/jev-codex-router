@@ -70,6 +70,17 @@ Disabling it stops those chats from routing until you select another entry.
   the same effort, the router goes up one permitted level if possible.
   Lowering requires both a resolution signal and a lower estimate. Conflicting
   signals keep the current effort.
+- A review uses shorter questions and keeps the ordered catalog descriptions.
+  Each older task and proposal excerpt longer than 140 characters is shortened
+  to its beginning and end. The current task and new tool evidence retain their
+  usual budgets. The profile revision stays in the decision cache key. These
+  changes affect only the classifier input. The native model sees the full
+  history.
+- Adaptive sets a four-second classifier timeout for turn openings and
+  verified failures, and two seconds for routine progress reviews.
+  A smaller `JEV_DECISION_TIMEOUT` takes precedence. A cold or unavailable
+  classifier leaves the opening at the bounded model default and an ongoing
+  turn at its current effort. The next eligible review can still raise it.
 - The first substantive tool result can trigger a review. After successive
   unchanged decisions, skip two, four, then six informative batches between
   reviews. New progress commentary, a new tool in this turn or a verified
@@ -89,7 +100,9 @@ Disabling it stops those chats from routing until you select another entry.
   remain exact. The router strips its labels before replay. Check the local
   decision log for `auto_mode=adaptive`, `effort`, `decision_source`,
   `reassessment`, `review_trigger`, `effort_transport` and observed token
-  counts in `attempts`. A deferred check or timeout backoff uses the current
+  counts in `attempts`. Compare `decision_ms` with `decision_timeout_ms`
+  and `decision_timed_out` to distinguish timeouts from other fallbacks.
+  A deferred check or timeout backoff uses the current
   effort. An `override` means an inline effort was supplied by the caller.
 - The kill switch and shadow mode serve the highest permitted effort on
   the selected model. Shadow mode records the proposed effort in `would`.

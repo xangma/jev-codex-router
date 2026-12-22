@@ -1110,8 +1110,13 @@ def call_jev_routed(key, state, questions=None, timeout=None, config=None):
             pass  # Optional observer failures must never trigger a routing fallback.
         return result
 
+    # Profile revisions separate exact decisions but carry no meaning for
+    # Clef. An unknown model version must still disable result caching.
+    version = model_version(config["model"])
+    if version is not None and "adaptive_revision" in config:
+        version = (version, config["adaptive_revision"])
     return CLEF_CACHE.call(config["endpoint"], clef_key, payload, infer,
-                           config["timeout"], model_version(config["model"]))
+                           config["timeout"], version)
 
 
 def fresh_decision(key, state, config, *, policy=None, local_eligible=True):
@@ -1458,6 +1463,13 @@ def _adaptive_state_key(scope, items, override):
 
 def _progress_context(state, items, pending, intent, previews):
     """Use current evidence and a bounded sample of the deferred batches."""
+    # The transition question identifies a tool step. Trim older context
+    # first, keeping the current task and new evidence at full budget.
+    state.pop("step", None)
+    for key in ("active_task", "previous_proposal"):
+        text = state.get(key, "")
+        if len(text) > 140:
+            state[key] = text[:85] + " … " + text[-50:]
     state.pop("intent_tail", None)
     if intent:
         state["intent_tail"] = intent
@@ -2937,22 +2949,24 @@ class Handler(BaseHTTPRequestHandler):
         cap = reasoning.get("effort") if profile.levels else None
         decision_ms = None
         decision_cache = decision_usage = None
+        decision_timeout = None
+        timed_out = False
 
         def decide(questions):
-            nonlocal decision_ms, decision_cache, decision_usage
+            nonlocal decision_ms, decision_cache, decision_usage, decision_timeout, timed_out
             state = decision_dossier(payload)
-            state["effort_profile"] = profile.revision
             if failed:
                 state["verified_failure"] = verification["check_kinds"]
-            classifier_config = config
             if reassess == "progress":
                 state["current_effort"] = current
                 _progress_context(state, payload["input"], schedule.pending, intent, previews)
                 if verification:
                     state["verified_pass"] = verification["check_kinds"]
-                # An optional mid-turn assessment must not hold up the tool loop
-                # for a full cold start of the local classifier.
-                classifier_config = {**config, "timeout": min(2.0, config["timeout"])}
+            # A full cold reload can take much longer than a normal decision.
+            # Respect lower user limits on both opening and progress calls.
+            decision_timeout = min(config["timeout"], 2.0 if reassess == "progress" else 4.0)
+            classifier_config = {**config, "timeout": decision_timeout,
+                                 "adaptive_revision": profile.revision}
             before = time.monotonic()
             try:
                 result = call_jev_routed(None, state, questions, config=classifier_config)
@@ -2960,6 +2974,9 @@ class Handler(BaseHTTPRequestHandler):
                     decision_cache = result.get("decision_cache")
                     decision_usage = usage_counts(result.get("usage"))
                 return result
+            except OSError as exc:
+                timed_out = isinstance(getattr(exc, "reason", exc), TimeoutError)
+                raise
             finally:
                 decision_ms = round((time.monotonic() - before) * 1000)
 
@@ -3025,6 +3042,8 @@ class Handler(BaseHTTPRequestHandler):
             "attempts": self._attempts, "status": status, "completion_status": attempt["completion"],
             "outcome_status": 200 if complete else (502 if status == 200 else status),
             "out": out, "decision_ms": decision_ms,
+            "decision_timeout_ms": round(decision_timeout * 1000) if decision_timeout else None,
+            "decision_timed_out": timed_out,
             "total_ms": round((time.monotonic() - started) * 1000),
         })
 

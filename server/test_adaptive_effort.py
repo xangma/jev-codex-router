@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 import unittest
 from unittest import mock
+import urllib.error
 
 import adaptive_effort as adaptive
 import jev_server as jev
@@ -104,6 +105,78 @@ class AdaptiveWorkflow(fixtures.ClefLoopback):
         self.assertEqual([x for x in native["input"] if x["type"] != "configuration_update"], history)
         self.assertEqual(set(fixtures.DecisionEndpoint.requests[0][2]["questions"]), {"effort"})
         self.assertEqual(self.records[-1]["decision_source"], "clef")
+
+    def test_revision_partitions_cache_without_sending_it_to_clef(self):
+        def ask(key):
+            return self.route(body([user("Check the sort order")], cache_key=key))
+        with mock.patch.object(jev, "model_version", return_value=(1,)):
+            first = ask("a")
+            self.assertFalse(first["decision_cache"]["hit"])
+            self.assertTrue(ask("b")["decision_cache"]["hit"])
+            catalog(self.state, version="2")
+            answer("medium")
+            fresh = ask("c")
+            self.assertNotEqual(first["profile_revision"], fresh["profile_revision"])
+            self.assertFalse(fresh["decision_cache"]["hit"])
+            self.assertEqual(fresh["effort"], "medium")
+        with mock.patch.object(jev, "model_version", return_value=None):
+            self.assertIsNone(ask("d")["decision_cache"])
+            self.assertIsNone(ask("e")["decision_cache"])
+        requests = fixtures.DecisionEndpoint.requests
+        self.assertEqual(len(requests), 4)
+        self.assertEqual(requests[0][2], requests[1][2])
+        self.assertNotIn("effort_profile", requests[0][2]["state"])
+
+    def test_adaptive_waits_respect_tighter_limits_and_fallback_safely(self):
+        for limit, opening, progress in (("30", 4000, 2000), ("0.5", 500, 500)):
+            with self.subTest(limit=limit), mock.patch.dict(os.environ, JEV_DECISION_TIMEOUT=limit):
+                items = [user(f"Read the inventory {limit}")]
+                with mock.patch.object(jev, "call_jev_routed", side_effect=TimeoutError("private")) as call:
+                    start = self.route(body(items))
+                self.assertEqual(call.call_args.kwargs["config"]["timeout"], opening / 1000)
+                self.assertEqual(start["decision_timeout_ms"], opening)
+                self.assertTrue(start["decision_timed_out"])
+                self.assertEqual((start["decision_source"], start["effort"]), ("fallback", "medium"))
+                self.assertNotIn("private", json.dumps(start))
+                # Force a higher current effort to distinguish it from the default.
+                items.append(user(f"Review the results {limit}"))
+                answer("high")
+                self.assertEqual(self.route(body(items))["effort"], "high")
+                items.extend([routing.tool_call("a"), routing.tool_step("a", "Initial results " * 8)])
+                error = urllib.error.URLError(TimeoutError("private"))
+                with mock.patch.object(jev, "call_jev_routed", side_effect=error) as call:
+                    review = self.route(body(items))
+                self.assertEqual(call.call_args.kwargs["config"]["timeout"], progress / 1000)
+                self.assertEqual(review["decision_timeout_ms"], progress)
+                self.assertTrue(review["decision_timed_out"])
+                self.assertEqual((review["decision_source"], review["effort"]), ("fallback", "high"))
+                self.assertNotIn("private", json.dumps(review))
+                items.extend([routing.tool_call("b"), routing.tool_step("b", "More results " * 8)])
+                next_step = self.route(body(items))
+                self.assertEqual(next_step["review_trigger"], "backoff")
+                self.assertIsNone(next_step["decision_timeout_ms"])
+                self.assertFalse(next_step["decision_timed_out"])
+
+    def test_compact_review_keeps_task_evidence_and_full_native_history(self):
+        older = "Start " + "long context " * 20 + "keep the constraints"
+        proposal = "Proposal " + "background " * 20 + "check the results"
+        task = "Please do that now."
+        fresh = "Writer B observed partial commits during rollback. Verify the protocol."
+        items = [user(older), routing.message("assistant", proposal), user(task)]
+        self.route(body(items))
+        items.extend([routing.tool_call("work"), routing.tool_step("work", fresh)])
+        answer("high", "harder")
+        self.assertEqual(self.route(body(items))["effort"], "xhigh")
+        start, review = [entry[2]["state"] for entry in fixtures.DecisionEndpoint.requests]
+        for key in ("active_task", "previous_proposal"):
+            self.assertGreater(len(start[key]), 140)
+            self.assertLessEqual(len(review[key]), 140)
+            self.assertTrue(review[key].startswith(start[key][:50]))
+            self.assertTrue(review[key].endswith(start[key][-50:]))
+        self.assertEqual((review["task"], review["tool_result_tail"]), (task, fresh))
+        self.assertNotIn("effort_profile", review)
+        self.assertEqual([i for i in routing.Edge.payloads[-1]["input"]
+                          if i.get("type") != "configuration_update"], items)
 
     def test_all_depths_and_tool_prefixes(self):
         items = []
@@ -330,6 +403,7 @@ class AdaptiveWorkflow(fixtures.ClefLoopback):
             self.assertEqual(record["effort"], "medium")
             if i in (0, 5):
                 self.assertEqual(record["decision_source"], "fallback")
+                self.assertFalse(record["decision_timed_out"])
             else:
                 self.assertEqual(record["review_trigger"], "backoff")
         fixtures.DecisionEndpoint.status = 200
