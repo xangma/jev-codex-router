@@ -59,14 +59,26 @@ Disabling it stops those chats from routing until you select another entry.
   Existing custom Clef bounds apply where relevant. A pin or explicit inline
   effort must fit both the bounds and picker ceiling. Conflicts and missing
   models return an error. Models without adjustable reasoning can use their
-  native entry directly.
+  native entry directly. A caller's inline effort stays in force while it is
+  present in the replay. Forks and background calls can share the parent
+  cache key. Each pinned branch keeps separate routing state, so it cannot
+  replace the parent's effort or earlier updates.
 - On a matching full-history continuation with a prompt cache key and inline
   updates, new tool results can change effort before the next model call.
   In one local inference Clef judges both the change in the remaining work
-  and the effort it needs. The two answers must agree. Unexpected complexity
-  can raise effort and a resolved problem can lower it. Repeated results,
-  short acknowledgements, polls, transport errors and uncertain decisions
-  keep the current effort. A verified check failure can only hold or raise it.
+  and the effort it needs. When Clef identifies new complexity but estimates
+  the same effort, the router goes up one permitted level if possible.
+  Lowering requires both a resolution signal and a lower estimate. Conflicting
+  signals keep the current effort.
+- The first substantive tool result can trigger a review. After successive
+  unchanged decisions, skip two, four, then six informative batches between
+  reviews. New progress commentary, a new tool in this turn or a verified
+  check can prompt earlier review. A classifier failure keeps the current
+  effort and skips four batches, then eight after another failure. Verified
+  failures bypass the delay and can only hold or raise effort. Repeated
+  results, short acknowledgements, polls and transport errors alone do not
+  justify a change. The schedule stores offsets into the matching request
+  so the next review can sample earlier evidence without retaining tool text.
 - The router keeps the original request effort and appends an inline update
   after the tool batch. It replays prior updates at their original positions.
   Cache hits depend on the serving model. A changed task, prefix, contract
@@ -76,7 +88,9 @@ Disabling it stops those chats from routing until you select another entry.
   appear on the next progress message. Final-only and structured responses
   remain exact. The router strips its labels before replay. Check the local
   decision log for `auto_mode=adaptive`, `effort`, `decision_source`,
-  `reassessment`, `effort_transport` and observed token counts in `attempts`.
+  `reassessment`, `review_trigger`, `effort_transport` and observed token
+  counts in `attempts`. A deferred check or timeout backoff uses the current
+  effort. An `override` means an inline effort was supplied by the caller.
 - The kill switch and shadow mode serve the highest permitted effort on
   the selected model. Shadow mode records the proposed effort in `would`.
   Native quota errors reach the caller without switching models.

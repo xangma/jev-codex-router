@@ -19,15 +19,15 @@ from effort_bounds import DEFAULT_BOUNDS, load_bounds
 from local_runtime import STATE
 from routing_policy import ASTRA, SOL, _validated_choice
 
-POLICY = "adaptive-effort-v2"
+POLICY = "adaptive-effort-v3"
 SETTINGS = "clef-adaptive.json"
 # Native picker modes that also change delegation or task lifetime.
 NON_DEPTH_MODES = {"ultra", "persistent"}
 LEGACY_RANGES = {ASTRA: "astra", SOL: "sol"}
 TOKEN = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}")
 
-# Ask both questions in one inference. An easier individual tool call is
-# insufficient evidence that the remaining task has become easier.
+# Ask both questions in one inference. A routine step alone cannot justify
+# reducing effort while significant work remains.
 TRANSITION = {
     "type": "choice",
     "instructions": (
@@ -227,12 +227,49 @@ def choose(profile, levels, classify, *, current=None, progress=False):
         effort, _, _ = _validated_choice(answers, "effort", levels)
         if progress:
             change, _, _ = _validated_choice(answers, "transition", TRANSITION["criteria"])
-            delta = levels.index(effort) - levels.index(current)
-            if not ((change == "harder" and delta > 0) or (change == "simpler" and delta < 0)):
+            rank = levels.index(current)
+            delta = levels.index(effort) - rank
+            if change == "harder" and delta == 0 and rank + 1 < len(levels):
+                # New complexity can be apparent before the absolute depth
+                # estimate moves. Spend one additional rung on a tie.
+                effort = levels[rank + 1]
+            elif not ((change == "harder" and delta > 0) or (change == "simpler" and delta < 0)):
                 effort = current
         return effort, "clef"
     except (ValueError, OSError, http.client.HTTPException):
         return current if current in levels else profile.fallback(levels), "fallback"
+
+
+@dataclass(frozen=True)
+class ReviewSchedule:
+    """Count informative batches, never polls, retries or empty results."""
+    interval: int = 0
+    pending: tuple = ()  # End offsets in the caller's confirmed prefix, never tool text.
+    cooling: bool = False
+
+    def trigger(self, *, new_intent, verified, new_tool=False):
+        if self.cooling and len(self.pending) < self.interval:
+            return None
+        if verified:
+            return "verification"
+        if new_intent:
+            return "commentary"
+        if new_tool and self.interval:
+            return "new_tool"
+        if len(self.pending) >= self.interval:
+            return "periodic" if self.interval else "first"
+        return None
+
+    def defer(self, end):
+        return ReviewSchedule(self.interval, (*self.pending, end), self.cooling)
+
+    def reviewed(self, *, changed, unavailable):
+        if unavailable:
+            # A busy classifier should not add a timeout to every tool step.
+            return ReviewSchedule(8 if self.cooling else 4, cooling=True)
+        if changed:
+            return ReviewSchedule()
+        return ReviewSchedule(min(self.interval + 2, 6))
 
 
 class TurnStore:

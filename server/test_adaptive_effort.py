@@ -199,13 +199,15 @@ class AdaptiveWorkflow(fixtures.ClefLoopback):
         self.assertEqual(fixtures.effective_effort(last), "normal")
 
     def test_doubt_conflicts_or_classifier_failure_hold_the_current_effort(self):
-        items = [user("Review")]
-        self.route(body(items))
         for i, (level, change, source) in enumerate((
             ("low", "steady", "clef"), ("low", "harder", "clef"), ("max", "simpler", "clef"),
             ("low", None, "fallback"), ("unknown", "harder", "fallback"),
             ("low", "bad", "fallback"), ("low", "simpler", "fallback"),
         )):
+            # Separate turns make every case eligible despite the quiet period.
+            items = [user(f"Review {i}")]
+            answer("high")
+            self.route(body(items))
             answer(level, change)
             if i == 6:
                 fixtures.DecisionEndpoint.status = 503
@@ -240,6 +242,102 @@ class AdaptiveWorkflow(fixtures.ClefLoopback):
         items += [routing.tool_call("c"), routing.tool_step("c", "done")]
         self.assertTrue(self.route(body(items))["lease_hit"])
         self.assertEqual(routing.Edge.payloads[-1]["input"][:len(after)], after)
+
+    def test_fork_and_background_pins_leave_parent_effort_and_updates_untouched(self):
+        parent = [user("Inspect concurrency")]
+        answer("medium")
+        self.route(body(parent))
+        original = routing.Edge.payloads[-1]
+        for i, level in enumerate(("max", "high")):
+            marker = {"type": "configuration_update", "reasoning": {"effort": level}}
+            branch = [*parent, routing.tool_call(str(i)), routing.tool_step(str(i), "fork"), marker]
+            for _ in range(2):
+                record = self.route(body(branch))
+                self.assertEqual((record["decision_source"], record["effort"]), ("override", level))
+                self.assertEqual(routing.Edge.payloads[-1]["input"], branch)
+                self.assertEqual(routing.Edge.payloads[-1]["prompt_cache_key"], original["prompt_cache_key"])
+                branch = [*branch, routing.tool_call("child"), routing.tool_step("child", "done")]
+        parent += [routing.tool_call("work"), routing.tool_step("work", "OK")]
+        record = self.route(body(parent))
+        self.assertTrue(record["prefix_matched"])
+        self.assertTrue(record["lease_hit"])
+        self.assertEqual(record["effort"], "medium")
+        self.assertEqual(routing.Edge.payloads[-1]["input"][:len(original["input"])], original["input"])
+        self.assertEqual(len(fixtures.DecisionEndpoint.requests), 1)
+
+    def test_routine_batches_space_out_and_recheck_bounded_context(self):
+        items = [user("Inspect the dataset")]
+        self.route(body(items))
+        answer("high", "steady")
+        reviews = []
+        for i in range(1, 18):
+            result = f"Page {i} returned " + "x" * 800 + f" end {i}"
+            items += [routing.tool_call(str(i)), routing.tool_step(str(i), result)]
+            record = self.route(body(items))
+            if record["reassessment"]:
+                reviews.append(i)
+                state = fixtures.DecisionEndpoint.requests[-1][2]["state"]
+                self.assertTrue(state["tool_result_tail"].startswith(f"Page {i} returned"))
+                self.assertTrue(state["tool_result_tail"].endswith(f"end {i}"))
+                if i == 4:
+                    earlier = state["earlier_results"]
+                    self.assertEqual([v[:6] for v in earlier], ["Page 2", "Page 3"])
+                    self.assertTrue(all(len(v) <= 120 for v in earlier))
+            else:
+                self.assertEqual(record["review_trigger"], "deferred")
+                self.assertTrue(record["lease_hit"])
+            self.assertNotIn("Page ", json.dumps(record))
+            saved = jev.ADAPTIVE_TURNS.get(record["cache_scope"], 60)
+            self.assertNotIn("Page ", repr(saved))
+        self.assertEqual(reviews, [1, 4, 9, 16])
+        self.assertEqual(len(fixtures.DecisionEndpoint.requests), 5)
+
+    def test_new_tool_and_commentary_can_escalate_before_the_next_periodic_check(self):
+        configure(self.state, "future")
+        catalog(self.state, "future", ("brief", "regular", "extended", "expert"), "regular")
+        items = [user("Check the migration")]
+        answer("brief")
+        self.route(body(items, "extended"))
+
+        def batch(key, name, effort, change):
+            answer(effort, change)
+            items.extend([routing.tool_call(key, name), routing.tool_step(key, f"{key}: " +
+                          "Read complete. Two independent writers share the journal.")])
+            return self.route(body(items, "extended"))
+
+        self.assertEqual(batch("a", "read", "brief", "steady")["review_trigger"], "first")
+        raised = batch("b", "inspect", "brief", "harder")
+        self.assertEqual((raised["review_trigger"], raised["effort"]), ("new_tool", "regular"))
+        batch("c", "read", "regular", "steady")
+        self.assertEqual(batch("d", "inspect", "extended", "harder")["review_trigger"], "deferred")
+        items.append(dict(routing.message("assistant", "The write ordering can cause lost updates."),
+                          phase="commentary"))
+        raised = batch("e", "read", "regular", "harder")
+        self.assertEqual((raised["review_trigger"], raised["effort"]), ("commentary", "extended"))
+        self.assertEqual(fixtures.effective_effort(routing.Edge.payloads[-1]), "extended")
+        self.assertEqual(batch("f", "read", "extended", "harder")["effort"], "extended")
+        self.assertEqual(len(fixtures.DecisionEndpoint.requests), 6)
+
+    def test_outage_backs_off_but_verified_failure_is_immediate(self):
+        items = [user("Repair the index")]
+        answer("medium")
+        self.route(body(items))
+        fixtures.DecisionEndpoint.status = 503
+        for i in range(7):
+            items += [dict(routing.message("assistant", f"Reading another section {i}."), phase="commentary"),
+                      routing.tool_call(str(i)), routing.tool_step(str(i), "Read the next section successfully.")]
+            record = self.route(body(items))
+            self.assertEqual(record["effort"], "medium")
+            if i in (0, 5):
+                self.assertEqual(record["decision_source"], "fallback")
+            else:
+                self.assertEqual(record["review_trigger"], "backoff")
+        fixtures.DecisionEndpoint.status = 200
+        answer("high")
+        items.extend(check("red", output={"exit_code": 1, "output": "1 failed"}))
+        record = self.route(body(items))
+        self.assertEqual((record["review_trigger"], record["effort"]), ("verified_failure", "high"))
+        self.assertEqual(len(fixtures.DecisionEndpoint.requests), 4)
 
     def test_failed_progress_attempt_cannot_seed_an_update(self):
         items = [user("Prepare the audit")]

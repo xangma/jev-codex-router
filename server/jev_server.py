@@ -109,7 +109,7 @@ from local_runtime import (
 )
 import adaptive_effort
 import clef_compact
-from adaptive_feedback import TOOL_OUTPUTS, feedback_for, progress_previews
+from adaptive_feedback import TOOL_OUTPUTS, feedback_for, new_tool_in_batch, progress_previews
 from diagnostic_output import preview_tool_outputs
 from tool_results import output_text, tool_result_failed
 from decision_cache import DecisionCache, model_version
@@ -1435,7 +1435,47 @@ def _adaptive_progress(items, start):
     if sum(map(len, evidence)) < 48:
         return None
     digest = hmac.new(_cache_fingerprint_key, json.dumps(evidence).encode(), hashlib.sha256).digest()
-    return digest, intent
+    return digest, intent, previews, new_tool_in_batch(items, start, end)
+
+
+def _adaptive_state_key(scope, items, override):
+    """Keep a caller-pinned branch from replacing the parent's replay state.
+
+    Forked agents and post-turn work can share the parent's prompt cache key.
+    Identify an override by its first inline boundary, including the history
+    leading to it. The native cache key itself is never changed.
+    """
+    if not scope or not override:
+        return scope
+    for index, item in enumerate(items):
+        if (isinstance(item, dict) and item.get("type") == "configuration_update"
+                and "effort" in item.get("reasoning", {})):
+            prefix = json.dumps(items[:index + 1], sort_keys=True, separators=(",", ":"))
+            branch = hmac.new(_cache_fingerprint_key, prefix.encode(), hashlib.sha256).digest()
+            return scope, branch
+    return None
+
+
+def _progress_context(state, items, pending, intent, previews):
+    """Use current evidence and a bounded sample of the deferred batches."""
+    state.pop("intent_tail", None)
+    if intent:
+        state["intent_tail"] = intent
+    if "tool_batch" in state:
+        for entry, text in zip(reversed(state["tool_batch"]["results"]), previews):
+            entry["result"] = text
+    else:
+        state["tool_result_tail"] = previews[0]
+    if pending:
+        earlier = []
+        # Sample the beginning and end of the gap. Re-read only from the
+        # matching full-history request, never from a saved transcript.
+        for end in dict.fromkeys((pending[0], pending[-1])):
+            batch = progress_previews(items[:end], end - 1, 120)
+            if batch:
+                earlier.append(batch[1][0])
+        if earlier:
+            state["earlier_results"] = earlier
 
 
 def _debug_shape(payload):
@@ -2858,7 +2898,8 @@ class Handler(BaseHTTPRequestHandler):
         signature = _cache_signature(payload)
         turn = _turn_fingerprint(payload)
         contract = _lease_contract_fingerprint(payload)
-        previous = ADAPTIVE_TURNS.get(scope, _cache_ttl_seconds(payload))
+        state_key = _adaptive_state_key(scope, payload.get("input"), override)
+        previous = ADAPTIVE_TURNS.get(state_key, _cache_ttl_seconds(payload))
         off = os.path.exists(OFF_PATH)
         shadow = not off and os.path.exists(SHADOW_PATH)
         compatible = (previous.get("revision") == profile.revision
@@ -2867,20 +2908,31 @@ class Handler(BaseHTTPRequestHandler):
                       and _cache_prefix_matches(previous.get("signature"), signature))
         continuation = (compatible and turn and previous["turn"] == turn
                         and previous["effort"] in levels)
-        verification = self._feedback.observe("adaptive:" + scope if scope else None, payload)
+        verification = (self._feedback.observe("adaptive:" + scope, payload)
+                        if scope and not override else None)
         failed = verification and verification["outcome"] == "fail"
         current = previous["choice"] if continuation else None
         evidence = previous.get("evidence") if continuation else None
+        schedule = previous["schedule"] if continuation else adaptive_effort.ReviewSchedule()
         reassess = None
+        trigger = None
         intent = ""
+        previews = ()
         if continuation and not off and not override and len(levels) > 1:
             if failed and current != levels[-1]:
                 reassess = "verified_failure"
+                trigger = "verified_failure"
             elif not failed and profile.inline:
                 fresh = _adaptive_progress(payload["input"], len(previous["signature"]["items"]))
                 if fresh and fresh[0] != evidence:
-                    evidence, intent = fresh
-                    reassess = "progress"
+                    evidence, intent, previews, new_tool = fresh
+                    trigger = schedule.trigger(new_intent=bool(intent), verified=bool(verification),
+                                               new_tool=new_tool)
+                    if trigger:
+                        reassess = "progress"
+                    else:
+                        trigger = "backoff" if schedule.cooling else "deferred"
+                        schedule = schedule.defer(len(payload["input"]))
         reasoning = payload.get("reasoning") or {}
         cap = reasoning.get("effort") if profile.levels else None
         decision_ms = None
@@ -2895,10 +2947,7 @@ class Handler(BaseHTTPRequestHandler):
             classifier_config = config
             if reassess == "progress":
                 state["current_effort"] = current
-                # Don't let a previous turn's commentary masquerade as new evidence.
-                state.pop("intent_tail", None)
-                if intent:
-                    state["intent_tail"] = intent
+                _progress_context(state, payload["input"], schedule.pending, intent, previews)
                 if verification:
                     state["verified_pass"] = verification["check_kinds"]
                 # An optional mid-turn assessment must not hold up the tool loop
@@ -2929,6 +2978,8 @@ class Handler(BaseHTTPRequestHandler):
             effort, source = adaptive_effort.choose(profile, choices, decide, current=current,
                                                     progress=reassess == "progress")
         choice = effort
+        if reassess:
+            schedule = schedule.reviewed(changed=choice != current, unavailable=source == "fallback")
         if shadow and levels:
             effort = levels[-1]
 
@@ -2957,7 +3008,7 @@ class Handler(BaseHTTPRequestHandler):
         if complete:
             if attempt.get("route_announced"):
                 shown = (profile.model, effort)
-            ADAPTIVE_TURNS.put(scope, revision=profile.revision, controls=(off, shadow),
+            ADAPTIVE_TURNS.put(state_key, revision=profile.revision, controls=(off, shadow), schedule=schedule,
                                contract=contract, turn=turn, signature=signature,
                                base=(payload.get("reasoning") or {}).get("effort"),
                                updates=updates, effort=effort, choice=choice, shown=shown, evidence=evidence)
@@ -2968,7 +3019,7 @@ class Handler(BaseHTTPRequestHandler):
             "decision_usage": decision_usage,
             "gate": "shadow" if shadow else source, "would": choice if shadow else None,
             "lease_hit": source == "lease", "verification": verification,
-            "reassessment": reassess,
+            "reassessment": reassess, "review_trigger": trigger,
             "model": profile.model, "effort": effort, "effort_cap": cap,
             "effort_transport": transport, "cache_scope": scope, "prefix_matched": compatible,
             "attempts": self._attempts, "status": status, "completion_status": attempt["completion"],

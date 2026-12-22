@@ -42,6 +42,26 @@ PASS = re.compile(r"^\s*=*\s*(?:\d+\s+\w+,\s*)*[1-9]\d*\s+passed\b|^#\s*pass\s+[
 _stores, _stores_lock = OrderedDict(), threading.Lock()
 
 
+def new_tool_in_batch(items, start, end):
+    """Look for a new tool in this turn, without using tool arguments."""
+    def identity(item):
+        if isinstance(item, dict) and item.get("type") in TOOL_CALLS and item.get("name"):
+            return str(item.get("namespace", "")), str(item["name"])
+        return None
+
+    current = {identity(item) for item in items[start:end]} - {None}
+    if not current:
+        return False
+    for i in range(start - 1, -1, -1):
+        item = items[i]
+        if isinstance(item, dict) and item.get("role") == "user":
+            break
+        current.discard(identity(item))
+        if not current:
+            return False
+    return True
+
+
 def progress_previews(items, start, limit):
     """Inspect the newest batch only. A poll or failed tool makes it inconclusive."""
     end = len(items)
@@ -62,8 +82,17 @@ def progress_previews(items, start, limit):
             text = text[marker.end():]
         if INFRA.search(text):
             return None
-        previews.append(text.strip()[-limit:])
-    return (end, previews[:3]) if any(previews[:3]) else None
+        previews.append(text.strip())
+    previews = previews[:3]
+    if not any(previews):
+        return None
+    # Keep clue-bearing headers as well as conclusions. Follow the same
+    # excerpt budget as the existing single-result and parallel dossiers.
+    width = limit if len(previews) == 1 else min(120, limit)
+    head = width // 2
+    tail = width - head - 3
+    return end, [text if len(text) <= width else text[:head] + "..." + text[-tail:]
+                 for text in previews]
 
 
 def _text(value):
