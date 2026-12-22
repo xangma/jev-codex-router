@@ -72,6 +72,10 @@ Disabling it stops those chats from routing until you select another entry.
   Changes to tool or developer context still require a fresh decision and
   cannot by themselves lower effort. The log records `steering` on the
   added request and `effort_floor` while the minimum applies.
+  The generic gateway strips message phases. For classification, the server
+  treats an unlabelled assistant message followed by tool activity before the
+  next user message as progress. Explicit phases take precedence. This leaves
+  the history sent to the model unchanged.
 - On a matching full-history continuation with a prompt cache key and inline
   updates, new tool results can change effort before the next model call.
   In one local inference Clef judges both the change in the remaining work

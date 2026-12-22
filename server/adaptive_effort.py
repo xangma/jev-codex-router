@@ -19,7 +19,7 @@ from effort_bounds import DEFAULT_BOUNDS, load_bounds
 from local_runtime import STATE
 from routing_policy import ASTRA, SOL, _validated_choice
 
-POLICY = "adaptive-effort-v6"
+POLICY = "adaptive-effort-v7"
 SETTINGS = "clef-adaptive.json"
 # Native picker modes that also change delegation or task lifetime.
 NON_DEPTH_MODES = {"ultra", "persistent"}

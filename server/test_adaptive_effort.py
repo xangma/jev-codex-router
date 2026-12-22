@@ -112,6 +112,42 @@ class AdaptiveWorkflow(fixtures.ClefLoopback):
         self.assertEqual(set(fixtures.DecisionEndpoint.requests[0][2]["questions"]), {"effort"})
         self.assertEqual(self.records[-1]["decision_source"], "clef")
 
+    def test_gateway_progress_without_phase_keeps_floor_until_final_answer(self):
+        def replay(items, send):
+            items += [dict(routing.message("assistant", "I am checking the first host."), phase="commentary"),
+                      routing.tool_call("check"), routing.tool_step("check", "OK")]
+            self.assertTrue(send(items)["lease_hit"])
+            items.append(user("And the other host?"))
+            answer("low", scope="keep", assessment="other")
+            added = send(items)
+            self.assertTrue(added["steering"])
+            self.assertEqual((added["decision_source"], added["effort_floor"]), ("clef", "high"))
+            native = routing.Edge.payloads[-1]
+            self.assertEqual(fixtures.effective_effort(native), "high")
+            # The generic gateway omits phases. Keep the upstream replay unchanged.
+            self.assertNotIn("phase", next(i for i in native["input"] if i.get("role") == "assistant"))
+            items += [dict(routing.message("assistant", "Both checked."), phase="final_answer"),
+                      user("Thanks.")]
+            answer("low", assessment="other")
+            done = send(items)
+            self.assertEqual((done["effort"], done["steering"], done["effort_floor"]), ("low", False, None))
+
+        self.through_gateway("jev/adaptive", "high", replay=replay)
+
+    def test_compacted_request_can_receive_steering_and_resume_tool_reviews(self):
+        items = [user("Review the records."), {"type": "compaction", "encrypted_content": "summary"}]
+        answer("medium")
+        self.route(body(items))
+        items += [routing.message("assistant", "I am comparing the oldest records first."),
+                  routing.tool_call("list"), routing.tool_step("list", "Loading " * 10)]
+        answer("medium", "steady")
+        self.assertEqual(self.route(body(items))["reassessment"], "progress")
+        self.assertIn("oldest records", fixtures.DecisionEndpoint.requests[-1][2]["state"]["intent_tail"])
+        items.append(user("Also include yesterday."))
+        answer("low", scope="keep", assessment="other")
+        added = self.route(body(items))
+        self.assertEqual((added["steering"], added["effort"]), (True, "medium"))
+
     def test_revision_partitions_cache_without_sending_it_to_clef(self):
         def ask(key):
             return self.route(body([user("Check the sort order")], cache_key=key))

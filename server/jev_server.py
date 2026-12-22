@@ -109,7 +109,7 @@ from local_runtime import (
 )
 import adaptive_effort
 import clef_compact
-from adaptive_feedback import TOOL_OUTPUTS, feedback_for, new_tool_in_batch, progress_previews
+from adaptive_feedback import TOOL_CALLS, TOOL_OUTPUTS, feedback_for, new_tool_in_batch, progress_previews
 from diagnostic_output import preview_tool_outputs
 from tool_results import output_text, tool_result_failed
 from decision_cache import DecisionCache, model_version
@@ -1474,6 +1474,35 @@ def _adaptive_state_key(scope, items, override):
     return None
 
 
+def _adaptive_history(items):
+    """Restore evidence of progress for the judge when the gateway omits phases.
+
+    Tool activity before the next user message distinguishes an interim
+    update from an answer. Keep explicit phases and the wire input intact.
+    """
+    if not isinstance(items, list):
+        return items
+    history = list(items)
+    tool = False
+    for index in range(len(items) - 1, -1, -1):
+        item = items[index]
+        if not isinstance(item, dict):
+            continue
+        kind = item.get("type")
+        if item.get("role") == "user" or kind in ("compaction", "compaction_summary"):
+            tool = False
+        elif item.get("role") == "assistant":
+            if item.get("phase") == "final_answer":
+                tool = False
+            elif tool and item.get("phase") is None:
+                history[index] = dict(item, phase="commentary")
+        elif kind in TOOL_CALLS or kind in TOOL_OUTPUTS or kind in (
+                "tool_search_call", "tool_search_output", "web_search_call", "computer_call",
+                "computer_call_output", "image_generation_call"):
+            tool = True
+    return history
+
+
 def _adaptive_work(items, signature):
     """Identify the user's requests independently of changing tool and developer context.
 
@@ -1488,8 +1517,9 @@ def _adaptive_work(items, signature):
             continue
         if item.get("role") == "user":
             work.append(digest)
-        elif ((item.get("role") == "assistant" and item.get("phase") != "commentary")
-              or item.get("type") in ("compaction", "compaction_summary")):
+        # Compaction invalidates the replay contract, but the retained
+        # user request is still open until an answer is delivered.
+        elif item.get("role") == "assistant" and item.get("phase") != "commentary":
             work.append(None)
         else:
             continue
@@ -2957,7 +2987,8 @@ class Handler(BaseHTTPRequestHandler):
         # Hash the caller's canonical request before applying any effort. A
         # request-level fallback must never become the next caller's header.
         signature = _cache_signature(payload)
-        work, positions = _adaptive_work(payload.get("input"), signature)
+        history = _adaptive_history(payload.get("input"))
+        work, positions = _adaptive_work(history, signature)
         contract = _lease_contract_fingerprint(payload)
         state_key = _adaptive_state_key(scope, payload.get("input"), override)
         previous = ADAPTIVE_TURNS.get(state_key, _cache_ttl_seconds(payload))
@@ -2997,7 +3028,7 @@ class Handler(BaseHTTPRequestHandler):
                 reassess = "verified_failure"
                 trigger = "verified_failure"
             elif not failed and profile.inline:
-                fresh = _adaptive_progress(payload["input"], len(previous["signature"]["items"]))
+                fresh = _adaptive_progress(history, len(previous["signature"]["items"]))
                 if fresh and fresh[0] != evidence:
                     evidence, intent, previews, new_tool = fresh
                     trigger = schedule.trigger(new_intent=bool(intent), verified=bool(verification),
@@ -3044,12 +3075,9 @@ class Handler(BaseHTTPRequestHandler):
             effort, source = current, "lease"
         else:
             choices = levels
-            # Only the classifier sees a shortened view. Locate the original
-            # request in today's input even if earlier tool items moved.
-            view = payload
-            if steering or floor is not None:
-                view = {**payload, "input": payload["input"][positions[first]:]}
-            state = decision_dossier(view, adaptive=True)
+            # Resolve the active request against this input even if earlier tool items moved.
+            view = history[positions[first]:] if steering or floor is not None else history
+            state = decision_dossier({**payload, "input": view}, adaptive=True)
             if steering:
                 state["current_effort"] = current
             followup = (not continuation and bool(state.get("previous_proposal"))
@@ -3058,7 +3086,7 @@ class Handler(BaseHTTPRequestHandler):
                 state["verified_failure"] = verification["check_kinds"]
             if reassess == "progress":
                 state["current_effort"] = current
-                _progress_context(state, payload["input"], schedule.pending, intent, previews,
+                _progress_context(state, history, schedule.pending, intent, previews,
                                   assessment_since=assessment_since)
                 if verification:
                     state["verified_pass"] = verification["check_kinds"]
