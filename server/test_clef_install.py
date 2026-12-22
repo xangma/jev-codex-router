@@ -20,7 +20,7 @@ spec.loader.exec_module(installer)
 
 
 class ClefGatewayInstall(unittest.TestCase):
-    @patch.object(installer, "picker_models", return_value=["jev/auto"])
+    @patch.object(installer, "picker_models", return_value=["jev/auto", "jev/adaptive"])
     @patch.object(installer.subprocess, "run")
     def test_existing_selection_is_retained_on_explicit_takeover(self, query, picker):
         query.return_value.returncode = 0
@@ -32,8 +32,14 @@ class ClefGatewayInstall(unittest.TestCase):
                                       "query"])
         self.assertIn("edit", actions[2])
         self.assertFalse(any("--providers" in action for action in actions))
-        self.assertEqual(actions[-1][1:], ("picker", "set", "jev/auto", "show"))
-        self.assertEqual(models, ["jev/auto"])
+        restart = ("node", installer.REPO / "router/src/service.mjs", "restart")
+        self.assertEqual(actions.count(restart), 1)
+        self.assertLess(actions.index(("node", installer.REPO / "server/configure-model.mjs")),
+                        actions.index(restart))
+        self.assertLess(actions.index(restart),
+                        actions.index((installer.REPO / "router/bin/codex-router", "refresh-catalog")))
+        self.assertEqual(actions[-1][1:], ("picker", "set", "jev/adaptive", "show"))
+        self.assertEqual(models, ["jev/auto", "jev/adaptive"])
 
     @patch.object(installer.subprocess, "run")
     def test_failed_takeover_stops_before_provider_changes(self, query):
@@ -51,6 +57,7 @@ class ClefGatewayInstall(unittest.TestCase):
         calls = [c.args for c in run.call_args_list]
         self.assertIn("add", calls[0])
         self.assertFalse(any("--take-over-managed-router" in action for action in calls))
+        self.assertNotIn(("node", installer.REPO / "router/src/service.mjs", "restart"), calls)
         self.assertIn((installer.REPO / "router/install.sh", "--auto", "--providers", "configured", "--no-tray"),
                       calls)
 

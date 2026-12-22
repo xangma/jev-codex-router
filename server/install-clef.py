@@ -176,7 +176,11 @@ def configure_gateway(run, env, *, take_over=False):
     run(env["CODEX_ROUTER_NODE_BIN"], REPO / "server/configure-model.mjs")
     run(env["CODEX_ROUTER_NODE_BIN"], REPO / "server/configure-auth.mjs")
     run(cli, "chatgpt-session", "enable")
-    if not take_over:
+    if take_over:
+        # Takeover started the gateway before configure-model wrote the new
+        # routes. Catalog publication alone cannot reload its in-memory map.
+        run(env["CODEX_ROUTER_NODE_BIN"], REPO / "router/src/service.mjs", "restart")
+    else:
         run(REPO / "router/install.sh", "--auto", "--providers", "configured", "--no-tray")
     run(cli, "refresh-catalog")
     models = picker_models()
