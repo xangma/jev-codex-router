@@ -29,9 +29,10 @@ def configure(state, model=jev.ASTRA, **settings):
     (state / adaptive.SETTINGS).write_text(json.dumps(dict(model=model, **settings)))
 
 
-def answer(effort, transition=None, *, assessment=None, delivery=None):
+def answer(effort, transition=None, *, assessment=None, delivery=None, scope=None):
     fixtures.DecisionEndpoint.answer = {"answers": {"effort": {"choice": effort}}}
-    for key, choice in (("transition", transition), ("assessment", assessment), ("delivery", delivery)):
+    for key, choice in (("transition", transition), ("assessment", assessment),
+                        ("delivery", delivery), ("scope", scope)):
         if choice:
             fixtures.DecisionEndpoint.answer["answers"][key] = {"choice": choice}
 
@@ -145,7 +146,7 @@ class AdaptiveWorkflow(fixtures.ClefLoopback):
                 self.assertNotIn("private", json.dumps(start))
                 # Force a higher current effort to distinguish it from the default.
                 items.append(user(f"Review the results {limit}"))
-                answer("high")
+                answer("high", scope="keep")
                 self.assertEqual(self.route(body(items))["effort"], "high")
                 items.extend([routing.tool_call("a"), routing.tool_step("a", "Initial results " * 8)])
                 error = urllib.error.URLError(TimeoutError("private"))
@@ -274,7 +275,7 @@ class AdaptiveWorkflow(fixtures.ClefLoopback):
         self.assertEqual((failed["decision_source"], failed["effort"]), ("fallback", "high"))
         self.assertIsNotNone(jev.ADAPTIVE_TURNS.get(opening["cache_scope"], 60)["assessment_since"])
         items += [user("Just print the title.")]
-        answer("low", assessment="other")
+        answer("low", assessment="other", scope="replace")
         self.assertEqual(self.route(body(items, "high"))["effort"], "low")
         self.assertIsNone(jev.ADAPTIVE_TURNS.get(opening["cache_scope"], 60)["assessment_since"])
 
@@ -282,7 +283,9 @@ class AdaptiveWorkflow(fixtures.ClefLoopback):
         items = []
         last = None
         for i, effort in enumerate(jev.EFFORTS):
-            answer(effort)
+            if i:
+                items.append(dict(routing.message("assistant", "Done."), phase="final_answer"))
+            answer(effort, assessment="other" if i else None)
             items.append(user(f"Work on task {i}"))
             for j in range(4):
                 if j:
@@ -406,7 +409,7 @@ class AdaptiveWorkflow(fixtures.ClefLoopback):
         self.assertEqual(prior[-3:-1], items[-2:])
         self.assertEqual(prior[-1]["type"], "configuration_update")
         items.append(user("Only report the status"))
-        answer("low", assessment="other")
+        answer("low", assessment="other", scope="replace")
         self.route(body(items))
         after = routing.Edge.payloads[-1]["input"]
         self.assertEqual(after[:len(prior)], prior)
@@ -415,6 +418,107 @@ class AdaptiveWorkflow(fixtures.ClefLoopback):
         items += [routing.tool_call("c"), routing.tool_step("c", "done")]
         self.assertTrue(self.route(body(items))["lease_hit"])
         self.assertEqual(routing.Edge.payloads[-1]["input"][:len(after)], after)
+
+    def test_added_scope_survives_developer_updates_and_routine_tool_success(self):
+        goal = "Is the optional backend needed on the first host?"
+        items = [user("Unrelated finished task."),
+                 dict(routing.message("assistant", "Done."), phase="final_answer"), user(goal)]
+        answer("medium", assessment="other")
+        self.route(body(items))
+        items.extend([dict(routing.message("assistant", "I will check the installed versions."),
+                           phase="commentary"), routing.tool_call("a"),
+                      routing.message("developer", "Refresh the available context."),
+                      routing.tool_step("a", "First inventory retrieved.")])
+        answer("low", assessment="other")
+        checked = self.route(body(items))
+        self.assertFalse(checked["prefix_matched"])
+        self.assertEqual((checked["decision_source"], checked["effort"]), ("clef", "medium"))
+
+        items += [routing.tool_call("b"), routing.message("developer", "Updated environment."),
+                  routing.tool_step("b", "Ready."), user("And the second host?")]
+        answer("low", assessment="other", scope="keep")
+        added = self.route(body(items))
+        self.assertEqual((added["decision_source"], added["effort"]), ("clef", "medium"))
+        self.assertEqual((added["steering"], added["effort_floor"]), (True, "medium"))
+        decision = fixtures.DecisionEndpoint.requests[-1][2]
+        self.assertEqual(decision["state"]["active_task"], goal)
+        self.assertEqual(decision["state"]["current_effort"], "medium")
+        self.assertEqual(decision["state"]["task"], "And the second host?")
+        self.assertEqual(set(decision["questions"]), {"effort", "scope", "assessment"})
+
+        items += [routing.tool_call("c"), routing.message("developer", "New tool definitions."),
+                  routing.tool_step("c", "Another inventory retrieved.")]
+        answer("low", assessment="other")
+        refreshed = self.route(body(items))
+        self.assertFalse(refreshed["prefix_matched"])
+        self.assertEqual(refreshed["effort"], "medium")
+        self.assertNotIn("scope", fixtures.DecisionEndpoint.requests[-1][2]["questions"])
+        items += [routing.tool_call("d"), routing.tool_step("d", "Inventory passed. " * 6)]
+        answer("low", "simpler")
+        review = self.route(body(items))
+        self.assertEqual((review["reassessment"], review["effort"]), ("progress", "medium"))
+        self.assertEqual(fixtures.effective_effort(routing.Edge.payloads[-1]), "medium")
+        self.assertNotIn(goal, repr(jev.ADAPTIVE_TURNS.get(added["cache_scope"], 60)))
+        self.assertNotIn(goal, json.dumps(self.records))
+
+        items += [dict(routing.message("assistant", "Both hosts checked."), phase="final_answer"),
+                  user("Thanks!")]
+        answer("low", assessment="other")
+        done = self.route(body(items))
+        self.assertEqual((done["decision_source"], done["effort"]), ("clef", "low"))
+        self.assertIsNone(done["effort_floor"])
+        self.assertNotIn("scope", fixtures.DecisionEndpoint.requests[-1][2]["questions"])
+
+    def test_steering_can_escalate_and_preserves_the_original_assessment(self):
+        items = [user("Review the recovery plan."), routing.message("assistant", "Ready."),
+                 user("Is it safe?")]
+        answer("high", assessment="pending")
+        self.route(body(items))
+        before = routing.Edge.payloads[-1]["input"]
+        items += [routing.tool_call("x"), routing.tool_step("x", "OK"),
+                  user("Also investigate the outage. " * 8)]
+        answer("xhigh", scope="keep")
+        expanded = self.route(body(items))
+        self.assertEqual((expanded["effort"], expanded["decision_source"]), ("xhigh", "clef"))
+        self.assertEqual(routing.Edge.payloads[-1]["input"][:len(before)], before)
+        self.assertIsNotNone(jev.ADAPTIVE_TURNS.get(expanded["cache_scope"], 60)["assessment_since"])
+        items += [routing.tool_call("y"), routing.tool_step("y", "Second check " * 8)]
+        answer("low", "simpler")
+        self.assertEqual(self.route(body(items))["effort"], "xhigh")
+        items += [user("Cancel all that. Just give me the ticket number.")]
+        answer("low", scope="replace")
+        stopped = self.route(body(items))
+        self.assertEqual((stopped["effort"], stopped["decision_source"]), ("low", "clef"))
+        self.assertIsNone(jev.ADAPTIVE_TURNS.get(stopped["cache_scope"], 60)["assessment_since"])
+        self.assertIsNone(stopped["effort_floor"])
+        items += [user("And the title.")]
+        answer("low", scope="keep")
+        self.route(body(items))
+        self.assertEqual(fixtures.DecisionEndpoint.requests[-1][2]["state"]["active_task"],
+                         "Cancel all that. Just give me the ticket number.")
+
+    def test_steering_failure_holds_catalog_effort_and_respects_a_new_ceiling(self):
+        configure(self.state, "future")
+        catalog(self.state, "future", ("brief", "standard", "deep"), "brief")
+        items = [user("Investigate both logs")]
+        answer("deep")
+        self.route(body(items, None))
+        items += [routing.tool_call("a"), routing.tool_step("a", "OK"), user("Also check the trace")]
+        answer("brief", scope="unknown")
+        failed = self.route(body(items, None))
+        self.assertEqual((failed["decision_source"], failed["effort"]), ("fallback", "deep"))
+        items += [user("Check the timeline too")]
+        with mock.patch.object(jev, "call_jev_routed", side_effect=TimeoutError()):
+            capped = self.route(body(items, "standard"))
+        self.assertEqual((capped["decision_source"], capped["effort"]), ("fallback", "standard"))
+        self.assertEqual(fixtures.effective_effort(routing.Edge.payloads[-1]), "standard")
+        items += [user("And the reports")]
+        answer("brief", scope="keep")
+        self.assertEqual(self.route(body(items, "standard"))["effort"], "standard")
+        # Reusing a cache key with a different history must not inherit the floor.
+        answer("brief")
+        fresh = self.route(body([user("Other"), user("And the reports")], None))
+        self.assertEqual((fresh["decision_source"], fresh["effort"]), ("clef", "brief"))
 
     def test_fork_and_background_pins_leave_parent_effort_and_updates_untouched(self):
         parent = [user("Inspect concurrency")]
@@ -693,13 +797,15 @@ class AdaptiveWorkflow(fixtures.ClefLoopback):
         self.assertIn(jev.ASTRA + " · reasoning: high", first)
         items += output + [user("Finish it")]
         answer("high", assessment="other")
-        self.assertEqual(send(body(items))[1], "Reading.")
+        output, second = send(body(items))
+        self.assertEqual(second, "Reading.")
         self.assertNotIn("reasoning:", json.dumps(routing.Edge.payloads[-1]))
-        answer("medium")
-        items.append(user("Summarize"))
-        self.assertIn("reasoning: medium", send(body(items))[1])
-        answer("low")
-        items.append(user("Give a structured response"))
+        items += output + [user("Summarize")]
+        answer("medium", assessment="other")
+        output, third = send(body(items))
+        self.assertIn("reasoning: medium", third)
+        answer("low", assessment="other")
+        items += output + [user("Give a structured response")]
         self.assertEqual(send(body(items, text={"format": {"type": "json_schema"}}))[1], "Reading.")
         Path(jev.HIDE_SIGNATURE_PATH).touch()
         self.assertEqual(send(body(items))[1], "Reading.")

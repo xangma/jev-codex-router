@@ -1474,6 +1474,29 @@ def _adaptive_state_key(scope, items, override):
     return None
 
 
+def _adaptive_work(items, signature):
+    """Identify the user's requests independently of changing tool and developer context.
+
+    Reuse private item digests, with a barrier for each completed answer.
+    This evidence can protect an effort floor, never authorize inline replay.
+    """
+    if not signature:
+        return (), []
+    work, positions = [], []
+    for index, (item, digest) in enumerate(zip(items, signature["items"])):
+        if not isinstance(item, dict):
+            continue
+        if item.get("role") == "user":
+            work.append(digest)
+        elif ((item.get("role") == "assistant" and item.get("phase") != "commentary")
+              or item.get("type") in ("compaction", "compaction_summary")):
+            work.append(None)
+        else:
+            continue
+        positions.append(index)
+    return tuple(work), positions
+
+
 def _progress_context(state, items, pending, intent, previews, *, assessment_since=None):
     """Use current evidence and a bounded sample of the deferred batches."""
     # The transition question identifies a tool step. Trim older context
@@ -2934,30 +2957,42 @@ class Handler(BaseHTTPRequestHandler):
         # Hash the caller's canonical request before applying any effort. A
         # request-level fallback must never become the next caller's header.
         signature = _cache_signature(payload)
-        turn = _turn_fingerprint(payload)
+        work, positions = _adaptive_work(payload.get("input"), signature)
         contract = _lease_contract_fingerprint(payload)
         state_key = _adaptive_state_key(scope, payload.get("input"), override)
         previous = ADAPTIVE_TURNS.get(state_key, _cache_ttl_seconds(payload))
         off = os.path.exists(OFF_PATH)
         shadow = not off and os.path.exists(SHADOW_PATH)
-        compatible = (previous.get("revision") == profile.revision
-                      and previous.get("controls") == (off, shadow)
-                      and previous.get("contract") == contract
+        same_policy = (previous.get("revision") == profile.revision
+                       and previous.get("controls") == (off, shadow))
+        compatible = (same_policy and previous.get("contract") == contract
                       and _cache_prefix_matches(previous.get("signature"), signature))
-        continuation = (compatible and turn and previous["turn"] == turn
-                        and previous["effort"] in levels)
+        prior = previous.get("work", ()) if same_policy else ()
+        active = (bool(prior) and prior[-1] is not None and work[:len(prior)] == prior
+                  and None not in work[len(prior):] and len(levels) > 1 and not off)
+        steering = active and work != prior
+        first = previous["first"] if active else len(work) - 1
+        continuation = compatible and active and not steering and previous["effort"] in levels
         verification = (self._feedback.observe("adaptive:" + scope, payload)
                         if scope and not override else None)
         failed = verification and verification["outcome"] == "fail"
-        current = previous["choice"] if continuation else None
-        assessment_since = previous.get("assessment_since") if continuation else None
+        current = previous["choice"] if active else None
+        floor = previous.get("floor") if active else None
+        if active and current not in levels:  # The caller lowered the picker ceiling.
+            current = levels[-1]
+        if floor is not None and floor not in levels:
+            floor = levels[-1]
+        assessment_since = previous.get("assessment_since") if active else None
+        if assessment_since is not None and not continuation:
+            # Do not interpret offsets from a different request as evidence of delivery.
+            assessment_since = len(payload["input"])
         evidence = previous.get("evidence") if continuation else None
         schedule = previous["schedule"] if continuation else adaptive_effort.ReviewSchedule()
         reassess = None
         trigger = None
         intent = ""
         previews = ()
-        if continuation and not off and not override and len(levels) > 1:
+        if continuation:
             if failed and current != levels[-1]:
                 reassess = "verified_failure"
                 trigger = "verified_failure"
@@ -3009,7 +3044,14 @@ class Handler(BaseHTTPRequestHandler):
             effort, source = current, "lease"
         else:
             choices = levels
-            state = decision_dossier(payload, adaptive=True)
+            # Only the classifier sees a shortened view. Locate the original
+            # request in today's input even if earlier tool items moved.
+            view = payload
+            if steering or floor is not None:
+                view = {**payload, "input": payload["input"][positions[first]:]}
+            state = decision_dossier(view, adaptive=True)
+            if steering:
+                state["current_effort"] = current
             followup = (not continuation and bool(state.get("previous_proposal"))
                         and len(state["task"]) <= SHORT_FOLLOWUP_CHARS)
             if failed:
@@ -3022,10 +3064,12 @@ class Handler(BaseHTTPRequestHandler):
                     state["verified_pass"] = verification["check_kinds"]
             if reassess == "verified_failure":
                 choices = levels[levels.index(current):]
-            effort, source, owed = adaptive_effort.choose(
+            effort, source, owed, floor = adaptive_effort.choose(
                 profile, choices, decide, current=current, progress=reassess == "progress",
                 followup=followup, pending=assessment_since is not None,
-                assistant_update="user_visible_statement" in state)
+                assistant_update="user_visible_statement" in state, steering=steering, floor=floor)
+            if steering and floor is None:
+                first = len(work) - 1
             if not owed:
                 assessment_since = None
             elif source == "clef" and (followup or "user_visible_statement" in state):
@@ -3062,7 +3106,7 @@ class Handler(BaseHTTPRequestHandler):
             if attempt.get("route_announced"):
                 shown = (profile.model, effort)
             ADAPTIVE_TURNS.put(state_key, revision=profile.revision, controls=(off, shadow), schedule=schedule,
-                               contract=contract, turn=turn, signature=signature,
+                               contract=contract, work=work, first=first, floor=floor, signature=signature,
                                base=(payload.get("reasoning") or {}).get("effort"),
                                updates=updates, effort=effort, choice=choice, shown=shown, evidence=evidence,
                                assessment_since=assessment_since)
@@ -3073,6 +3117,7 @@ class Handler(BaseHTTPRequestHandler):
             "decision_usage": decision_usage,
             "gate": "shadow" if shadow else source, "would": choice if shadow else None,
             "lease_hit": source == "lease", "verification": verification,
+            "steering": steering, "effort_floor": floor,
             "reassessment": reassess, "review_trigger": trigger,
             "model": profile.model, "effort": effort, "effort_cap": cap,
             "effort_transport": transport, "cache_scope": scope, "prefix_matched": compatible,

@@ -19,7 +19,7 @@ from effort_bounds import DEFAULT_BOUNDS, load_bounds
 from local_runtime import STATE
 from routing_policy import ASTRA, SOL, _validated_choice
 
-POLICY = "adaptive-effort-v5"
+POLICY = "adaptive-effort-v6"
 SETTINGS = "clef-adaptive.json"
 # Native picker modes that also change delegation or task lifetime.
 NON_DEPTH_MODES = {"ultra", "persistent"}
@@ -36,6 +36,16 @@ TRANSITION = {
         "harder": "A newly discovered complication or failed assumption makes the work harder than expected.",
         "simpler": ("The hard decisions are settled and any requested judgment has been communicated. "
                     "Only routine steps remain."),
+    },
+}
+SCOPE = {
+    "type": "choice",
+    "instructions": ("The assistant is still working. Does the latest user message explicitly "
+                     "cancel or replace the unfinished request? When unclear, keep it."),
+    "criteria": {
+        "keep": ("The earlier work still applies. Includes additions, clarifications, "
+                 "answers to questions, approvals and side questions."),
+        "replace": "The user explicitly cancels, replaces or narrows the work to a different deliverable.",
     },
 }
 ASSESSMENT = {
@@ -167,10 +177,14 @@ class Profile:
         label = "Model default. " if level == self.default else ""
         return label + example + " " + self.descriptions[level]
 
-    def question(self, levels, *, progress=False, followup=False):
+    def question(self, levels, *, progress=False, followup=False, steering=False):
         # The transition question and current effort already anchor a review.
         # Keep the catalog order, default and descriptions in both forms.
-        if followup:
+        if steering:
+            instructions = ("Choose the least effort sufficient for both the ongoing work in active_task "
+                            "and the latest request. Keep the current effort for comparable work. "
+                            "Raise it for new complexity. Exclude tasks the user explicitly replaces.")
+        elif followup:
             instructions = (
                 "Judge the hardest work the user is asking you to do in this turn. "
                 "A request for your own expert judgment of complex claims needs extensive "
@@ -197,6 +211,8 @@ class Profile:
                 label += "Default. " if progress else "Model default. "
             criteria[level] = label + self.descriptions[level]
         questions = {"effort": {"type": "choice", "instructions": instructions, "criteria": criteria}}
+        if steering:
+            questions["scope"] = SCOPE
         if progress:
             questions["transition"] = TRANSITION
         if followup:
@@ -270,12 +286,14 @@ def load_profile(state=STATE, settings=None, bounds=None):
 
 
 def choose(profile, levels, classify, *, current=None, progress=False, followup=False,
-           pending=False, assistant_update=False):
-    """Return the permitted effort, source and whether a judgment is still owed."""
+           pending=False, assistant_update=False, steering=False, floor=None):
+    """Return effort, source, pending judgment and the minimum for unfinished work."""
+    if steering:
+        floor = current  # A failed classification cannot cancel unfinished work.
     if len(levels) <= 1:
-        return profile.fallback(levels), "fixed", pending
+        return profile.fallback(levels), "fixed", pending, floor
     try:
-        questions = profile.question(levels, progress=progress, followup=followup)
+        questions = profile.question(levels, progress=progress, followup=followup, steering=steering)
         if progress and pending and assistant_update:
             questions["delivery"] = DELIVERY
         result = classify(questions)
@@ -283,9 +301,10 @@ def choose(profile, levels, classify, *, current=None, progress=False, followup=
         if not isinstance(answers, dict) or set(answers) != set(questions):
             raise ValueError("Unexpected adaptive decision")
         effort, _, _ = _validated_choice(answers, "effort", levels)
-        owed = pending
+        replaced = steering and _validated_choice(answers, "scope", SCOPE["criteria"])[0] == "replace"
+        owed = pending and not replaced
         if followup:
-            owed = _validated_choice(answers, "assessment", ASSESSMENT["criteria"])[0] == "pending"
+            owed |= _validated_choice(answers, "assessment", ASSESSMENT["criteria"])[0] == "pending"
         if "delivery" in questions:
             owed = _validated_choice(answers, "delivery", DELIVERY["criteria"])[0] == "pending"
         if progress:
@@ -299,9 +318,14 @@ def choose(profile, levels, classify, *, current=None, progress=False, followup=
             elif not ((change == "harder" and delta > 0)
                       or (change == "simpler" and delta < 0 and not owed)):
                 effort = current
-        return effort, "clef", owed
+        # Only a progress review can establish that work got simpler. A
+        # changed request prefix alone requires a new estimate, not a downgrade.
+        minimum = floor if progress else current
+        if not replaced and minimum in levels and levels.index(effort) < levels.index(minimum):
+            effort = minimum
+        return effort, "clef", owed, None if replaced else floor
     except (ValueError, OSError, http.client.HTTPException):
-        return current if current in levels else profile.fallback(levels), "fallback", pending
+        return current if current in levels else profile.fallback(levels), "fallback", pending, floor
 
 
 @dataclass(frozen=True)
