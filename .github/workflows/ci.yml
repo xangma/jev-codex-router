@@ -30,6 +30,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22.19.0"
+      - name: Install gateway dependencies for server tests
+        run: npm ci --prefix router
+      - name: Install the native catalog CLI
+        if: runner.os == 'macOS'
+        run: npm install --global @openai/codex@0.159.2
       - name: Prepare a clean macOS installation and repeat it
         if: runner.os == 'macOS'
         run: |
