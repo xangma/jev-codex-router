@@ -321,7 +321,7 @@ class ClefLoopback(unittest.TestCase):
         self.assertTrue(self.logged.wait(3))
         return self.records[-1]
 
-    def through_gateway(self, model, effort):
+    def through_gateway(self, model, effort, *, replay=None):
         repo = Path(__file__).resolve().parents[1]
         state = Path(jev.STATE)
         codex = state / "codex"
@@ -392,14 +392,20 @@ class ClefLoopback(unittest.TestCase):
                 "tools": [{"type": "function", "name": "exec_command",
                            "parameters": {"type": "object", "properties": {}}}],
                 "input": history}
-        request = urllib.request.Request(f"http://127.0.0.1:{gateway}/_codex-router/{caller}/v1/responses",
-                                         data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(request, timeout=15) as response:
-            events = [json.loads(line[5:]) for line in response if line.startswith(b"data: {")]
-        completed = [event["response"] for event in events if event.get("type") == "response.completed"]
-        self.assertEqual(len(completed), 1)
-        self.assertIn("OK", completed[0]["output"][0]["content"][0]["text"])
-        self.assertTrue(self.logged.wait(3))
+        def send(items):
+            self.logged.clear()
+            request = urllib.request.Request(
+                f"http://127.0.0.1:{gateway}/_codex-router/{caller}/v1/responses",
+                data=json.dumps(dict(body, input=items)).encode(), headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(request, timeout=15) as response:
+                events = [json.loads(line[5:]) for line in response if line.startswith(b"data: {")]
+            completed = [event["response"] for event in events if event.get("type") == "response.completed"]
+            self.assertEqual(len(completed), 1)
+            self.assertIn("OK", completed[0]["output"][0]["content"][0]["text"])
+            self.assertTrue(self.logged.wait(3))
+            return self.records[-1]
+
+        send(history)
         self.assertEqual(len(DecisionEndpoint.requests), 1)
         self.assertEqual(len(routing.Edge.payloads), 1)
         headers = {key.lower(): value for key, value in routing.Edge.headers_seen[0].items()}
@@ -413,6 +419,8 @@ class ClefLoopback(unittest.TestCase):
         self.assertEqual(native["prompt_cache_key"], body["prompt_cache_key"])
         self.assertIn(history[-1], native["input"])
         self.assertEqual(self.records[-1]["outcome_status"], 200)
+        if replay:
+            replay(history.copy(), send)
         return history, native
 
 

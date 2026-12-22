@@ -71,7 +71,7 @@ def select(model, levels, default, text, history=(), minimum=None, maximum=None)
     if not state.get("task"):
         return None
     followup = bool(state.get("previous_proposal")) and len(state["task"]) <= router.SHORT_FOLLOWUP_CHARS
-    effort, source, _ = policy.choose(profile, allowed, lambda q: classify(state, q), followup=followup)
+    effort, source, _, _ = policy.choose(profile, allowed, lambda q: classify(state, q), followup=followup)
     return effort if source in ("fixed", "clef") else None
 
 

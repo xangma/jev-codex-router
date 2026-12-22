@@ -63,6 +63,19 @@ Disabling it stops those chats from routing until you select another entry.
   present in the replay. Forks and background calls can share the parent
   cache key. Each pinned branch keeps separate routing state, so it cannot
   replace the parent's effort or earlier updates.
+- When you add a request before the answer is finished, Clef considers the
+  combined work. The previous effort becomes the minimum while that work
+  remains open. A harder request can raise effort immediately. A final answer
+  or an explicit cancellation or replacement releases the minimum. Picker
+  limits and explicit overrides still apply.
+  The router checks the session and the sequence of user messages in memory.
+  Changes to tool or developer context still require a fresh decision and
+  cannot by themselves lower effort. The log records `steering` on the
+  added request and `effort_floor` while the minimum applies.
+  The generic gateway strips message phases. For classification, the server
+  treats an unlabelled assistant message followed by tool activity before the
+  next user message as progress. Explicit phases take precedence. This leaves
+  the history sent to the model unchanged.
 - On a matching full-history continuation with a prompt cache key and inline
   updates, new tool results can change effort before the next model call.
   In one local inference Clef judges both the change in the remaining work
