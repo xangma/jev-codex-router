@@ -7,7 +7,6 @@ import os
 from pathlib import Path
 import plistlib
 import secrets
-import selectors
 import subprocess
 import sys
 import tempfile
@@ -45,6 +44,7 @@ def serve(state, gateway_state, gateway_port):
     require(Path(STATE) == state and jev.CLEF_MODELS == (SOL, ASTRA), "wrong experimental policy")
     jev.ROUTER = ("127.0.0.1", gateway_port)
     jev.CALLER_SECRET_PATH = str(gateway_state / "caller-secret")
+    private_json(state / "startup.json", "configuration")
     jev.decision_config()
     adaptive = load_profile(state)
     permitted = (adaptive.model,) if adaptive else (SOL, ASTRA)
@@ -56,8 +56,9 @@ def serve(state, gateway_state, gateway_port):
             return super()._forward(payload, out_path, stream_requested, debug, marker, model,
                                     signature, effective_effort, exact_route=True, **options)
 
+    private_json(state / "startup.json", "binding loopback")
     with jev.LocalServer(("127.0.0.1", 0), ExperimentalHandler) as server:
-        print(server.server_port, flush=True)
+        private_json(state / "startup.json", server.server_port)
         server.serve_forever()
 
 
@@ -99,14 +100,21 @@ def endpoint(arm, gateway_state, *, gateway_port=4202, classifier_env=None, expe
                    CLEF_SOL_MODEL=SOL, JEV_BASELINE_MODEL=SOL, PYTHONDONTWRITEBYTECODE="1",
                    JEV_FALLBACK_STANDARD=SOL, JEV_FALLBACK_FRONTIER=ASTRA, CLEF_AUTO_POLICY="compact")
         process = subprocess.Popen([sys.executable, __file__, str(state), str(gateway_state), str(gateway_port)],
-                                   env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+                                   env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL)
         try:
-            with selectors.DefaultSelector() as ready:
-                ready.register(process.stdout, selectors.EVENT_READ)
-                require(ready.select(10), "experimental adapter startup timed out")
-                line = process.stdout.readline().strip()
-            require(line.isdigit(), "experimental adapter failed to start")
-            yield int(line), "/v1/responses", {"Authorization": "Bearer " + token}, state / "jev-router-live.jsonl"
+            # The child atomically replaces this file in its unique private directory.
+            # Keep subprocess output private and bound the entire readiness handshake.
+            startup = state / "startup.json"
+            deadline = time.monotonic() + 10
+            while True:
+                stage = json.loads(startup.read_text()) if startup.exists() else "initialization"
+                require(process.poll() is None, f"experimental adapter exited during {stage}")
+                if isinstance(stage, int) and 0 < stage < 65536:
+                    break
+                require(time.monotonic() < deadline, f"experimental adapter startup timed out during {stage}")
+                time.sleep(0.025)
+            yield stage, "/v1/responses", {"Authorization": "Bearer " + token}, state / "jev-router-live.jsonl"
         finally:
             process.terminate()
             try:
@@ -114,7 +122,6 @@ def endpoint(arm, gateway_state, *, gateway_port=4202, classifier_env=None, expe
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
-            process.stdout.close()
 
 
 def check_endpoints(gateway_state, classifier, profile=None):
