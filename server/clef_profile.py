@@ -30,6 +30,8 @@ def codex_status(home, state):
     models = json.loads(catalog.read_text())["models"]
     visible = any(entry.get("slug") == "jev/auto" and entry.get("visibility") == "list"
                   and entry.get("display_name") == "Auto (Clef)" for entry in models)
+    adaptive_visible = any(entry.get("slug") == "jev/adaptive" and entry.get("visibility") == "list"
+                           for entry in models)
     provider = config.get("model_providers", {}).get("codex-router", {})
     registered = (provider.get("wire_api") == "responses"
                   and provider.get("requires_openai_auth") is True
@@ -39,7 +41,7 @@ def codex_status(home, state):
               active_provider == "openai" and local_endpoint(config.get("openai_base_url")))
     profile = home / "clef.config.toml"
     layer = tomllib.loads(profile.read_text()) if not profile.is_symlink() and profile.is_file() else {}
-    return {"auto_visible": visible, "provider_registered": registered,
+    return {"auto_visible": visible, "adaptive_visible": adaptive_visible, "provider_registered": registered,
             "picker_ready": visible and routed and config.get("model_catalog_json") == str(catalog),
             "profile_ready": visible and registered and layer.get("model") == "jev/auto"
                              and layer.get("model_provider") == "codex-router"

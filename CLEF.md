@@ -20,6 +20,64 @@ Astra. Existing Sol bounds still apply. An old Luna baseline or lease resolves
 to Sol subject to the active bounds. The separate [Auto Local](LOCAL-AUTO.md)
 profile still selects between its configured local executor and Sol.
 
+## Adaptive effort
+
+**Adaptive** (`jev/adaptive`) keeps one native model throughout the conversation.
+Clef answers one question about reasoning effort. The first setup selects
+GPT-6.3 Astra. Choose another listed native slug with `--model`.
+
+On a machine with a populated native catalog, run these commands from this
+checkout before [installing or refreshing Clef](#install-or-refresh).
+
+```sh
+bin/jev-codex-router effort-policy adaptive set
+bin/jev-codex-router effort-policy adaptive show
+```
+
+The installer publishes **Adaptive (gpt-6.3-astra)** alongside the existing
+Auto choices. Restart Codex and select it. Selecting the native model directly
+bypasses Clef. The default picker ceiling is the highest permitted depth.
+The native model's own default is the fallback if classification fails.
+
+Each `set` replaces this profile's limits and keeps the selected model unless
+you pass `--model`. The following commands illustrate separate choices.
+
+```sh
+bin/jev-codex-router effort-policy adaptive set --min medium --max xhigh
+bin/jev-codex-router effort-policy adaptive set --fixed high
+bin/jev-codex-router effort-policy adaptive set --model "$native_slug"
+bin/jev-codex-router effort-policy adaptive disable
+```
+
+The adapter reads `clef-adaptive.json` and `native-models.json` in the router
+state directory on each request. After a profile change, republish the picker
+by refreshing Clef. A model change applies to all chats using this entry.
+Disabling it stops those chats from routing until you select another entry.
+
+- The catalog supplies the ordered levels, descriptions and default. Automatic
+  delegation and persistent task modes stay outside the reasoning choices.
+  Existing custom Clef bounds apply where relevant. A pin or explicit inline
+  effort must fit both the bounds and picker ceiling. Conflicts and missing
+  models return an error. Models without adjustable reasoning can use their
+  native entry directly.
+- A successful call with a prompt cache key allows the same effort to be
+  reused for matching tool continuations. A changed task, prefix, contract
+  or catalog revision starts a fresh decision. Verified check failures can
+  raise effort. Timeouts alone do not. Compatible inline updates replay at
+  their original user boundaries. Other requests use request-level effort.
+- The first streamed progress message shows the model and effort. Changes
+  appear on the next progress message. Final-only and structured responses
+  remain exact. The router strips its labels before replay. Check the local
+  decision log for `auto_mode=adaptive`, `effort`, `decision_source`,
+  `effort_transport` and observed token counts in `attempts`.
+- The kill switch and shadow mode serve the highest permitted effort on
+  the selected model. Shadow mode records the proposed effort in `would`.
+  Native quota errors reach the caller without switching models.
+
+Run `python3 -m unittest discover -s server -p test_adaptive_effort.py` for
+offline checks. Use the [held-out comparison](poc/HELDOUT.md#adaptive-effort-comparison)
+to measure quality and cost on the same tasks.
+
 ## Effort floors and ceilings
 
 ```sh

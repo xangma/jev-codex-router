@@ -135,9 +135,9 @@ CREDIT_RATES = {
 NATIVE_TIERS = (*CREDIT_RATES, ASTRA)
 
 
-def token_credits(model, usage):
+def token_credits(model, usage, *, rates=CREDIT_RATES):
     """Rate-card estimate, not an observed account-quota debit."""
-    if model not in CREDIT_RATES or not isinstance(usage, dict):
+    if model not in rates or not isinstance(usage, dict):
         return None
     values = [usage.get(k) for k in ("input_tokens", "cached_input_tokens", "output_tokens")]
     if any(isinstance(v, bool) or not isinstance(v, int) or v < 0 for v in values):
@@ -146,7 +146,7 @@ def token_credits(model, usage):
     if cached > inp:
         return None
     # Cache writes are included in input and reasoning is included in output.
-    p_in, p_cached, p_out = CREDIT_RATES[model]
+    p_in, p_cached, p_out = rates[model]
     return ((inp - cached) * p_in + cached * p_cached + out * p_out) / 1e6
 
 

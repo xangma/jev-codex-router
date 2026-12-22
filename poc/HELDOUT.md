@@ -10,6 +10,31 @@ The pilot covers qutebrowser stylesheet dependency analysis, qutebrowser request
 
 The experimental adapter runs on a temporary loopback port with its own private state. It uses the installed Clef classifier and a fresh cache key per workflow. Every model response, including tool continuations and the correction, goes through that arm. The everyday Auto picker keeps its configured Sol model. The benchmark requires Python 3.11+, Docker and the installed gateway. On macOS it reads the installed Clef launch agent. Elsewhere it reads the existing Clef endpoint, model and key-file settings from the environment.
 
+## Adaptive effort comparison
+
+To measure the [adaptive profile](../CLEF.md#adaptive-effort), configure a
+range with at least two available levels. Use a new private campaign directory
+and the dataset below. Replace the freeze command with
+
+```sh
+python3 poc/heldout_routing.py freeze "$campaign" --bank "$dataset/v2" --adaptive
+```
+
+Continue with the same controls, checks and scoring steps below. The two
+arms use the selected model. The `auto` arm adapts effort and `fixed` always
+uses the highest permitted effort. Freeze again in a fresh directory after
+changing the selected model, version, levels or bounds. Use `--live` only
+with permission to spend model allowance.
+
+Compare first-pass and eventual passes, corrections, cache read percentage,
+elapsed time and executor credits per verified pass. Unpriced models keep
+unknown cost. If you have verified rates, supply uncached input, cached input
+and output credits per million tokens when scoring offline.
+
+```sh
+python3 poc/score_routing.py "$campaign" --credits-per-million "$input_rate" "$cache_rate" "$output_rate"
+```
+
 ## Prepare and verify
 
 Use the `v2` directory from Scale AI's public SWE-bench Pro OS release at Git commit `66f92766bba642462d4bbe5479e83f91f9211862`. The runner verifies the selected task files against the release checksums and uses immutable container digests. Pick a private campaign directory outside the repository. [Dataset revision](https://github.com/scaleapi/SWE-bench_Pro-os/tree/66f92766bba642462d4bbe5479e83f91f9211862/v2)

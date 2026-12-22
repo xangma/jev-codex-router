@@ -236,7 +236,7 @@ class DecisionEndpoint(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
-class ClefRoutingWorkflow(unittest.TestCase):
+class ClefLoopback(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.servers = []
@@ -321,7 +321,7 @@ class ClefRoutingWorkflow(unittest.TestCase):
         self.assertTrue(self.logged.wait(3))
         return self.records[-1]
 
-    def test_auto_through_gateway_and_forwarder_with_discovery_disabled(self):
+    def through_gateway(self, model, effort):
         repo = Path(__file__).resolve().parents[1]
         state = Path(jev.STATE)
         codex = state / "codex"
@@ -388,7 +388,7 @@ class ClefRoutingWorkflow(unittest.TestCase):
             history.extend([call, {"type": "function_call_output", "call_id": call["call_id"],
                                    "output": "file contents " * 4000 if n == 0 else "OK"}])
         history.append(routing.message("user", "Repeat the supplied text."))
-        body = {"model": "jev/auto", "stream": True, "prompt_cache_key": "gateway-fixture",
+        body = {"model": model, "stream": True, "prompt_cache_key": "gateway-fixture",
                 "tools": [{"type": "function", "name": "exec_command",
                            "parameters": {"type": "object", "properties": {}}}],
                 "input": history}
@@ -406,10 +406,20 @@ class ClefRoutingWorkflow(unittest.TestCase):
         self.assertEqual(headers.get("authorization"), f"Bearer {access}")
         self.assertNotIn("x-codex-router-canonical-replay", headers)
         self.assertNotIn("x-codex-router-exact-route", headers)
+        self.assertNotIn("x-codex-router-pinned-native", headers)
         native = routing.Edge.payloads[0]
         self.assertEqual(native["model"], jev.ASTRA)
-        self.assertEqual(effective_effort(native), "medium")
+        self.assertEqual(effective_effort(native), effort)
         self.assertEqual(native["prompt_cache_key"], body["prompt_cache_key"])
+        self.assertIn(history[-1], native["input"])
+        self.assertEqual(self.records[-1]["outcome_status"], 200)
+        return history, native
+
+
+class ClefRoutingWorkflow(ClefLoopback):
+    def test_auto_through_gateway_and_forwarder_with_discovery_disabled(self):
+        state = Path(jev.STATE)
+        history, native = self.through_gateway("jev/auto", "medium")
         original = history[2]["output"].encode()
         digest = hashlib.sha256(original).hexdigest()
         archive = state / "tool-output" / (digest + ".txt")
@@ -418,8 +428,6 @@ class ClefRoutingWorkflow(unittest.TestCase):
         outputs = [item["output"] for item in native["input"] if item.get("type") == "function_call_output"]
         self.assertIn(str(archive), outputs[0])
         self.assertEqual(outputs[1:], ["OK"] * 5)
-        self.assertIn(history[-1], native["input"])
-        self.assertEqual(self.records[-1]["outcome_status"], 200)
 
     def write_bounds(self, astra_min="low", astra_max="max", sol_min="low", sol_max="max"):
         bounds = {"astra": {"min": astra_min, "max": astra_max}, "sol": {"min": sol_min, "max": sol_max}}

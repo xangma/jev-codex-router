@@ -1,4 +1,4 @@
-"""Matched whole-repository comparison of Clef Auto, GPT-6.3 Astra high and GPT-6.2 Sol high."""
+"""Matched whole-repository comparison of adaptive and fixed routing profiles."""
 import argparse
 from collections import Counter, defaultdict
 import fcntl
@@ -13,7 +13,8 @@ import sys
 import time
 
 import heldout_swe as swe
-from heldout_transport import ARMS, BOUNDS, ROOT, STATE, check_endpoints, classifier_environment, endpoint, request
+from heldout_transport import (BOUNDS, ROOT, STATE, adaptive_profile, check_endpoints,
+                               classifier_environment, comparison_arms, endpoint, request)
 
 DATASET_COMMIT = "66f92766bba642462d4bbe5479e83f91f9211862"
 CHECKSUMS_SHA256 = "9d84f8507c89241d42d8b3ef911600a1ec75dbbb32687ce9b45b93318502c0bd"
@@ -50,7 +51,7 @@ def read(path):
 def source_hashes():
     paths = list((ROOT / "poc").glob("heldout_*.py"))
     paths += [ROOT / "server" / (name + ".py") for name in
-              ("routing_policy", "jev_server", "adaptive_feedback", "decision_cache", "diagnostic_output",
+              ("routing_policy", "jev_server", "adaptive_effort", "adaptive_feedback", "decision_cache", "diagnostic_output",
                "effort_bounds", "local_runtime", "local_executor", "tool_results")]
     result = {str(p.relative_to(ROOT)): swe.digest(p.read_bytes()) for p in paths}
     result["gateway_tree"] = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD:router"], text=True).strip()
@@ -61,7 +62,7 @@ def task_files(path):
     return {str(p.relative_to(path)): swe.digest(p.read_bytes()) for p in sorted(path.rglob("*")) if p.is_file()}
 
 
-def freeze(bank, directory):
+def freeze(bank, directory, profile=None):
     swe.require(not (directory / "manifest.json").exists(), "campaign is already frozen")
     published = (bank / "SHA256SUMS").read_bytes()
     swe.require(swe.digest(published) == CHECKSUMS_SHA256, "dataset checksum index differs from the pinned release")
@@ -77,16 +78,19 @@ def freeze(bank, directory):
                        "base_commit": base, "image": "ghcr.io/scaleapi/swe-bench_pro-v2@sha256:" + image,
                        "limits": LIMITS}
     rng = random.Random(20261201)
+    comparison = comparison_arms(profile)
     schedule = []
     for repeat in (1, 2):
         cases = list(tasks)
         rng.shuffle(cases)
         for case in cases:
-            arms = list(ARMS)
+            arms = list(comparison)
             rng.shuffle(arms)
             schedule.extend({"id": f"{case}-{repeat}-{arm}", "case": case, "repeat": repeat, "arm": arm} for arm in arms)
     manifest = {"dataset_commit": DATASET_COMMIT, "seed": 20261201, "tasks": tasks, "schedule": schedule,
-                "classifier": classifier_environment()["CLEF_MODEL"], "arms": ARMS, "effort_bounds": BOUNDS, "limits": LIMITS, "source_hashes": source_hashes(),
+                "classifier": classifier_environment()["CLEF_MODEL"], "arms": comparison,
+                "adaptive_effort": profile, "effort_bounds": None if profile else BOUNDS,
+                "limits": LIMITS, "source_hashes": source_hashes(),
                 "instructions": INSTRUCTIONS, "tools": TOOLS, "correction": CORRECTION}
     swe.private_json(directory / "manifest.json", manifest)
     (directory / "manifest.sha256").write_text(swe.canonical_sha256(manifest) + "\n")
@@ -293,6 +297,7 @@ def main():
     parser.add_argument("directory", type=Path)
     parser.add_argument("--bank", type=Path, help="pinned SWE-bench Pro v2 directory containing SHA256SUMS and tasks/")
     parser.add_argument("--live", action="store_true", help="send quota-backed model requests")
+    parser.add_argument("--adaptive", action="store_true", help="freeze adaptive and highest permitted fixed effort")
     parser.add_argument("--trial", help="run a single frozen trial ID")
     parser.add_argument("--gateway-state", type=Path, default=Path(STATE))
     args = parser.parse_args()
@@ -301,10 +306,13 @@ def main():
     if args.action == "freeze":
         if args.bank is None:
             parser.error("freeze requires --bank")
-        manifest = freeze(args.bank, directory)
+        manifest = freeze(args.bank, directory, adaptive_profile(args.gateway_state) if args.adaptive else None)
         print(f"Frozen {len(manifest['schedule'])} matched trials.")
         return
     manifest = load(directory)
+    profile = manifest.get("adaptive_effort")
+    if args.adaptive and not profile:
+        parser.error("the campaign was frozen without --adaptive")
     if args.action == "controls":
         all_ready = True
         for name, task in manifest["tasks"].items():
@@ -317,13 +325,13 @@ def main():
         raise SystemExit(0 if all_ready else 1)
     if args.action == "check":
         controls = {case: qualified(task, directory) for case, task in manifest["tasks"].items()}
-        print(json.dumps({"endpoints": check_endpoints(args.gateway_state, manifest["classifier"]), "controls": controls}))
+        print(json.dumps({"endpoints": check_endpoints(args.gateway_state, manifest["classifier"], profile), "controls": controls}))
         raise SystemExit(0 if all(controls.values()) else 1)
     binding = swe.canonical_sha256(manifest)
     if args.action == "run":
         if not args.live:
             parser.error("run sends model requests and requires --live")
-        check_endpoints(args.gateway_state, manifest["classifier"])
+        check_endpoints(args.gateway_state, manifest["classifier"], profile)
         schedule = [t for t in manifest["schedule"] if not args.trial or t["id"] == args.trial]
         swe.require(schedule, "unknown trial ID")
         with (directory / "run.lock").open("a") as lock:
@@ -338,9 +346,10 @@ def main():
                 swe.private_dir(dest)
                 swe.private_json(dest / "started.json", {"manifest": binding, **trial})
                 cache_key = "heldout-" + secrets.token_hex(16)
-                with endpoint(trial["arm"], args.gateway_state, expected_classifier=manifest["classifier"]) as target:
+                with endpoint(trial["arm"], args.gateway_state, expected_classifier=manifest["classifier"],
+                              profile=profile) as target:
                     def send(payload, timeout):
-                        return request(target, payload, cache_key, trial["arm"], timeout)
+                        return request(target, payload, cache_key, trial["arm"], timeout, profile)
                     row = run_trial(task, trial, dest, send)
                 swe.private_json(dest / "result.json", {**row, "manifest": binding})
     results = []

@@ -1,0 +1,310 @@
+"""Offline adaptive policy, replay, picker and two-hop gateway checks."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest import mock
+
+import adaptive_effort as adaptive
+import jev_server as jev
+import test_decision_provider as fixtures
+import test_per_call_routing as routing
+from test_adaptive_feedback import check
+
+
+def catalog(state, model=jev.ASTRA, levels=(*jev.EFFORTS, "ultra", "persistent"),
+            default="medium", inline=True, version="1"):
+    native = {"slug": model, "visibility": "list", "comp_hash": version,
+              "context_window": 272000, "effective_context_window_percent": 95,
+              "input_modalities": ["text", "image", "audio"], "supports_search_tool": True,
+              "supported_reasoning_levels": [{"effort": name, "description": name} for name in levels],
+              "default_reasoning_level": default, "supports_reasoning_effort_updates": inline}
+    (state / "native-models.json").write_text(json.dumps({"models": [native]}))
+
+
+def configure(state, model=jev.ASTRA, **settings):
+    (state / adaptive.SETTINGS).write_text(json.dumps(dict(model=model, **settings)))
+
+
+def answer(effort):
+    fixtures.DecisionEndpoint.answer = {"answers": {"effort": {"choice": effort}}}
+
+
+def user(text):
+    return routing.message("user", text)
+
+
+def body(items, cap="max", **extra):
+    if cap is not None:
+        extra["reasoning"] = {"effort": cap, "summary": "auto"}
+    return routing.payload_for(items, model="adaptive", **extra)
+
+
+class Catalog(unittest.TestCase):
+    def setUp(self):
+        self.state = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        catalog(self.state)
+
+    def test_cli_uses_native_catalog_and_protects_profile(self):
+        def cli(*args, ok=True):
+            command = Path(__file__).resolve().parents[1] / "bin" / "jev-codex-router"
+            process = subprocess.run([str(command), "effort-policy", "adaptive", *args],
+                                     env={"MODEL_ROUTER_STATE_DIR": str(self.state), "PATH": os.environ["PATH"]},
+                                     text=True, capture_output=True)
+            self.assertEqual(process.returncode == 0, ok, process.stderr)
+            if ok:
+                return json.loads(process.stdout)
+        self.assertIsNone(cli("picker"))
+        result = cli("set", "--min", "medium", "--max", "xhigh")
+        self.assertEqual(result["model"], jev.ASTRA)
+        self.assertEqual(result["levels"], list(jev.EFFORTS))
+        self.assertEqual(result["permitted"], ["medium", "high", "xhigh"])
+        self.assertEqual((self.state / adaptive.SETTINGS).stat().st_mode & 0o777, 0o600)
+        picker = cli("picker")
+        self.assertEqual(picker["defaultEffort"], "xhigh")
+        self.assertEqual(picker["contextWindow"], 258400)
+        self.assertEqual(picker["inputModalities"], ["text", "image"])
+        for args in (("--model", "jev/auto"), ("--model", "unlisted"), ("--min", "ultra"),
+                     ("--max", "low", "--fixed", "high"), ("--min", "high", "--max", "medium")):
+            cli("set", *args, ok=False)
+            self.assertEqual(cli("show"), result)
+        cli("disable")
+        self.assertIsNone(cli("show"))
+        catalog(self.state, "next", ("light", "heavy"), "light")
+        cli("set", "--model", "next")
+        self.assertEqual(cli("set", "--fixed", "heavy")["model"], "next")
+
+    def test_renamed_model_and_catalog_order(self):
+        catalog(self.state, "future", ("quick", "normal", "careful"), "normal", False)
+        profile = adaptive.load_profile(self.state, dict(model="future"))
+        self.assertEqual(tuple(profile.question(profile.levels)["effort"]["criteria"]), profile.levels)
+        self.assertEqual(profile.fallback(("careful",)), "careful")
+        for levels, default in ((("a", "a"), "a"), (("a", "b"), "missing")):
+            catalog(self.state, "future", levels, default)
+            with self.assertRaises(ValueError):
+                adaptive.load_profile(self.state, dict(model="future"))
+
+
+class AdaptiveWorkflow(fixtures.ClefLoopback):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(mock.patch.object(jev, "ADAPTIVE_TURNS", adaptive.TurnStore()))
+        self.state = Path(jev.STATE)
+        catalog(self.state)
+        configure(self.state)
+        answer("high")
+
+    def test_gateway_keeps_astra_despite_native_redirect(self):
+        (self.state / "native-redirect.json").write_text(json.dumps({"version": 1, "model": "jev/auto"}))
+        history, native = self.through_gateway("jev/adaptive", "high")
+        self.assertEqual([x for x in native["input"] if x["type"] != "configuration_update"], history)
+        self.assertEqual(set(fixtures.DecisionEndpoint.requests[0][2]["questions"]), {"effort"})
+        self.assertEqual(self.records[-1]["decision_source"], "clef")
+
+    def test_all_depths_and_tool_prefixes(self):
+        items = []
+        last = None
+        for i, effort in enumerate(jev.EFFORTS):
+            answer(effort)
+            items.append(user(f"Work on task {i}"))
+            for j in range(4):
+                if j:
+                    items += [routing.tool_call(f"{i}-{j}"), routing.tool_step(f"{i}-{j}", "done")]
+                record = self.route(body(items))
+                self.assertEqual(record["decision_source"], "lease" if j else "clef")
+                native = routing.Edge.payloads[-1]
+                self.assertEqual(native["model"], jev.ASTRA)
+                self.assertEqual(fixtures.effective_effort(native), effort)
+                self.assertEqual(native["reasoning"], {"effort": "max", "summary": "auto"})
+                if last:
+                    self.assertEqual(native["input"][:len(last)], last)
+                last = native["input"]
+        self.assertEqual(len(fixtures.DecisionEndpoint.requests), 5)
+
+    def test_verified_failure_can_raise_effort_once_and_keep_new_prefix(self):
+        items = [user("Repair the library")]
+        answer("medium")
+        self.route(body(items))
+        for key, output in (("timed", {"exit_code": 124, "output": "timed out"}),
+                            ("green", {"exit_code": 0, "output": "3 passed"})):
+            items.extend(check(key, output=output))
+            self.assertEqual(self.route(body(items))["decision_source"], "lease")
+        items.extend(check("red", output={"exit_code": 1, "output": "1 failed"}))
+        answer("xhigh")
+        elevated = self.route(body(items))
+        self.assertEqual(elevated["verification"]["outcome"], "fail")
+        self.assertEqual(elevated["effort"], "xhigh")
+        self.assertEqual(elevated["effort_transport"], "request")
+        before = routing.Edge.payloads[-1]
+        menu = fixtures.DecisionEndpoint.requests[-1][2]["questions"]["effort"]["criteria"]
+        self.assertNotIn("low", menu)
+        items.extend([routing.tool_call("more"), routing.tool_step("more", "OK")])
+        subsequent = self.route(body(items))
+        self.assertTrue(subsequent["prefix_matched"])
+        self.assertTrue(subsequent["lease_hit"])
+        self.assertEqual(routing.Edge.payloads[-1]["reasoning"], before["reasoning"])
+        self.assertEqual(routing.Edge.payloads[-1]["input"][:len(before["input"])], before["input"])
+        self.assertEqual(len(fixtures.DecisionEndpoint.requests), 2)
+
+    def test_cap_bounds_overrides_and_invalid_catalog(self):
+        configure(self.state, min="medium", max="xhigh")
+        self.assertEqual(self.route(body([user("One")], "medium"))["effort"], "medium")
+        self.assertEqual(self.request(body=body([user("Two")], "low"))[0], 400)
+        self.assertEqual(self.request(body=body([user("Three")], "persistent"))[0], 400)
+        inline = {"type": "configuration_update", "reasoning": {"effort": "medium"}}
+        self.assertEqual(self.route(body([inline, user("Four")]))["decision_source"], "override")
+        other = dict(inline, model="other")
+        self.assertEqual(self.request(body=body([other, user("Five")]))[0], 400)
+        configure(self.state, fixed="high")
+        self.assertEqual(self.route(body([user("Six")]))["effort"], "high")
+        self.assertEqual(self.request(body=body([inline, user("Seven")]))[0], 400)
+        catalog(self.state, model="new")
+        self.assertEqual(self.request(body=body([user("Eight")]))[0], 400)
+        self.assertEqual(fixtures.DecisionEndpoint.requests, [])
+
+    def test_future_model_revision_and_changed_inputs_invalidate_lease(self):
+        configure(self.state, "future")
+        catalog(self.state, "future", ("brief", "deep"), "brief", False)
+        answer("deep")
+        items = [user("Start")]
+        self.assertEqual(self.route(body(items, None))["effort"], "deep")
+        self.assertEqual(routing.Edge.payloads[-1]["model"], "future")
+        self.assertEqual(routing.Edge.payloads[-1]["input"], items)
+        self.assertNotIn("service_tier", routing.Edge.payloads[-1])
+        items.extend(check())
+        self.assertTrue(self.route(body(items, None))["lease_hit"])
+        catalog(self.state, "future", ("brief", "deep"), "brief", False, version="2")
+        answer("brief")
+        self.assertEqual(self.route(body(items, None))["effort"], "brief")
+        self.assertEqual(len(fixtures.DecisionEndpoint.requests), 2)
+        for request in [body(items, None, instructions="Changed"), body(items, None, cache_key=None),
+                        body(items, None, previous_response_id="previous"), body(items, None, cache_key="other")]:
+            self.assertFalse(self.route(request)["lease_hit"])
+
+    def test_nonadjustable_preserves_reasoning_without_decision(self):
+        for levels, default in (((), None), (("only",), "only")):
+            catalog(self.state, "other", levels, default, False)
+            configure(self.state, "other")
+            request = body([user("Hi")], None, reasoning={"summary": "auto"})
+            self.assertEqual(self.route(request)["decision_source"], "passthrough")
+            self.assertEqual(routing.Edge.payloads[-1]["reasoning"], request["reasoning"])
+        self.assertEqual(fixtures.DecisionEndpoint.requests, [])
+
+    def test_errors_keep_model_and_respect_bounds(self):
+        configure(self.state, min="high")
+        for i, status in enumerate((200, 503)):
+            fixtures.DecisionEndpoint.status = status
+            fixtures.DecisionEndpoint.answer = fixtures.clef_answer(jev.SOL, "low")
+            record = self.route(body([user(f"Task {i}")]))
+            self.assertEqual(record["decision_source"], "fallback")
+            self.assertEqual((record["model"], record["effort"]), (jev.ASTRA, "high"))
+        self.assertEqual(len(routing.Edge.payloads), 2)
+
+    def test_custom_clef_bounds_apply_even_after_classifier_failure(self):
+        (self.state / "clef-effort-bounds.json").write_text(json.dumps(
+            {"astra": {"min": "high", "max": "xhigh"}}))
+        answer("max")
+        record = self.route(body([user("Task")]))
+        self.assertEqual(record["decision_source"], "fallback")
+        self.assertEqual(record["effort"], "high")
+        request = fixtures.DecisionEndpoint.requests[-1][2]
+        self.assertEqual(list(request["questions"]["effort"]["criteria"]), ["high", "xhigh"])
+        self.assertEqual(self.request(body=body([user("Another")], "medium"))[0], 400)
+
+    def test_quota_refusal_returns_unchanged_without_failover(self):
+        def refused(edge):
+            edge.rfile.read(int(edge.headers["Content-Length"]))
+            edge.send_response(429)
+            edge.send_header("Content-Length", "24")
+            edge.end_headers()
+            edge.wfile.write(b'{"error":"usage_limit"}\n')
+        with mock.patch.object(routing.Edge, "do_POST", refused):
+            status, raw = self.request(body=body([user("Explain")]))
+            self.assertTrue(self.logged.wait(3))
+        self.assertEqual(status, 429)
+        self.assertEqual(json.loads(raw), {"error": "usage_limit"})
+        self.assertEqual(len(self.records[0]["attempts"]), 1)
+        self.assertEqual(self.records[0]["attempts"][0]["model"], jev.ASTRA)
+        self.assertFalse(Path(jev.DRY_STATE_PATH).exists())
+
+    def test_off_and_shadow_serve_ceiling_without_switching_model(self):
+        Path(jev.OFF_PATH).touch()
+        record = self.route(body([user("Test")], "xhigh"))
+        self.assertEqual(record["effort"], "xhigh")
+        self.assertEqual(fixtures.DecisionEndpoint.requests, [])
+        Path(jev.OFF_PATH).unlink()
+        Path(jev.SHADOW_PATH).touch()
+        shadow = self.route(body([user("Test")], "xhigh"))
+        self.assertEqual((shadow["would"], shadow["effort"]), ("high", "xhigh"))
+        self.assertEqual(shadow["model"], jev.ASTRA)
+
+    def test_chat_notice_on_first_progress_and_changes_only(self):
+        def event_stream():
+            yield {"type": "response.created", "response": {"id": "r"}}
+            messages = []
+            for n, (phase, text) in enumerate((("commentary", "Reading."), ("commentary", "Done."),
+                                               ("final_answer", "OK"))):
+                item = {"type": "message", "id": f"msg_{n}", "phase": phase, "role": "assistant", "content": []}
+                yield {"type": "response.output_item.added", "item": dict(item), "output_index": n}
+                yield {"type": "response.output_text.delta", "delta": text, "item_id": item["id"], "output_index": n}
+                yield {"type": "response.output_text.done", "text": text, "item_id": item["id"], "output_index": n}
+                item["content"] = [{"type": "output_text", "text": text}]
+                yield {"type": "response.output_item.done", "item": item, "output_index": n}
+                messages.append(item)
+            yield {"type": "response.completed", "response": {"status": "completed", "id": "r", "output": messages}}
+
+        wire = b"".join(b"data: " + json.dumps(event).encode() + b"\n\n" for event in event_stream())
+        def send(request):
+            self.logged.clear()
+            with mock.patch.object(routing, "COMPLETED", wire):
+                status, data = self.request(body=request)
+            self.assertEqual(status, 200)
+            self.assertTrue(self.logged.wait(3))
+            events = [json.loads(line[5:]) for line in data.splitlines() if line.startswith(b"data:")]
+            terminal = events[-1]["response"]["output"]
+            parts = [item["content"][0]["text"] for item in terminal]
+            self.assertEqual(parts[1:], ["Done.", "OK"])
+            self.assertEqual([event["delta"] for event in events if "delta" in event], parts)
+            self.assertEqual([event["text"] for event in events if "text" in event], parts)
+            return terminal, parts[0]
+
+        items = [user("Plan the fix")]
+        output, first = send(body(items))
+        self.assertIn(jev.ASTRA + " · reasoning: high", first)
+        items += output + [user("Finish it")]
+        self.assertEqual(send(body(items))[1], "Reading.")
+        self.assertNotIn("reasoning:", json.dumps(routing.Edge.payloads[-1]))
+        answer("medium")
+        items.append(user("Summarize"))
+        self.assertIn("reasoning: medium", send(body(items))[1])
+        answer("low")
+        items.append(user("Give a structured response"))
+        self.assertEqual(send(body(items, text={"format": {"type": "json_schema"}}))[1], "Reading.")
+        Path(jev.HIDE_SIGNATURE_PATH).touch()
+        self.assertEqual(send(body(items))[1], "Reading.")
+
+    def test_final_only_output_exact_no_unphased_text_prefix_or_deltas(self):
+        for stream in (True, False):
+            status, wire = self.request(body=body([user("Reply exactly OK")], stream=stream))
+            self.assertEqual(status, 200)
+            self.assertNotIn(b"reasoning:", wire)
+            self.assertIn(b'"OK"', wire)
+
+    def test_failed_terminal_cannot_seed_replay(self):
+        with mock.patch.object(routing, "COMPLETED", routing.COMPLETED.replace(
+                b"response.completed", b"response.failed").replace(b'"completed"', b'"failed"')):
+            result = self.route(body([user("Task")]))
+        self.assertEqual(result["outcome_status"], 502)
+        self.assertFalse(self.route(body([user("Task"), *check()]))["lease_hit"])
+
+    def test_optional_configuration_is_isolated_and_reported(self):
+        health = json.loads(self.request(path="/health")[1])
+        self.assertEqual(health["adaptive_effort"]["model"], jev.ASTRA)
+        ids = [x["id"] for x in json.loads(self.request(path="/v1/models")[1])["data"]]
+        self.assertIn("adaptive", ids)
+        (self.state / adaptive.SETTINGS).unlink()
+        self.assertEqual(self.request(body=body([user("Task")]))[0], 400)
+        self.assertIsNone(json.loads(self.request(path="/health")[1])["adaptive_effort"])
+        self.assertEqual(fixtures.DecisionEndpoint.requests, [])

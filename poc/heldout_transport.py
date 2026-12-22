@@ -13,16 +13,30 @@ import sys
 import tempfile
 import time
 
-from heldout_swe import CheckError, private_dir, require
+from heldout_swe import CheckError, private_dir, private_json, require
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "server"))
 from local_runtime import STATE
 from jev_server import usage_counts
+from adaptive_effort import load_profile, SETTINGS
 
 SOL, ASTRA = "gpt-6.2-sol", "gpt-6.3-astra"
 BOUNDS = {"astra": {"min": "low", "max": "max"}, "sol": {"min": "low", "max": "max"}}
 ARMS = {"auto": ("auto", "high"), "astra": (ASTRA, "high"), "sol": (SOL, "high")}
+
+
+def adaptive_profile(state):
+    profile = load_profile(state)
+    require(profile and len(profile.permitted) > 1, "configure an adjustable adaptive profile first")
+    return json.loads(json.dumps(profile.public()))
+
+
+def comparison_arms(profile):
+    if profile is None:
+        return ARMS
+    ceiling = profile["permitted"][-1]
+    return {"auto": ("adaptive", ceiling), "fixed": (profile["model"], ceiling)}
 
 
 def serve(state, gateway_state, gateway_port):
@@ -32,13 +46,15 @@ def serve(state, gateway_state, gateway_port):
     jev.ROUTER = ("127.0.0.1", gateway_port)
     jev.CALLER_SECRET_PATH = str(gateway_state / "caller-secret")
     jev.decision_config()
+    adaptive = load_profile(state)
+    permitted = (adaptive.model,) if adaptive else (SOL, ASTRA)
 
     class ExperimentalHandler(jev.Handler):
         def _forward(self, payload, out_path, stream_requested, debug, marker, model,
-                     signature=None, effective_effort=None, exact_route=False):
-            require(model in (SOL, ASTRA), "executor outside the frozen comparison")
+                     signature=None, effective_effort=None, exact_route=False, **options):
+            require(model in permitted, "executor outside the frozen comparison")
             return super()._forward(payload, out_path, stream_requested, debug, marker, model,
-                                    signature, effective_effort, exact_route=True)
+                                    signature, effective_effort, exact_route=True, **options)
 
     with jev.LocalServer(("127.0.0.1", 0), ExperimentalHandler) as server:
         print(server.server_port, flush=True)
@@ -51,7 +67,10 @@ def classifier_environment():
 
 
 @contextmanager
-def endpoint(arm, gateway_state, *, gateway_port=4202, classifier_env=None, expected_classifier=None):
+def endpoint(arm, gateway_state, *, gateway_port=4202, classifier_env=None, expected_classifier=None,
+             profile=None):
+    if profile:
+        require(adaptive_profile(gateway_state) == profile, "adaptive catalog or bounds changed since freeze")
     if arm != "auto":
         secret = (gateway_state / "caller-secret").read_text().strip()
         yield gateway_port, "/_codex-router/" + secret + "/v1/responses", {}, None
@@ -66,6 +85,12 @@ def endpoint(arm, gateway_state, *, gateway_port=4202, classifier_env=None, expe
         credential.write_text(token)
         credential.chmod(0o600)
         (state / "clef-effort-bounds.json").write_text(json.dumps(BOUNDS))
+        if profile:
+            native = load_profile(gateway_state).native
+            private_json(state / "native-models.json", {"models": [native]})
+            private_json(state / SETTINGS, {"model": profile["model"], "min": profile["permitted"][0],
+                                            "max": profile["permitted"][-1]})
+            require(adaptive_profile(state) == profile, "isolated profile differs from freeze")
         env = {k: v for k, v in os.environ.items() if not k.startswith(("CLEF_", "JEV_"))}
         for key in ("CLEF_ENDPOINT", "CLEF_MODEL", "CLEF_API_KEY_FILE", "JEV_DECISION_TIMEOUT"):
             if key in classifier_env:
@@ -92,8 +117,9 @@ def endpoint(arm, gateway_state, *, gateway_port=4202, classifier_env=None, expe
             process.stdout.close()
 
 
-def check_endpoints(gateway_state, classifier):
-    with endpoint("astra", gateway_state) as (port, path, headers, _):
+def check_endpoints(gateway_state, classifier, profile=None):
+    fixed = [profile["model"]] if profile else [SOL, ASTRA]
+    with endpoint("fixed", gateway_state, profile=profile) as (port, path, headers, _):
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
         try:
             conn.request("GET", path.removesuffix("/responses") + "/models", headers=headers)
@@ -102,8 +128,8 @@ def check_endpoints(gateway_state, classifier):
             models = {entry["id"] for entry in json.load(reply)["data"]}
         finally:
             conn.close()
-    require({SOL, ASTRA} <= models, "fixed model missing from native catalog")
-    with endpoint("auto", gateway_state, expected_classifier=classifier) as (port, _, _, _):
+    require(set(fixed) <= models, "fixed model missing from native catalog")
+    with endpoint("auto", gateway_state, expected_classifier=classifier, profile=profile) as (port, _, _, _):
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
         try:
             conn.request("GET", "/health")
@@ -113,7 +139,9 @@ def check_endpoints(gateway_state, classifier):
     require(health.get("ok") and health.get("decision_provider") == "clef" and health.get("decision_configured")
             and health.get("allowed_execution_models") == [SOL, ASTRA] and health.get("effort_bounds") == BOUNDS
             and health.get("decision_model") == classifier, "experimental adapter differs from manifest")
-    return {"fixed_models": [SOL, ASTRA], "classifier": classifier, "policy": health["policy_version"]}
+    require(health.get("adaptive_effort") == profile, "adaptive profile differs from freeze")
+    return {"fixed_models": fixed, "classifier": classifier,
+            "policy": profile["policy"] if profile else health["policy_version"]}
 
 
 def read_stream(response, deadline=None):
@@ -174,15 +202,17 @@ def decision_receipt(path, offset, cache_key):
     raise CheckError("no correlated Auto decision")
 
 
-def request(target, payload, cache_key, arm, timeout):
+def request(target, payload, cache_key, arm, timeout, profile=None):
     port, path, headers, log = target
-    model, effort = ARMS[arm]
+    model, effort = comparison_arms(profile)[arm]
     offset = log.stat().st_size if log and log.exists() else 0
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     body = {**payload, "model": model, "reasoning": {"effort": effort}, "stream": True,
             "store": False, "prompt_cache_key": cache_key}
     headers = {**headers, "Content-Type": "application/json", "x-codex-router-exact-route": "1",
                "x-codex-router-canonical-replay": "1"}
+    if profile and not log:
+        headers["x-codex-router-pinned-native"] = "1"
     started = time.monotonic()
     try:
         conn.request("POST", path, json.dumps(body), headers)
@@ -195,13 +225,19 @@ def request(target, payload, cache_key, arm, timeout):
     if log:
         route = decision_receipt(log, offset, cache_key)
         attempts = route.get("attempts") or []
-        require(route.get("decision_source") in ("clef", "lease") and route.get("outcome_status") == 200
+        if profile:
+            allowed = profile["permitted"]
+            valid = (route.get("profile_revision") == profile["revision"] and route.get("effort_cap") == effort
+                     and route.get("model") == profile["model"] and route.get("gate") != "shadow")
+        else:
+            allowed = ("low", "medium", "high")
+            valid = (route.get("model") in (SOL, ASTRA) and route.get("effort_bounds") == BOUNDS
+                     and route.get("sol_effort_cap") == effort)
+        require(valid and route.get("decision_source") in ("clef", "lease") and route.get("outcome_status") == 200
                 and route.get("completion_status") == "response.completed" and len(attempts) == 1
-                and route.get("model") == attempts[0].get("model") == receipt["model"] in (SOL, ASTRA)
-                and route.get("effort") == attempts[0].get("effort")
-                and route.get("effort_bounds") == BOUNDS and route.get("sol_effort_cap") == effort,
+                and route.get("model") == attempts[0].get("model") == receipt["model"]
+                and route.get("effort") == attempts[0].get("effort"),
                 "unverified Auto decision, retry or fallback")
-        allowed = ("low", "medium", "high")
         require(route["effort"] in allowed, "Auto effort outside the frozen bounds")
         receipt.update({k: route.get(k) for k in ("effort", "decision_source", "decision_ms", "effort_transport")})
         receipt["classifier_usage"] = usage_counts(route.get("decision_usage"))

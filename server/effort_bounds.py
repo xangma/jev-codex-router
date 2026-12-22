@@ -114,7 +114,15 @@ def main(argv=None):
         for bound in ("min", "max"):
             change.add_argument(f"--{model}-{bound}", choices=EFFORTS)
     commands.add_parser("reset", help="Restore Sol and Astra low–max")
+    adaptive = commands.add_parser("adaptive", help="Set a single native model and adapt only its effort")
+    adaptive.add_argument("options", nargs=argparse.REMAINDER, metavar="COMMAND",
+                          help="show, set [--model SLUG] [--min LEVEL] [--max LEVEL] [--fixed LEVEL], or disable")
     args = parser.parse_args(argv)
+    if args.command == "adaptive":
+        if args.file:
+            parser.error("--file applies to legacy model bounds only")
+        from adaptive_effort import main as adaptive_main
+        return adaptive_main(args.options)
     try:
         if args.command == "reset":
             value = write_bounds(DEFAULT_BOUNDS, args.file)

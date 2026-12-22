@@ -91,11 +91,14 @@ class ClefCredentialFiles(unittest.TestCase):
 
 
 class ClefInstallTransport(unittest.TestCase):
-    def test_local_picker_only_published_when_executor_configured(self):
+    @patch.object(installer, "load_profile", return_value=None)
+    def test_local_picker_only_published_when_executor_configured(self, profile):
         with patch.object(installer, "load_executor", return_value=None):
             self.assertEqual(installer.picker_models(), ("jev/auto",))
         with patch.object(installer, "load_executor", return_value={"model": "my-llama/qwen"}):
             self.assertEqual(installer.picker_models(), ("jev/auto", "jev/auto-local"))
+            profile.return_value = Mock()
+            self.assertEqual(installer.picker_models(), ("jev/auto", "jev/auto-local", "jev/adaptive"))
 
     def test_redirect_cannot_forward_authorization(self):
         request = urllib.request.Request("http://127.0.0.1:8082/v1/models",
@@ -105,7 +108,8 @@ class ClefInstallTransport(unittest.TestCase):
         handlers = installer.local_opener().handlers
         self.assertTrue(any(isinstance(handler, installer.NoRedirect) for handler in handlers))
 
-    def test_verify_rejects_hosted_or_misconfigured_adapter(self):
+    @patch.object(installer, "load_profile", return_value=None)
+    def test_verify_rejects_hosted_or_misconfigured_adapter(self, profile):
         expected = {"ok": True, "decision_provider": "clef", "decision_model": "clef-flash",
                     "decision_configured": True, "baseline_model": "gpt-6.1-sol",
                     "allowed_execution_models": ["gpt-6.1-sol", "gpt-6.3-astra"],
@@ -125,6 +129,11 @@ class ClefInstallTransport(unittest.TestCase):
         with patch.dict(os.environ, {"CLEF_SOL_MODEL": "gpt-6.2-sol"}), patch.object(installer, "local_opener") as opener:
             opener.return_value.open.return_value = io.BytesIO(json.dumps(selected).encode())
             installer.verify_clef_adapter()
+            profile.return_value = Mock(revision="new")
+            opener.return_value.open.return_value = io.BytesIO(json.dumps(selected).encode())
+            with self.assertRaises(RuntimeError):
+                installer.verify_clef_adapter()
+            profile.return_value = None
             opener.return_value.open.return_value = io.BytesIO(json.dumps(expected).encode())
             with self.assertRaises(RuntimeError):
                 installer.verify_clef_adapter()

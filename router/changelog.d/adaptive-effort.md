@@ -1,0 +1,1 @@
+- **Keep the selected native model fixed during adaptive reasoning.** The adaptive route and its exact native replay bypass model failover and native redirects.

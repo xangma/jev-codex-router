@@ -496,10 +496,15 @@ class PerCallEndToEnd(unittest.TestCase):
         opening = [message("user", "inspect")]
         continuation = opening + [tool_call("c0"), tool_step("c0", "done")]
         with mock.patch.object(jev, "call_jev_routed", side_effect=[
-            answer(jev.SOL, "high"), answer(jev.SOL, "max"),
-        ]):
+            answer(jev.SOL, "high"), answer(jev.SOL, "max"), answer(jev.SOL, "max"),
+        ]) as judge:
             self.call(payload_for(opening, reasoning={"effort": "low"}))
             self.call(payload_for(continuation, reasoning={"effort": "low"}))
+            more = continuation + [tool_call("c1"), tool_step("c1", "done")]
+            self.call(payload_for(more, reasoning={"effort": "low"}))
+        evidence = judge.call_args_list[2].args[1]["cache_state"]["models"]["sol"]
+        self.assertEqual((evidence["prefix"], evidence["read_pct"]), ("matched", 80.0))
+        self.assertEqual(Edge.payloads[2]["reasoning"], Edge.payloads[1]["reasoning"])
         self.assertEqual(Edge.payloads[1]["input"], continuation)
         self.assertEqual(Edge.payloads[1]["reasoning"]["effort"], "max")
         self.assertEqual(self.records[1]["effort_transport"], "request")

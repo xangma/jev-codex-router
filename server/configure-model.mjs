@@ -67,7 +67,25 @@ export const LOCAL_AUTO_MODEL = localExecutor ? Object.freeze({
   inputModalities: ["text"],
 }) : null;
 
-export const AUTO_MODELS = Object.freeze([JEV_MODEL, ...(LOCAL_AUTO_MODEL ? [LOCAL_AUTO_MODEL] : [])]);
+const adaptive = isClef ? JSON.parse(execFileSync(
+  process.env.JEV_PYTHON || process.env.PYTHON || "python3",
+  [fileURLToPath(new URL("./adaptive_effort.py", import.meta.url)), "picker"],
+  { encoding: "utf8", maxBuffer: 32768 },
+)) : null;
+
+export const ADAPTIVE_MODEL = adaptive ? Object.freeze({
+  slug: "jev/adaptive",
+  gatewayModel: "jev-adaptive",
+  upstreamModel: "adaptive",
+  provider: "jev",
+  listed: true,
+  failoverCandidate: false,
+  priority: 93,
+  searchTool: adaptive.supportsSearchHistory ? { mode: "hosted" } : undefined,
+  ...adaptive,
+}) : null;
+
+export const AUTO_MODELS = Object.freeze([JEV_MODEL, LOCAL_AUTO_MODEL, ADAPTIVE_MODEL].filter(Boolean));
 // Keep old conversation routes usable without offering duplicate picker modes.
 export const LEGACY_AUTO_MODELS = Object.freeze(isClef ? [
   {
@@ -85,7 +103,7 @@ export const LEGACY_AUTO_MODELS = Object.freeze(isClef ? [
 ] : []);
 
 const existing = readUserModels();
-const managedSlugs = new Set(["jev/auto-cheap", "jev/auto", "jev/auto-deep", "jev/auto-local"]);
+const managedSlugs = new Set(["jev/auto-cheap", "jev/auto", "jev/auto-deep", "jev/auto-local", "jev/adaptive"]);
 const next = [
   ...existing.filter((model) => !managedSlugs.has(model?.slug)),
   ...AUTO_MODELS,

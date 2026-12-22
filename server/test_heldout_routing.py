@@ -33,6 +33,8 @@ def edge():
                 answers = {"model": {"choice": choice.split("_")[0], "confidence": 1.0},
                            "effort": {"choice": choice.split("_")[1], "confidence": 1.0},
                            "lease": {"choice": "one_call", "confidence": 1.0}}
+                if set(body["questions"]) == {"effort"}:
+                    answers = {"effort": answers["effort"]}
                 if set(body["questions"]) != set(answers):
                     self.send_error(400)
                     return
@@ -49,7 +51,7 @@ def edge():
                 events = [{"type": "response.created", "response": response},
                           {"type": "response.output_item.done", "output_index": 0, "item": item},
                           {"type": "response.completed", "response": {**response, "status": "completed", "output": [item],
-                            "usage": {"input_tokens": 10, "output_tokens": 3}}}]
+                            "usage": {"input_tokens": 10, "output_tokens": 3, "cached_input_tokens": 4}}}]
                 data = b"".join(b"data: " + json.dumps(e).encode() + b"\n\n" for e in events)
                 content = "text/event-stream"
             self.send_response(200)
@@ -83,6 +85,46 @@ class Box:
 
 
 class Comparison(unittest.TestCase):
+    def test_adaptive_compares_same_model_at_catalog_ceiling_and_checks_revision(self):
+        from test_adaptive_effort import catalog, configure
+        with tempfile.TemporaryDirectory() as workspace:
+            root = Path(workspace)
+            catalog(root, "future", ("quick", "medium", "high", "deepest"))
+            configure(root, "future", max="high")
+            profile = transport.adaptive_profile(root)
+            self.assertEqual(transport.comparison_arms(profile)["fixed"], ("future", "high"))
+            key = root / "caller-secret"
+            key.write_text("fixture-secret")
+            key.chmod(0o600)
+            rows = []
+            for arm in transport.comparison_arms(profile):
+                with edge() as (port, requests, choices):
+                    config = {"CLEF_MODEL": "fixture", "CLEF_ENDPOINT": f"http://127.0.0.1:{port}/v1/systemone",
+                              "CLEF_API_KEY_FILE": str(key)}
+                    with transport.endpoint(arm, root, gateway_port=port, classifier_env=config,
+                                            profile=profile) as target:
+                        calls = []
+                        history = [bench.user_message("Run a check")]
+                        for _ in range(2):
+                            items, receipt = transport.request(target, {"input": history}, "scope", arm, 5, profile)
+                            calls.append(receipt)
+                            history.extend(items)
+                            history.append({"type": "function_call_output", "call_id": items[0]["call_id"], "output": "done"})
+                    self.assertEqual(len(choices), 1 if arm == "auto" else 0)
+                    self.assertEqual([r["model"] for r in requests], ["future", "future"])
+                    self.assertEqual({c["effort"] for c in calls}, {"medium" if arm == "auto" else "high"})
+                    rows.append(dict(id=arm, arm=arm, case="same", repeat=1, first="PASS", eventual="PASS",
+                                     calls=calls, elapsed_s=1, corrections=0))
+            manifest = {"schedule": rows, "adaptive_effort": profile}
+            unknown = score_routing.score(manifest, rows)
+            self.assertIsNone(unknown["arms"]["auto"]["credits_per_verified_pass"])
+            priced = score_routing.score(manifest, rows, [10, 1, 20])
+            self.assertEqual(priced["arms"]["auto"]["cache_read_percent"], 40)
+            self.assertEqual(priced["arms"]["fixed"]["credits_per_verified_pass"], 248 / 1e6)
+            catalog(root, "future", ("quick", "medium", "high"), version="2")
+            with self.assertRaises(transport.CheckError), transport.endpoint("fixed", root, profile=profile):
+                self.fail("the comparison must be frozen again after a catalog change")
+
     def test_three_real_http_paths_through_tools_and_one_blind_correction(self):
         rows = []
         with tempfile.TemporaryDirectory() as root:

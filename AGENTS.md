@@ -5,7 +5,32 @@ and operate the **Jev Codex Router** on a user's machine without asking for
 context it can discover itself. Follow it top to bottom. Do not skip the
 verification step after each stage — they are what makes autonomy safe here.
 
+## Project goal — adaptive reasoning effort
+
+**Match the quality of the selected model at its highest permitted reasoning
+effort while minimizing the total cost of completing the task.** Keep the
+user's chosen model fixed. Adapt only its reasoning effort.
+
+- Read the model's supported effort levels and default from the active catalog.
+  Respect the user's bounds and explicit overrides. Keep model IDs, effort
+  names and the number of levels out of the decision logic. If effort cannot
+  be adjusted, leave the model's settings unchanged.
+- Choose effort at the start of a user turn. Preserve it and the request prefix
+  through routine tool calls. Reconsider when the task changes or a verified
+  failure reveals harder work. A transport error alone says nothing about
+  the reasoning required.
+- Show the initial model and effort in chat, then announce changes. Keep
+  annotations out of exact responses, structured output and replayed history.
+- Compare adaptive and fixed effort on the same held-out tasks. Measure
+  first-pass and eventual correctness, corrections, cache reuse, elapsed time
+  and cost per verified success. Recheck the baseline and calibration whenever
+  the model, version or supported levels change.
+
 ## What you are installing
+
+The [adaptive profile](CLEF.md#adaptive-effort) implements this goal on
+`jev/adaptive`. The model-specific rules below describe the existing
+multi-model profiles. Keep their model selection and recovery paths separate.
 
 A self-contained monorepo with an embedded Codex Router fork (`router/`) and a
 local Jev decision server (`server/`). Together they add **"Auto (Jev)"**

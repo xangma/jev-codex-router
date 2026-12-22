@@ -107,6 +107,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from local_runtime import (
     STATE, LocalServer, append_private, authorized, local_secret, protect_logs,
 )
+import adaptive_effort
 import clef_compact
 from adaptive_feedback import feedback_for
 from diagnostic_output import preview_tool_outputs
@@ -524,6 +525,17 @@ def load_decision_key(config=None):
     return load_clef_key() if config["provider"] == "clef" else load_key()
 
 
+ADAPTIVE_TURNS = adaptive_effort.TurnStore()
+
+
+def adaptive_health(config):
+    try:
+        profile = adaptive_effort.load_profile(STATE, bounds=config["effort_bounds"])
+        return profile.public() if profile else None
+    except ValueError as exc:
+        return {"error": str(exc)}
+
+
 def decision_health():
     """Configuration status only: does not claim provider authentication or readiness."""
     try:
@@ -545,6 +557,7 @@ def decision_health():
                     "default_sol_effort_cap": CLEF_DEFAULT_CAPS["auto"],
                     "legacy_sol_effort_caps": {key: value for key, value in CLEF_DEFAULT_CAPS.items() if key != "auto"},
                     "clef_profile": config["clef_profile"],
+                    "adaptive_effort": adaptive_health(config),
                     "clef_decision_cache": CLEF_CACHE.statistics()}
                    if config["provider"] == "clef" else {})}
     except ValueError as exc:
@@ -1939,7 +1952,7 @@ def presentation_signature(payload, shown):
 # Retain the trailing form solely for old transcripts.
 HEADER_RX = re.compile(
     r"\A\*\*(?:⚡|🧠|🚀|🌍|🐳|✨) [A-Za-z0-9._/-]+ · (?:thinking|reasoning): "
-    r"(?:low|medium|high|xhigh|max|unspecified|non spécifié)\*\*\r?\n\r?\n")
+    r"(?:[A-Za-z0-9._-]{1,128}|non spécifié)\*\*\r?\n\r?\n")
 SIGNATURE_RX = re.compile(
     r"\s*\n*—\s+(?:⚡|🧠|🚀|🌍|🐳|✨)\s+[A-Za-z0-9._/-]+"
     r"(?:\s+·\s+(?:low|medium|high|xhigh|max))?\s*$")
@@ -2018,7 +2031,7 @@ def _configuration_update_eligible(payload):
 
 
 def apply_route_payload(payload, model, effort, original_reasoning,
-                        canonical_items=None, prior_updates=()):
+                        canonical_items=None, prior_updates=(), *, update_levels=None):
     """Apply one attempt's route while preserving the stable request prefix.
 
     Rebuild prior updates in their original positions when the full history is
@@ -2039,8 +2052,10 @@ def apply_route_payload(payload, model, effort, original_reasoning,
         if isinstance(original_reasoning, dict)
         else None
     )
-    can_update = (model in TIERS and effort in EFFORTS
-                  and base_effort in EFFORTS
+    if update_levels is None:
+        payload["service_tier"] = "default"
+        update_levels = EFFORTS if model in TIERS else ()
+    can_update = (effort in update_levels and base_effort in update_levels
                   and _configuration_update_eligible(payload))
     latest_user = None
     if can_update:
@@ -2051,7 +2066,7 @@ def apply_route_payload(payload, model, effort, original_reasoning,
             if (not isinstance(index, int) or index >= len(payload["input"])
                     or not isinstance(payload["input"][index], dict)
                     or payload["input"][index].get("role") != "user"
-                    or prior_effort not in EFFORTS):
+                    or prior_effort not in update_levels):
                 can_update = False
                 break
             applied_updates.append((index, prior_effort))
@@ -2078,7 +2093,6 @@ def apply_route_payload(payload, model, effort, original_reasoning,
         reasoning = dict(original_reasoning) if isinstance(original_reasoning, dict) else {}
         reasoning["effort"] = effort
         payload["reasoning"] = reasoning
-    payload["service_tier"] = "default"
     payload["stream"] = True
     return tuple(applied_updates), transport
 
@@ -2122,9 +2136,12 @@ class SummaryMarker:
     onto it before the block leaves.
     """
 
-    def __init__(self, marker, signature=None):
+    def __init__(self, marker, signature=None, *, commentary_only=False):
         self.marker = marker
         self.signature = signature or None
+        self.commentary_only = commentary_only
+        self.commentary_id = None
+        self.signature_shown = False
         self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
         self._buf = ""
         self._block = []
@@ -2202,6 +2219,7 @@ class SummaryMarker:
         """Prefix a full text representation once, preserving an empty output."""
         if not self.signature or not isinstance(value, str) or not value:
             return value
+        self.signature_shown = True
         return value if value.startswith(self.signature) else self.signature + value
 
     @staticmethod
@@ -2226,6 +2244,13 @@ class SummaryMarker:
         if (not self.signature or not isinstance(item, dict)
                 or item.get("type") != "message" or item.get("role") not in (None, "assistant")):
             return
+        if self.commentary_only:
+            if item.get("phase") != "commentary":
+                return
+            if self.commentary_id is None and not self.signature_shown:
+                self.commentary_id = item.get("id")
+            if item.get("id") != self.commentary_id or (not self.commentary_id and self.signature_shown):
+                return
         for index, part in enumerate(item.get("content") or []):
             if (isinstance(part, dict) and part.get("type") == "output_text"
                     and isinstance(part.get("text"), str) and part["text"]):
@@ -2361,7 +2386,11 @@ class SummaryMarker:
                 self._flush_held(out)
                 out.append(self._emit(self._rebuild(block, data)))
                 return out
-        if self.signature and dtype == "response.output_text.delta":
+        # Only the first real progress message is eligible in adaptive mode.
+        # Never infer that unphased text, a final answer or tool data is chat.
+        eligible = self.signature and (not self.commentary_only or
+                                       self.commentary_id and self.commentary_id == data.get("item_id"))
+        if eligible and dtype == "response.output_text.delta":
             key = self._message_key(data)
             delta = data.get("delta")
             if isinstance(delta, str) and delta and key not in self._headed:
@@ -2372,11 +2401,11 @@ class SummaryMarker:
             self._flush_held(out)
             out.append(self._emit(block))
             return out
-        if self.signature and dtype in ("response.output_text.done", "response.content_part.done"):
+        if eligible and dtype in ("response.output_text.done", "response.content_part.done"):
             self._flush_held(out)
             out.append(self._emit(self._sign_done_block(block)))
             return out
-        if self.signature and dtype == "response.content_part.added":
+        if eligible and dtype == "response.content_part.added":
             part = data.get("part") or {}
             if part.get("type") == "output_text" and part.get("text"):
                 block = self._sign_done_block(block)
@@ -2665,6 +2694,11 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/v1/models", "/models"):
             config = decision_health()
             provider = config["decision_provider"]
+            modes = ["auto"]
+            if provider == "clef" and config.get("local_executor_configured"):
+                modes.append("auto-local")
+            if (config.get("adaptive_effort") or {}).get("permitted"):
+                modes.append("adaptive")
             self._json(200, {
                 "object": "list",
                 "data": [{
@@ -2672,10 +2706,10 @@ class Handler(BaseHTTPRequestHandler):
                     "object": "model",
                     "created": 1758000000,
                     "owned_by": provider,
-                    "name": ("Auto (Clef Local)" if model_id == "auto-local" else
+                    "name": (f"Adaptive ({config['adaptive_effort']['model']})" if model_id == "adaptive" else
+                             "Auto (Clef Local)" if model_id == "auto-local" else
                              "Auto (Clef)" if provider == "clef" else DISPLAY_NAME),
-                } for model_id in (("auto", "auto-local") if provider == "clef"
-                                  and config.get("local_executor_configured") else ("auto",))],
+                } for model_id in modes],
             })
         elif path in ("/health", ""):
             config = decision_health()
@@ -2724,12 +2758,22 @@ class Handler(BaseHTTPRequestHandler):
         provider = config["provider"]
         baseline = config["baseline"]
         mode = payload.get("model", "auto") if provider == "clef" else None
-        if provider == "clef" and mode not in CLEF_ALL_MODES:
+        if payload.get("model") == "adaptive" and provider != "clef":
+            return self._json(400, {"error": {"message": "Adaptive effort requires local Clef"}})
+        if provider == "clef" and mode != "adaptive" and mode not in CLEF_ALL_MODES:
             return self._json(400, {"error": {"message": "unsupported Clef Auto mode"}})
         if mode == "auto-local" and (not config.get("local_executor") or config.get("local_executor_error")):
             return self._json(400, {"error": {"message": config.get("local_executor_error") or
                 "Auto (Clef Local) requires a valid local executor; configure local-executor first"}})
-        if provider == "clef":
+        if mode == "adaptive":
+            try:
+                profile = adaptive_effort.load_profile(STATE, bounds=config["effort_bounds"])
+                if not profile:
+                    raise ValueError("Adaptive effort is disabled")
+                levels, override = profile.menu(payload)
+            except ValueError as exc:
+                return self._json(400, {"error": {"message": str(exc)}})
+        elif provider == "clef":
             try:
                 cap = clef_sol_cap(payload, mode)
                 if mode != "auto-local" and not clef_compact.menus(config["effort_bounds"], cap):
@@ -2747,6 +2791,8 @@ class Handler(BaseHTTPRequestHandler):
         # A client can send its next result as soon as it sees completion,
         # before the previous handler has finished recording its route.
         with self._feedback.handoff(self._feedback_scope):
+            if mode == "adaptive":
+                return self._route_adaptive(payload, config, profile, levels, override)
             try:
                 return self._route_payload(payload, config, path)
             finally:
@@ -2760,6 +2806,118 @@ class Handler(BaseHTTPRequestHandler):
                                   attempt.get("usage"), attempt.get("latency_ms"),
                                   attempt.get("completion"))
             self._feedback_attempt_count += 1
+
+    def _relay_refusal(self, status, ctype, data):
+        self.send_response(status)
+        self.send_header("Content-Type", ctype or "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _route_adaptive(self, payload, config, profile, levels, override):
+        """One native attempt. Effort and its transport belong to the user turn."""
+        started = time.monotonic()
+        stream = payload.get("stream") is True
+        scope = self._feedback_scope
+        strip_signatures(payload)
+        # Hash the caller's canonical request before applying any effort. A
+        # request-level fallback must never become the next caller's header.
+        signature = _cache_signature(payload)
+        turn = _turn_fingerprint(payload)
+        contract = _lease_contract_fingerprint(payload)
+        previous = ADAPTIVE_TURNS.get(scope, _cache_ttl_seconds(payload))
+        off = os.path.exists(OFF_PATH)
+        shadow = not off and os.path.exists(SHADOW_PATH)
+        compatible = (previous.get("revision") == profile.revision
+                      and previous.get("controls") == (off, shadow)
+                      and previous.get("contract") == contract
+                      and _cache_prefix_matches(previous.get("signature"), signature))
+        continuation = (compatible and turn and previous["turn"] == turn
+                        and previous["effort"] in levels)
+        verification = self._feedback.observe("adaptive:" + scope if scope else None, payload)
+        failed = verification and verification["outcome"] == "fail"
+        reasoning = payload.get("reasoning") or {}
+        cap = reasoning.get("effort") if profile.levels else None
+        decision_ms = None
+        decision_cache = decision_usage = None
+
+        def decide(questions):
+            nonlocal decision_ms, decision_cache, decision_usage
+            state = decision_dossier(payload)
+            state["effort_profile"] = profile.revision
+            if failed:
+                state["verified_failure"] = verification["check_kinds"]
+            before = time.monotonic()
+            try:
+                result = call_jev_routed(None, state, questions, config=config)
+                if isinstance(result, dict):
+                    decision_cache = result.get("decision_cache")
+                    decision_usage = usage_counts(result.get("usage"))
+                return result
+            finally:
+                decision_ms = round((time.monotonic() - before) * 1000)
+
+        if len(profile.levels) < 2:
+            effort, source = override or cap or profile.default, "passthrough"
+        elif override:
+            effort, source = override, "override"
+        elif off:
+            effort, source = levels[-1], "disabled"
+        elif continuation and (not failed or previous["choice"] == levels[-1]):
+            effort, source = previous["choice"], "lease"
+        else:
+            choices = levels
+            if continuation and failed:
+                # A failing check warrants reconsideration, not an automatic
+                # promotion. A decision outage must not lower the current effort.
+                choices = levels[levels.index(previous["choice"]):]
+            effort, source = adaptive_effort.choose(profile, choices, decide)
+        choice = effort
+        if shadow and levels:
+            effort = levels[-1]
+
+        updates = ()
+        if source in ("passthrough", "override"):
+            payload.update(model=profile.model, stream=True)
+            transport = source
+        else:
+            base = previous["base"] if compatible else levels[-1]
+            updates, transport = apply_route_payload(
+                payload, profile.model, effort, {**reasoning, "effort": base},
+                prior_updates=previous["updates"] if compatible else (),
+                update_levels=levels if profile.inline else ())
+        shown = previous.get("shown")
+        notice = None
+        if stream and shown != (profile.model, effort):
+            notice = presentation_signature(payload, {"model": profile.model, "effort": effort})
+        status, out, ctype, _, unwritten, _ = self._forward(
+            payload, "/v1/responses", stream, False, "", profile.model, notice, effort,
+            exact_route=True, pinned_native=True)
+        if unwritten is not None:
+            self._relay_refusal(status, ctype, unwritten)
+        attempt = self._attempts[-1]
+        complete = status == 200 and attempt["completion"] == "response.completed"
+        if complete:
+            if attempt.get("route_announced"):
+                shown = (profile.model, effort)
+            ADAPTIVE_TURNS.put(scope, revision=profile.revision, controls=(off, shadow),
+                               contract=contract, turn=turn, signature=signature,
+                               base=(payload.get("reasoning") or {}).get("effort"),
+                               updates=updates, effort=effort, choice=choice, shown=shown)
+        log_line({
+            "at": time.strftime("%Y-%m-%dT%H:%M:%S"), "policy_version": adaptive_effort.POLICY,
+            "profile_revision": profile.revision, "auto_mode": "adaptive",
+            "decision_provider": "clef", "decision_source": source, "decision_cache": decision_cache,
+            "decision_usage": decision_usage,
+            "gate": "shadow" if shadow else source, "would": choice if shadow else None,
+            "lease_hit": source == "lease", "verification": verification,
+            "model": profile.model, "effort": effort, "effort_cap": cap,
+            "effort_transport": transport, "cache_scope": scope, "prefix_matched": compatible,
+            "attempts": self._attempts, "status": status, "completion_status": attempt["completion"],
+            "outcome_status": 200 if complete else (502 if status == 200 else status),
+            "out": out, "decision_ms": decision_ms,
+            "total_ms": round((time.monotonic() - started) * 1000),
+        })
 
     def _route_payload(self, payload, config, path):
         provider, baseline = config["provider"], config["baseline"]
@@ -3080,11 +3238,7 @@ class Handler(BaseHTTPRequestHandler):
             # refusal was held back only because another attempt might have
             # followed. None did, so the caller gets the refusal instead of a
             # request nobody ever answers.
-            self.send_response(status)
-            self.send_header("Content-Type", ctype or "application/json")
-            self.send_header("Content-Length", str(len(unwritten)))
-            self.end_headers()
-            self.wfile.write(unwritten)
+            self._relay_refusal(status, ctype, unwritten)
 
         final_attempt = None
         observed_attempt = None
@@ -3105,7 +3259,7 @@ class Handler(BaseHTTPRequestHandler):
             scope, payload, model, completed_status,
             usage=final_attempt.get("usage") if final_attempt else None,
             effort=effort,
-            signature=(canonical_signature if applied_updates or executor else None),
+            signature=canonical_signature,
             updates=applied_updates, permitted_models=permitted_models,
             transport_identity=config.get("local_executor_transport") if executor else None,
         )
@@ -3186,7 +3340,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _forward(
         self, payload, out_path, stream_requested, debug, marker, model,
-        signature=None, effective_effort=None, exact_route=False,
+        signature=None, effective_effort=None, exact_route=False, pinned_native=False,
     ):
         """One relay attempt to the local caller edge, streamed straight back.
 
@@ -3219,6 +3373,8 @@ class Handler(BaseHTTPRequestHandler):
             # The local caller capability authenticates this internal contract;
             # the parent consumes the marker and never forwards it upstream.
             headers["x-codex-router-canonical-replay"] = "1"
+            if pinned_native:
+                headers["x-codex-router-pinned-native"] = "1"
             if exact_route:
                 # This request is already one hop of Jev's bounded recovery
                 # plan. Disable the parent router's own cross-model failover so
@@ -3244,7 +3400,7 @@ class Handler(BaseHTTPRequestHandler):
 
             if is_sse and stream_requested:
                 out_kind = "sse"
-                markerer = SummaryMarker(marker, signature)
+                markerer = SummaryMarker(marker, signature, commentary_only=pinned_native)
                 pending = bytearray()
                 stream_started = False
                 client_connected = True
@@ -3433,6 +3589,8 @@ class Handler(BaseHTTPRequestHandler):
             attempt["status"] = status
             attempt["latency_ms"] = round((time.monotonic() - relay_started) * 1000)
             if markerer is not None:
+                if pinned_native:
+                    attempt["route_announced"] = markerer.signature_shown
                 attempt["output_exposed"] = markerer.exposed
                 attempt["preterminal_actionable"] = markerer.actionable
                 attempt["usage"] = markerer.usage

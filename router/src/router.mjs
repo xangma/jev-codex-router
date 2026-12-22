@@ -4639,7 +4639,6 @@ async function handleResponses(request, response, requestUrl) {
   });
   try {
     if (!requireCodexTransport(request, response)) return;
-    const exactRouteProbe = exactRouteProbeRequested(request.headers);
     const contentEncoding = String(request.headers["content-encoding"] || "");
     const compressed = contentEncoding.split(",").some((value) => value.trim() && value.trim().toLowerCase() !== "identity");
     const received = await readResponsesRequest(request, {
@@ -4655,13 +4654,22 @@ async function handleResponses(request, response, requestUrl) {
     }
     controller.signal.throwIfAborted();
     requestedModel = typeof payload.model === "string" ? payload.model : "";
+    // Neither hop of adaptive effort may enter cross-model recovery. An
+    // exact native replay has already selected a native catalog slug.
+    const exactRouteProbe = requestedModel === "jev/adaptive" || exactRouteProbeRequested(request.headers);
+    const pinnedNative = exactRouteProbe && !isProviderPrefixedSlug(requestedModel)
+      && request.headers["x-codex-router-pinned-native"] === "1";
     if (COMPATIBILITY_DISABLED_MODELS.has(requestedModel)) {
       writeJson(response, 409, compatibilityLayerError(requestedModel));
       return;
     }
     const directRoute = MODEL_BY_SLUG.get(requestedModel);
     let alias = { kind: "native" };
-    if (!directRoute && requestedModel && !isProviderPrefixedSlug(requestedModel)) {
+    if (pinnedNative && directRoute) {
+      writeJson(response, 409, { error: { type: "native_route_conflict", message: "Expected a native model." } });
+      return;
+    }
+    if (!pinnedNative && !directRoute && requestedModel && !isProviderPrefixedSlug(requestedModel)) {
       let snapshot;
       try {
         snapshot = readNativeAliasSnapshot();
@@ -4717,7 +4725,7 @@ async function handleResponses(request, response, requestUrl) {
     // them to the configured routed model; a target that is unknown or whose
     // provider is hidden leaves the turn native rather than trading a quota
     // failure for a routing error.
-    if (!registeredRoute && requestedModel) {
+    if (!pinnedNative && !registeredRoute && requestedModel) {
       const redirectSlug = readNativeRedirect();
       if (COMPATIBILITY_DISABLED_MODELS.has(redirectSlug)) {
         writeJson(response, 409, compatibilityLayerError(redirectSlug));
@@ -4734,7 +4742,7 @@ async function handleResponses(request, response, requestUrl) {
     // native reviewer has already refused for quota inside a window it named:
     // Codex asks for a review per command, and without this every one of them
     // pays a full round trip to learn the same thing again (#787).
-    if (!registeredRoute && isAutoReviewModel(requestedModel) && autoReviewFallbackEngaged()) {
+    if (!pinnedNative && !registeredRoute && isAutoReviewModel(requestedModel) && autoReviewFallbackEngaged()) {
       const reviewerSlug = readAutoReviewFallback().model;
       if (COMPATIBILITY_DISABLED_MODELS.has(reviewerSlug)) {
         writeJson(response, 409, compatibilityLayerError(reviewerSlug));

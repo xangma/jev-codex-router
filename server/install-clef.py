@@ -15,6 +15,7 @@ import sys
 import time
 import urllib.request
 
+from adaptive_effort import load_profile
 from healthcheck import clef_sol_model
 from clef_profile import codex_status
 from local_executor import load_executor
@@ -26,7 +27,9 @@ PICKER_MODELS = ("jev/auto",)
 
 
 def picker_models():
-    return (*PICKER_MODELS, *(("jev/auto-local",) if load_executor() else ()))
+    adaptive = load_profile()
+    return (*PICKER_MODELS, *(("jev/auto-local",) if load_executor() else ()),
+            *(("jev/adaptive",) if adaptive and adaptive.picker() else ()))
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -154,6 +157,9 @@ def verify_clef_adapter():
                 "effort_policy": "effort-bounds-v2"}
     if sol is None or not health.get("ok") or any(health.get(key) != value for key, value in expected.items()):
         raise RuntimeError("The running adapter does not match the local Clef profile")
+    profile = load_profile()
+    if profile and (health.get("adaptive_effort") or {}).get("revision") != profile.revision:
+        raise RuntimeError("The running adapter does not match the adaptive effort profile")
 
 
 def configure_gateway(run, env, *, take_over=False):
@@ -210,6 +216,7 @@ def main():
     env = dict(os.environ)
     env["PATH"] = str(Path(node).parent) + os.pathsep + env.get("PATH", "")
     env["CODEX_ROUTER_NODE_BIN"] = node
+    env["JEV_PYTHON"] = sys.executable
     env["CODEX_ROUTER_INSTALL_SKILLS"] = "0"
     env["CODEX_ROUTER_MANAGE_AGENT_DEFAULTS"] = "0"
     _, home_path, state_path = resolve_runtime_paths(env)
@@ -294,10 +301,11 @@ def main():
     wait_clef(key_file)
 
     models = configure_gateway(run, env, take_over=args.take_over_managed_router)
-    env["JEV_PYTHON"] = sys.executable
     run("/bin/zsh", REPO / "server/install-service.sh")
     verify_clef_adapter()
     integration = codex_status(codex_home, state)
+    if "jev/adaptive" in models and not integration["adaptive_visible"]:
+        raise RuntimeError("Adaptive effort is configured but missing from the Codex picker")
     if not integration["picker_ready"]:
         print("Clef is running, but the default picker bypasses Auto. "
               "Run python3 server/clef_profile.py status to check integration.", file=sys.stderr)
@@ -307,7 +315,9 @@ def main():
     print(json.dumps({"installed": "clef", "model": "jev/auto", "models": list(models),
                       "display": "Auto (Clef)", "codex": integration, "models_preset": str(preset_file),
                       "sleep_idle_seconds": args.sleep_idle_seconds,
-                      "next": "Restart Codex when convenient, then select Auto (Clef). Effort sets the maximum effort for Sol and Astra; use effort-policy to set model floors and ceilings."}))
+                      "next": ("Restart Codex and select Adaptive to use your selected model with an effort ceiling."
+                               if "jev/adaptive" in models else
+                               "Restart Codex and select Auto (Clef). Effort sets the ceiling for Sol and Astra.")}))
 
 
 if __name__ == "__main__":
