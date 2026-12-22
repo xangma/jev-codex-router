@@ -2,7 +2,7 @@ name: ci
 
 on:
   push:
-    branches: [main]
+    branches: [main, codex/native-release]
   pull_request:
   workflow_dispatch:
 
@@ -30,6 +30,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22.19.0"
+      - name: Prepare a clean macOS installation and repeat it
+        if: runner.os == 'macOS'
+        run: |
+          ./install.sh --prepare-only
+          ./install.sh --prepare-only
+          git diff --exit-code
       - name: Native client tests
         run: |
           python -m unittest discover -s clients -v
