@@ -4,6 +4,7 @@ import os
 import stat
 import threading
 from http.server import ThreadingHTTPServer
+from socketserver import TCPServer
 
 
 def resolve_runtime_paths(environ=None, home=None):
@@ -92,6 +93,12 @@ class LocalServer(ThreadingHTTPServer):
     def __init__(self, *args, max_connections=32, **kwargs):
         self._slots = threading.BoundedSemaphore(max_connections)
         super().__init__(*args, **kwargs)
+
+    def server_bind(self):
+        # HTTPServer looks up the host via reverse DNS, which can stall even
+        # on loopback. The numeric address and actual bound port are sufficient.
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
     def process_request(self, request, client_address):
         if not self._slots.acquire(blocking=False):
